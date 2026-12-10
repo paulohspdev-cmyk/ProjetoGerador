@@ -182,6 +182,10 @@ async def main():
         (write6, struct.pack(">BHH", 6, 4208, 1), "eco FC06"),
         (write16, struct.pack(">BHH", 16, 4208, 2), "eco FC16"),
         (write16, struct.pack(">BHHB", 16, 4207, 2, 0), "16 com 6 bytes"),
+        # Q01 rev.22: eco completo (valor no FC06, quantidade no FC16).
+        (write6, struct.pack(">BHH", 6, 4207, 2), "eco FC06 com valor diferente"),
+        (write16, struct.pack(">BHH", 16, 4207, 1), "eco FC16 com quantidade diferente"),
+        (write16, struct.pack(">BHH", 16, 4207, 3), "eco FC16 com quantidade maior"),
         (READ_2, fc03(1, 2, 3), "FC03 com 3 registradores"),
         (READ_2, bytes([3, 4, 0, 1, 0, 2, 0]), "byte count != tamanho"),
     ]
@@ -196,6 +200,17 @@ async def main():
     m7.script = [reply(struct.pack(">BHH", 6, 4207, 1))]
     async with port.remote_lock:
         assert await port.request_locked(1, write6) == struct.pack(">BHH", 6, 4207, 1)
+    m7.script = [reply(struct.pack(">BHH", 16, 4207, 2))]
+    async with port.remote_lock:
+        assert await port.request_locked(1, write16) == struct.pack(">BHH", 16, 4207, 2)
+    for request, echo in ((bytes([5]) + struct.pack(">HH", 10, 0xFF00), struct.pack(">BHH", 5, 10, 0x0000)),
+                          (bytes([15]) + struct.pack(">HHB", 10, 8, 1) + b"\xff",
+                           struct.pack(">BHH", 15, 10, 7))):
+        try:
+            bridge.validate_response_shape(request, echo)
+            raise AssertionError(f"eco FC{request[0]:02d} divergente deveria rejeitar")
+        except ValueError:
+            pass
     print(f"Caminho privilegiado: {len(cases)} formas erradas rejeitadas; eco correto aceito: OK")
 
     # 7) BaseBox/IL4 por TCP direto (_ignt_tcp_request): tamanho validado contra o pedido.

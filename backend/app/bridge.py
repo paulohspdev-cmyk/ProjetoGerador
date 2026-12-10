@@ -229,8 +229,11 @@ def validate_response_shape(request_pdu: bytes, response_pdu: bytes) -> None:
         )
     if function in (1, 2, 3, 4) and response_pdu[1] != size - 2:
         raise ValueError(f"byte count FC{function:02d}={response_pdu[1]}; esperado {size - 2}")
-    if function in (5, 6, 15, 16) and response_pdu[1:3] != request_pdu[1:3]:
-        raise ValueError(f"eco FC{function:02d} com endereço diferente do pedido")
+    # Q01 rev.22: eco COMPLETO. FC05/FC06 = endereço + valor; FC15/FC16 = endereço + quantidade.
+    if function in (5, 6) and response_pdu != request_pdu[:5]:
+        raise ValueError(f"eco FC{function:02d} diferente do pedido (endereço/valor)")
+    if function in (15, 16) and response_pdu[1:5] != request_pdu[1:5]:
+        raise ValueError(f"eco FC{function:02d} diferente do pedido (endereço/quantidade)")
 
 
 def exception_pdu(function, code):
