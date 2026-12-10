@@ -593,3 +593,33 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
 
   await page.unrouteAll({ behavior: "wait" });
 });
+
+test("card vertical exibe erro de alarmes em HTTP 503 e limpa ao recuperar", async ({ page }) => {
+  await login(page);
+  let alarmsShouldFail = true;
+  await page.route("**/api/industrial/alarms*", async (route) => {
+    if (alarmsShouldFail) {
+      await route.fulfill({
+        status: 503,
+        json: { detail: "Serviço de alarmes indisponível" },
+      });
+      return;
+    }
+    await route.fulfill({ status: 200, json: [] });
+  });
+
+  await page.goto("/p/geradores");
+  const card = page.locator("article.vref-card").first();
+  await expect(card).toBeVisible();
+
+  const alarmBanner = card.locator('[data-alarms-error="true"]');
+  await expect(alarmBanner).toBeVisible();
+  await expect(alarmBanner).toContainText("Serviço de alarmes indisponível");
+
+  alarmsShouldFail = false;
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(alarmBanner).toHaveCount(0);
+  await page.unrouteAll({ behavior: "wait" });
+});

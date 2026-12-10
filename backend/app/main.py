@@ -73,7 +73,10 @@ async def lifespan(app: FastAPI):
     platform_store.init_platform_db()
     transport_store.init_transport_db()
     domain_store.init_domain_db()
-    domain_store.sync_legacy_generators()
+    try:
+        domain_store.sync_legacy_generators()
+    except Exception as exc:  # RCG-06 A08: o espelho v3 nunca impede a API de subir
+        print(f"[api] sync do domínio v3 falhou no boot; API segue sem espelho atualizado: {exc}", flush=True)
     if ADMIN_PASSWORD:
         try:
             _, created = db.bootstrap_admin(ADMIN_NAME, ADMIN_EMAIL, hash_password(ADMIN_PASSWORD))
@@ -419,6 +422,8 @@ def generator_create(payload: GeneratorCreate, user: dict = Depends(require_crea
         created = db.create_generator(record, actor=actor_name)
         if approved_modem:
             platform_store.link_modem_to_generator(approved_modem["id"], created["id"], actor_name)
+    except db.GeneratorTagConflictError as exc:  # RCG-06 B02: checada na transação do INSERT
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail=_generator_integrity_detail(exc)) from exc
     except ValueError as exc:
@@ -443,6 +448,8 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
         updated = db.update_generator(generator_id, payload.to_db(), actor=actor_name)
         if updated and payload.modemId:
             platform_store.link_modem_to_generator(payload.modemId, updated["id"], actor_name)
+    except db.GeneratorTagConflictError as exc:  # RCG-06 B02: checada na transação do UPDATE
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail=_generator_integrity_detail(exc)) from exc
     except ValueError as exc:
