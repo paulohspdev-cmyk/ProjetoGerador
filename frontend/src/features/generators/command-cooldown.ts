@@ -12,62 +12,59 @@ export type CommandCooldownEntry = {
   message: string;
 };
 
-type CooldownMap = Record<string, CommandCooldownEntry>;
-
 const listeners = new Set<() => void>();
+const memoryStore = new Map<string, CommandCooldownEntry>();
+let hydrated = false;
 let expiryTimer: number | null = null;
 let unauthorizedBound = false;
-let memoryStore: CooldownMap = {};
 
-function hasSessionStorage(): boolean {
+function hydrateOnce() {
+  if (hydrated) return;
+  hydrated = true;
   try {
-    return typeof window !== "undefined" && typeof window.sessionStorage !== "undefined";
-  } catch {
-    return false;
-  }
-}
-
-function readRawStore(): CooldownMap {
-  if (!hasSessionStorage()) return { ...memoryStore };
-  try {
+    if (typeof window === "undefined" || typeof window.sessionStorage === "undefined") return;
     const raw = window.sessionStorage.getItem(COMMAND_COOLDOWN_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) return;
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return { ...(parsed as CooldownMap) };
-  } catch {
-    return { ...memoryStore };
-  }
-}
-
-function writeRawStore(next: CooldownMap) {
-  memoryStore = { ...next };
-  if (hasSessionStorage()) {
-    try {
-      if (Object.keys(next).length === 0) {
-        window.sessionStorage.removeItem(COMMAND_COOLDOWN_STORAGE_KEY);
-      } else {
-        window.sessionStorage.setItem(COMMAND_COOLDOWN_STORAGE_KEY, JSON.stringify(next));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    for (const [id, entry] of Object.entries(parsed as Record<string, CommandCooldownEntry>)) {
+      if (entry && typeof entry.expiresAt === "number" && !memoryStore.has(id)) {
+        memoryStore.set(id, entry);
       }
-    } catch {
-      // sessionStorage pode falhar em modo privado/quota; mantém memória local.
     }
+  } catch {
+    // sessionStorage indisponível ou bloqueado: segue com memoryStore como fonte primária.
   }
 }
 
-function pruneExpired(now = Date.now()): { store: CooldownMap; changed: boolean } {
-  const current = readRawStore();
-  let changed = false;
-  const next: CooldownMap = {};
-  for (const [id, entry] of Object.entries(current)) {
-    if (entry && typeof entry.expiresAt === "number" && entry.expiresAt > now) {
-      next[id] = entry;
+function mirrorToSessionStorage() {
+  try {
+    if (typeof window === "undefined" || typeof window.sessionStorage === "undefined") return;
+    if (memoryStore.size === 0) {
+      window.sessionStorage.removeItem(COMMAND_COOLDOWN_STORAGE_KEY);
     } else {
+      const serialized: Record<string, CommandCooldownEntry> = {};
+      for (const [id, entry] of memoryStore.entries()) {
+        serialized[id] = entry;
+      }
+      window.sessionStorage.setItem(COMMAND_COOLDOWN_STORAGE_KEY, JSON.stringify(serialized));
+    }
+  } catch {
+    // Espelho best-effort: falha de quota/modo privado nunca apaga memoryStore.
+  }
+}
+
+function pruneExpired(now = Date.now()): boolean {
+  hydrateOnce();
+  let changed = false;
+  for (const [id, entry] of memoryStore.entries()) {
+    if (!entry || typeof entry.expiresAt !== "number" || entry.expiresAt <= now) {
+      memoryStore.delete(id);
       changed = true;
     }
   }
-  if (changed) writeRawStore(next);
-  return { store: next, changed };
+  if (changed) mirrorToSessionStorage();
+  return changed;
 }
 
 function notifyAll() {
@@ -81,16 +78,16 @@ function scheduleNextExpiry() {
     expiryTimer = null;
   }
   const now = Date.now();
-  const { store } = pruneExpired(now);
+  pruneExpired(now);
   let earliest = Infinity;
-  for (const entry of Object.values(store)) {
+  for (const entry of memoryStore.values()) {
     if (entry.expiresAt < earliest) earliest = entry.expiresAt;
   }
   if (!Number.isFinite(earliest)) return;
   const delay = Math.max(0, earliest - now);
   expiryTimer = window.setTimeout(() => {
     expiryTimer = null;
-    const { changed } = pruneExpired(Date.now());
+    const changed = pruneExpired(Date.now());
     if (changed) notifyAll();
     scheduleNextExpiry();
   }, delay);
@@ -110,8 +107,8 @@ export function getCommandCooldown(
   generatorId: string,
   now = Date.now(),
 ): CommandCooldownEntry | null {
-  const { store } = pruneExpired(now);
-  return store[generatorId] ?? null;
+  pruneExpired(now);
+  return memoryStore.get(generatorId) ?? null;
 }
 
 export function setCommandCooldown(
@@ -121,35 +118,36 @@ export function setCommandCooldown(
   now = Date.now(),
 ): CommandCooldownEntry {
   ensureUnauthorizedListener();
-  const { store } = pruneExpired(now);
+  pruneExpired(now);
   const entry: CommandCooldownEntry = {
     action: input.action,
     expectedRunning: input.expectedRunning,
     message: input.message,
     expiresAt: now + durationMs,
   };
-  store[generatorId] = entry;
-  writeRawStore(store);
+  memoryStore.set(generatorId, entry);
+  mirrorToSessionStorage();
   scheduleNextExpiry();
   notifyAll();
   return entry;
 }
 
 export function clearCommandCooldown(generatorId: string) {
-  const { store } = pruneExpired(Date.now());
-  if (!(generatorId in store)) return;
-  delete store[generatorId];
-  writeRawStore(store);
+  pruneExpired(Date.now());
+  if (!memoryStore.delete(generatorId)) return;
+  mirrorToSessionStorage();
   scheduleNextExpiry();
   notifyAll();
 }
 
 export function clearAllCommandCooldowns() {
+  hydrated = true;
   if (expiryTimer !== null && typeof window !== "undefined") {
     window.clearTimeout(expiryTimer);
     expiryTimer = null;
   }
-  writeRawStore({});
+  memoryStore.clear();
+  mirrorToSessionStorage();
   notifyAll();
 }
 

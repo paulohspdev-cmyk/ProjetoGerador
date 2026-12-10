@@ -122,17 +122,18 @@ const fakeSessionStorage = {
 };
 let fakeNow = 1_700_000_000_000;
 
-async function loadCooldownModule() {
+async function loadCooldownModule(storage = fakeSessionStorage) {
   const listeners = new Map();
   const ctx = vm.createContext({
     Date: { now: () => fakeNow },
+    Map,
     Number,
     Object,
     Math,
     JSON,
     Set,
     window: {
-      sessionStorage: fakeSessionStorage,
+      sessionStorage: storage,
       setTimeout: () => 1,
       clearTimeout: () => {},
       addEventListener: (type, fn) => listeners.set(type, fn),
@@ -205,6 +206,57 @@ instanceB.ns.setCommandCooldown(
 );
 instanceB.listeners.get("rc:unauthorized")?.();
 assert.equal(instanceB.ns.getCommandCooldown("gen-1", fakeNow), null);
+
+// 6. sessionStorage com getItem ok (null) mas setItem lançando QuotaExceededError: memória preserva cooldown
+const writeFailingStorage = {
+  getItem: () => null,
+  setItem: () => {
+    throw new Error("QuotaExceededError");
+  },
+  removeItem: () => {
+    throw new Error("QuotaExceededError");
+  },
+};
+const instanceQuota = await loadCooldownModule(writeFailingStorage);
+instanceQuota.ns.setCommandCooldown(
+  "gen-quota",
+  { action: "start", expectedRunning: true, message: "START em andamento (quota)" },
+  60_000,
+  fakeNow,
+);
+const fromMemQuota = instanceQuota.ns.getCommandCooldown("gen-quota", fakeNow + 5_000);
+assert.ok(
+  fromMemQuota,
+  "FAB-0063b: falha em sessionStorage.setItem não pode zerar o cooldown em memória",
+);
+assert.equal(fromMemQuota.message, "START em andamento (quota)");
+assert.equal(instanceQuota.ns.getCommandCooldown("gen-quota", fakeNow + 60_000), null);
+
+// 7. sessionStorage com getItem e setItem lançando SecurityError: memória continua funcionando
+const fullyBlockedStorage = {
+  getItem: () => {
+    throw new Error("SecurityError");
+  },
+  setItem: () => {
+    throw new Error("SecurityError");
+  },
+  removeItem: () => {
+    throw new Error("SecurityError");
+  },
+};
+const instanceBlocked = await loadCooldownModule(fullyBlockedStorage);
+instanceBlocked.ns.setCommandCooldown(
+  "gen-blocked",
+  { action: "stop", expectedRunning: false, message: "STOP em andamento (privado)" },
+  60_000,
+  fakeNow,
+);
+const fromMemBlocked = instanceBlocked.ns.getCommandCooldown("gen-blocked", fakeNow + 1_000);
+assert.ok(
+  fromMemBlocked,
+  "FAB-0063b: falha em sessionStorage.getItem/setItem deve manter cooldown em memória",
+);
+assert.equal(fromMemBlocked.action, "stop");
 
 assert.ok(
   detailSrc.includes("useCommandCooldown(gen.id, model.runningKnown, model.running)") &&
