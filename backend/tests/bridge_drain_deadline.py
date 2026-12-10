@@ -133,6 +133,69 @@ async def main():
     print("32 pedidos simultâneos: 8 na fila, 24 com exceção 6 imediata (sem fila e sem envio); "
           "métrica queueFullRejections=24: OK")
 
+    # 2c) Q01 rev.30 — handoff: 1 em uso + 8 esperando; o dono libera e, ANTES de o 1º waiter
+    #     readquirir o lock, chegam 12 pedidos. A ocupação nunca passa de 1 + 8.
+    class SlowModem(StuckModem):
+        async def drain(self):
+            return None
+
+        def write(self, data):
+            self.sent.append(bytes(data))
+            tid, _p, _l, unit = struct.unpack(">HHHB", data[:7])
+            payload = bridge.mbap(tid, unit, bytes([3, 2, 0, 7]))
+            asyncio.get_running_loop().call_later(0.05, self.reader.feed_data, payload)
+
+    modem4 = SlowModem()
+    attach(port, modem4)
+    port._clear_unit_backoff()
+    rejected_before = port.queue_full_rejections
+    peak = [0]
+
+    async def watch():
+        while True:
+            peak[0] = max(peak[0], port.queue_occupancy)
+            await asyncio.sleep(0)
+
+    watcher = asyncio.create_task(watch())
+    first_wave = [asyncio.create_task(port.transact(200 + i, 1, READ_1)) for i in range(9)]
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert port.queue_occupancy == 9 and port.queue_waiters == 8, (port.queue_occupancy, port.queue_waiters)
+    # As 12 chegadas são criadas DENTRO do release do dono: rodam antes de o 1º waiter acordar e
+    # readquirir o lock (janela do handoff em que lock.locked() é False).
+    second_wave = []
+    real_release = port.remote_lock.release
+
+    def release_and_flood():
+        del port.remote_lock.release  # volta ao método da classe
+        second_wave.extend(asyncio.create_task(port.transact(300 + i, 1, READ_1)) for i in range(12))
+        real_release()
+
+    port.remote_lock.release = release_and_flood
+    while len(second_wave) < 12:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert port.queue_occupancy <= 9, port.queue_occupancy
+    results = await asyncio.gather(*first_wave, *second_wave)
+    watcher.cancel()
+    assert peak[0] <= 9, f"ocupação chegou a {peak[0]} (limite 1 + 8)"
+    rejected = port.queue_full_rejections - rejected_before
+    assert rejected >= 11, rejected  # só cabe 1 vaga liberada pelo 1º
+    assert results.count(bytes([3, 2, 0, 7])) == 21 - rejected
+    print(f"Handoff com 12 chegadas: ocupação máxima {peak[0]} (<= 1 + 8), {rejected} rejeitados "
+          "com exceção 6 imediata, os admitidos entregues: OK")
+
+    # 2d) Comando segurando o lock (fora do transact): no máximo 8 leituras Rapid esperando.
+    await port.remote_lock.acquire()
+    rejected_before = port.queue_full_rejections
+    held = [asyncio.create_task(port.transact(400 + i, 1, READ_1)) for i in range(12)]
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert port.queue_waiters == 8 and port.queue_full_rejections - rejected_before == 4
+    port.remote_lock.release()
+    await asyncio.gather(*held)
+    print("Comando segurando o lock: 8 leituras na fila, 4 rejeitadas: OK")
+
     # 3) RTU: leitura Rapid e caminho privilegiado com drain retido -> DrainTimeout, sessão abortada.
     rtu_port = rt.HardenedRtuBridgePort(15999)
     for label, call in (

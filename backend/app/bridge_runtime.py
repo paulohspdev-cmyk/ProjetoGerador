@@ -589,6 +589,8 @@ class HardenedBridgePort(bridge.BridgePort):
         self.unit_backoff_skips = 0
         self.queue_timeouts = 0
         self.queue_waiters = 0
+        self.queue_occupancy = 0
+        self._rapid_holding = False
         self.queue_full_rejections = 0
 
     @staticmethod
@@ -719,21 +721,31 @@ class HardenedBridgePort(bridge.BridgePort):
         unit = int(unit)
         # RCG-07 I1/H06: fila limitada em QUANTIDADE (no máximo QUEUE_LIMIT esperando) e em
         # DURAÇÃO (QUEUE_TIMEOUT). Fila cheia: exceção 6 imediata, sem entrar na fila nem enviar.
-        if self.remote_lock.locked() and self.queue_waiters >= bridge.QUEUE_LIMIT:
+        # Q01 rev.30: ocupação própria (em uso + esperando), contada ANTES de tentar o lock e
+        # descontada no finally, independente de lock.locked() (sem corrida no handoff). Um
+        # comando segurando o lock (fora do transact) ocupa a vaga de "em uso".
+        foreign_holder = 1 if (self.remote_lock.locked() and not self._rapid_holding) else 0
+        if self.queue_occupancy + foreign_holder >= 1 + bridge.QUEUE_LIMIT:
             self.queue_full_rejections += 1
             return bridge.exception_pdu(function, 6)
-        self.queue_waiters += 1
+        self.queue_occupancy += 1
         try:
-            await asyncio.wait_for(self.remote_lock.acquire(), bridge.QUEUE_TIMEOUT)
-        except asyncio.TimeoutError:
-            self.queue_timeouts += 1
-            return bridge.exception_pdu(function, 6)  # Server Device Busy: nada enviado
+            self.queue_waiters += 1
+            try:
+                await asyncio.wait_for(self.remote_lock.acquire(), bridge.QUEUE_TIMEOUT)
+            except asyncio.TimeoutError:
+                self.queue_timeouts += 1
+                return bridge.exception_pdu(function, 6)  # Server Device Busy: nada enviado
+            finally:
+                self.queue_waiters -= 1
+            self._rapid_holding = True
+            try:
+                return await self._transact_holding_lock(unit, function, pdu)
+            finally:
+                self._rapid_holding = False
+                self.remote_lock.release()
         finally:
-            self.queue_waiters -= 1
-        try:
-            return await self._transact_holding_lock(unit, function, pdu)
-        finally:
-            self.remote_lock.release()
+            self.queue_occupancy -= 1
 
     async def _transact_holding_lock(self, unit, function, pdu):
         loop = asyncio.get_running_loop()
@@ -807,6 +819,7 @@ class HardenedBridgePort(bridge.BridgePort):
             "unitBackoffSkips": self.unit_backoff_skips,
             "queueTimeouts": self.queue_timeouts,
             "queueWaiters": self.queue_waiters,
+            "queueOccupancy": self.queue_occupancy,
             "queueLimit": bridge.QUEUE_LIMIT,
             "queueFullRejections": self.queue_full_rejections,
             "unitHealth": self._unit_health_snapshot(),
