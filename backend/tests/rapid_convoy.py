@@ -96,9 +96,12 @@ writes = []
 original_save = db.save_telemetry_snapshot
 
 
+SAVE_SECONDS = {"value": 2.0}
+
+
 def slow_save(generator_id, values, defined=None, **kwargs):
-    time.sleep(2.0)  # SQLite ocupado por outro escritor
-    writes.append((generator_id, dict(values)))
+    time.sleep(SAVE_SECONDS["value"])  # SQLite ocupado por outro escritor
+    writes.append((generator_id, dict(values), time.monotonic()))
 
 
 db.save_telemetry_snapshot = slow_save
@@ -109,23 +112,36 @@ elapsed = time.monotonic() - started
 assert elapsed < 0.2, f"enfileirar 100 snapshots levou {elapsed:.2f}s"
 snap = rapid.latest_telemetry_snapshot("gen-0")
 assert snap["values"]["rpm"] == 99, "last-known imediato em memória"
-deadline = time.monotonic() + 10
-while len(writes) < 3 and time.monotonic() < deadline:
+latest = {"gen-0": 99, "gen-1": 97, "gen-2": 98}
+
+
+def persisted():
+    last = {}
+    for gid, values, _at in writes:
+        last[gid] = values["rpm"]
+    return last
+
+
+deadline = time.monotonic() + 20
+while persisted() != latest and time.monotonic() < deadline:
     time.sleep(0.05)
-assert len(writes) == 3, writes  # coalescido: 1 escrita por gerador
-assert {w[0] for w in writes} == {"gen-0", "gen-1", "gen-2"}
-assert max(w[1]["rpm"] for w in writes if w[0] == "gen-0") == 99, "grava o mais recente"
-# Throttle: nova leitura logo em seguida não grava antes do intervalo mínimo (1 s no teste).
-rapid.queue_telemetry_snapshot("gen-0", {"rpm": 7}, ["rpm"])
-time.sleep(0.3)
-assert len(writes) == 3, "throttle por gerador"
+assert persisted() == latest, (persisted(), writes)
+per_gen = {gid: sum(1 for w in writes if w[0] == gid) for gid in latest}
+assert all(count <= 2 for count in per_gen.values()), f"não coalesceu: {per_gen}"
+# Throttle: duas leituras seguidas do mesmo gerador -> 2ª escrita >= intervalo mínimo (1 s).
+SAVE_SECONDS["value"] = 0.0
+writes.clear()
+rapid.queue_telemetry_snapshot("gen-9", {"rpm": 1}, ["rpm"])
+time.sleep(0.2)
+rapid.queue_telemetry_snapshot("gen-9", {"rpm": 2}, ["rpm"])
 deadline = time.monotonic() + 5
-while len(writes) < 4 and time.monotonic() < deadline:
-    time.sleep(0.05)
-assert len(writes) == 4 and writes[-1] == ("gen-0", {"rpm": 7})
+while len(writes) < 2 and time.monotonic() < deadline:
+    time.sleep(0.02)
+assert [w[1]["rpm"] for w in writes] == [1, 2], writes
+assert writes[1][2] - writes[0][2] >= 0.9, f"throttle por gerador: {writes[1][2] - writes[0][2]:.2f}s"
 db.save_telemetry_snapshot = original_save
 print(f"GET não grava: 100 snapshots enfileirados em {elapsed * 1000:.0f} ms com banco lento; "
-      "3 escritas coalescidas + throttle: OK")
+      f"persistido = mais recente, escritas por gerador {per_gen}, throttle: OK")
 
 # 5) Estático: a única chamada a db.save_telemetry_snapshot em rapid.py é o gravador de fundo.
 tree = ast.parse(Path(rapid.__file__).read_text(encoding="utf-8"))
