@@ -3,6 +3,7 @@ import { Landmark, Webhook } from "lucide-react";
 
 import { useAuth } from "@/features/auth/AuthProvider";
 import { rcApi, type WebhookApi } from "@/lib/api";
+import { httpRequest } from "@/lib/http-client";
 import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats } from "./kit";
 
 type IntegrationStatus = {
@@ -10,9 +11,7 @@ type IntegrationStatus = {
 };
 
 async function getStatus(): Promise<IntegrationStatus> {
-  const response = await fetch("/api/integrations/status", { credentials: "include" });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json() as Promise<IntegrationStatus>;
+  return httpRequest<IntegrationStatus>("/api/integrations/status");
 }
 
 function errorText(error: unknown) {
