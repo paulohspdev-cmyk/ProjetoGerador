@@ -152,3 +152,20 @@ async def main():
 
 asyncio.run(main())
 print("RC Geradores travas de comando na bridge (A03/M01/M02): OK")
+
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21): socket da bridge revalida a homologação no pack.
+import subprocess as _gate_subprocess  # noqa: E402
+import sys as _gate_sys  # noqa: E402
+from pathlib import Path as _GatePath  # noqa: E402
+
+_gate = _gate_subprocess.run(
+    [_gate_sys.executable, str(_GatePath(__file__).resolve().parent / "bridge_command_gate.py")],
+    cwd=_GatePath(__file__).resolve().parents[1],
+    stdout=_gate_subprocess.PIPE,
+    stderr=_gate_subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert _gate.returncode == 0, _gate.stdout
+print("Gate de homologação no socket da bridge (RCG-07 FAB-0089): OK")
