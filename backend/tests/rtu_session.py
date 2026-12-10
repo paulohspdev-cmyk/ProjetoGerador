@@ -1,9 +1,9 @@
 """Regressão RCG-06 A01/A02: sessão Modbus RTU transparente no reverse TCP.
 
 A01: resposta RTU atrasada (após timeout) era entregue à próxima leitura do mesmo
-Unit/FC/tamanho -> valor errado no SCADA sem erro. Desenho: sessão "suja" após timeout
-(drenagem até silêncio antes do envio) + confirmação do Unit que expirou (uma única
-resposta da classe durante todo o prazo; duas = ambígua, nada entregue).
+Unit/FC/tamanho -> valor errado no SCADA sem erro. Desenho: após timeout do Unit, drenagem
+até silêncio antes do envio + leitura de SINCRONIZAÇÃO com byte count distinto; frames com o
+byte count antigo são descartados e só depois da sonda casar o Unit volta a receber dados.
 A02: frame de outro Unit (escravo lento no RS485) virava ValueError -> clear_remote()
 e backoff de 30 s para TODOS os Units da porta.
 Teste isolado: modem simulado com streams em memória, sem rede.
@@ -47,6 +47,8 @@ class FakeModem:
     def write(self, data: bytes) -> None:
         self.sent.append(bytes(data))
         step = self.script.pop(0) if self.script else None
+        if callable(step):
+            step = step(bytes(data))
         if step is not None:
             delay, payload = step
             asyncio.get_running_loop().call_later(delay, self.reader.feed_data, payload)
@@ -106,87 +108,115 @@ async def a01_stale_buffer_discarded_before_send():
     print("A01 bytes residuais descartados antes do envio: OK")
 
 
+def probe_answer(delay=0.05, prefix=b"", value=0x5050):
+    """Responde à sonda com a quantidade que ela pediu (e opcionalmente algo antes)."""
+
+    def step(request: bytes):
+        unit, quantity = request[0], struct.unpack(">H", request[4:6])[0]
+        assert request[1] == 3 and quantity != 2, f"sonda deveria ter quantidade != 2: {request.hex()}"
+        return delay, prefix + fc03_response(unit, *([value] * quantity))
+
+    return step
+
+
+def sent_quantities(modem):
+    return [struct.unpack(">H", frame[4:6])[0] for frame in modem.sent]
+
+
 async def expire(port, modem, unit=3, tid=90):
-    """Requisição sem resposta dentro do prazo (0,6 s); libera o backoff para o teste seguir."""
+    """Requisição (ou sonda) sem resposta dentro do prazo (0,6 s); libera o backoff."""
     modem.script = [None]
     result = await port.transact(tid, unit, READ_2)
     assert result == bridge.exception_pdu(3, 11), result.hex()
     port._unit_backoff_until.pop(unit, None)
 
 
-A = fc03_response(3, 0xAAAA, 0xAAAA)  # resposta atrasada da leitura A (endereço 100)
-B = fc03_response(3, 0xBBBB, 0xBBBB)  # resposta da leitura B (endereço 200)
+A = fc03_response(3, 0xAAAA, 0xAAAA)  # resposta antiga da leitura A (endereço 100, 2 registradores)
+B = fc03_response(3, 0xBBBB, 0xBBBB)  # resposta da leitura B (mesmo Unit/FC/quantidade)
 
 
-async def a01_order_late_a_then_b_not_delivered():
-    """Q01 R1: A expira, B é enviado e chega A atrasada seguida de B -> nada entregue."""
+async def a01_q01_r3_old_a_alone_in_window_is_discarded():
+    """Cenário exato do Q01 R3: depois do silêncio, só A antiga chega na janela -> descartada."""
     port, _reader, modem = make_port()
     await expire(port, modem)
-    await asyncio.sleep(1.2)  # além de qualquer janela de graça/backoff curto
-    modem.script = [(0.05, A + B)]
+    modem.sent.clear()
+    modem.script = [(0.05, A)]  # na janela da sonda chega APENAS A antiga
     response = await port.transact(5, 3, READ_2)
-    assert response == bridge.exception_pdu(3, 11), f"valor ambíguo entregue: {response.hex()}"
-    assert port.remote_writer is modem, "ambiguidade não derruba a sessão"
-    assert port.rtu_ambiguous_responses == 1
-    print("A01 ordem A atrasada -> B: nenhuma entregue, sessão mantida: OK")
-    return port, modem
+    assert response == bridge.exception_pdu(3, 11), f"resposta antiga entregue: {response.hex()}"
+    assert sent_quantities(modem) == [1], f"B não pode ser enviado antes da sonda casar: {modem.sent}"
+    snap = port.snapshot()
+    assert snap["rtuStaleFrames"] == 1 and snap["rtuUnsyncedUnits"] == [3], snap
+    assert port.remote_writer is modem
+    port._unit_backoff_until.pop(3, None)
+    # Recuperação: sonda respondida (quantidade nova), depois B normal.
+    modem.sent.clear()
+    modem.script = [probe_answer(), (0.05, B)]
+    response = await port.transact(6, 3, READ_2)
+    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), response.hex()
+    assert port.snapshot()["rtuUnsyncedUnits"] == []
+    print("A01 Q01 R3: A antiga única na janela descartada; B só depois da sonda: OK")
 
 
-async def a01_order_b_then_late_a_not_delivered():
-    """Q01 R2: B chega ANTES da A atrasada -> antes devolvia A; agora nada entregue."""
+async def a01_order_late_a_then_probe_then_b():
     port, _reader, modem = make_port()
     await expire(port, modem)
-    # A atrasada chega 0,25 s depois de B, dentro do prazo de B.
-    modem.script = [(0.05, B)]
+    modem.script = [probe_answer(prefix=A), (0.05, B)]
+    response = await port.transact(7, 3, READ_2)
+    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), f"A entregue: {response.hex()}"
+    assert port.rtu_stale_frames == 1
+    print("A01 ordem A antiga -> sonda -> B: A descartada, B entregue: OK")
+
+
+async def a01_order_b_then_late_a():
+    """A antiga chegando depois de B (após a sonda) fica no buffer e é drenada antes do envio seguinte."""
+    port, _reader, modem = make_port()
+    await expire(port, modem)
     loop = asyncio.get_running_loop()
+    modem.script = [probe_answer(), lambda _req: (0.05, B)]
     original_write = modem.write
 
     def write_then_late_a(data):
         original_write(data)
-        loop.call_later(0.3, modem.reader.feed_data, A)
+        if len(modem.sent) == 3:  # A expirada, sonda, B
+            loop.call_later(0.3, modem.reader.feed_data, A)
 
     modem.write = write_then_late_a
-    response = await port.transact(6, 3, READ_2)
+    response = await port.transact(8, 3, READ_2)
+    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), response.hex()
+    await asyncio.sleep(0.4)
     modem.write = original_write
-    assert response == bridge.exception_pdu(3, 11), f"valor ambíguo entregue: {response.hex()}"
-    assert port.remote_writer is modem
-    print("A01 ordem B -> A atrasada: nenhuma entregue, sessão mantida: OK")
-
-
-async def a01_recovers_after_ambiguity_and_late_a_during_drain():
-    port, modem = await a01_order_late_a_then_b_not_delivered()
-    port._unit_backoff_until.pop(3, None)
-    # A atrasada chega antes do envio: a drenagem até silêncio a descarta.
-    modem.reader.feed_data(A)
     modem.script = [(0.05, fc03_response(3, 0x0C0C, 0x0C0C))]
-    response = await port.transact(7, 3, READ_2)
-    assert response == bytes([3, 4, 0x0C, 0x0C, 0x0C, 0x0C]), response.hex()
-    snap = port.snapshot()
-    assert snap["rtuConfirmUnits"] == [] and snap["rtuSessionDirty"] is False, snap
-    assert snap["rtuDrainedBytes"] >= len(A)
-    print("A01 após ambiguidade: A atrasada drenada antes do envio, leitura seguinte correta: OK")
+    response = await port.transact(9, 3, READ_2)
+    assert response == bytes([3, 4, 0x0C, 0x0C, 0x0C, 0x0C]), f"A entregue a C: {response.hex()}"
+    assert port.rtu_drained_bytes >= len(A)
+    print("A01 ordem B -> A antiga: B entregue; A drenada antes da leitura seguinte: OK")
 
 
 async def a01_mute_unit_then_valid_response():
-    """Unit mudo: timeouts não acumulam pendências; a primeira resposta válida é entregue."""
+    """Unit mudo: sondas falham sem derrubar a porta; quando volta, sonda casa e o dado é entregue."""
     port, _reader, modem = make_port()
     for tid in (10, 11, 12, 13, 14):
         await expire(port, modem, tid=tid)
-    assert port.snapshot()["rtuConfirmUnits"] == [3]
-    modem.script = [(0.05, fc03_response(3, 0x0D0D, 0x0D0D))]
+    snap = port.snapshot()
+    assert snap["rtuUnsyncedUnits"] == [3] and snap["rtuSyncFailures"] == 4, snap
+    stale = port._rtu_stale_byte_counts[3]
+    assert len(stale) == 5, stale  # 1 por timeout; sonda nunca repete byte count antigo
+    modem.script = [probe_answer(), (0.05, fc03_response(3, 0x0D0D, 0x0D0D))]
     response = await port.transact(15, 3, READ_2)
     assert response == bytes([3, 4, 0x0D, 0x0D, 0x0D, 0x0D]), response.hex()
     assert port.remote_writer is modem and port.rtu_correlation_resets == 0
-    assert port.snapshot()["rtuConfirmUnits"] == []
-    print("A01 Unit mudo (5 timeouts) e depois resposta válida: entregue, sessão mantida: OK")
+    assert port.snapshot()["rtuUnsyncedUnits"] == []
+    print("A01 Unit mudo (5 timeouts) e depois resposta válida: sonda casa e dado entregue: OK")
 
 
-async def a01_other_unit_not_delayed_and_late_frame_discarded():
+async def a01_other_unit_not_probed_and_late_frame_discarded():
     port, _reader, modem = make_port()
     await expire(port, modem)
+    modem.sent.clear()
     modem.script = [(0.05, A + fc03_response(4, 5, 6))]
     assert await port.transact(16, 4, READ_2) == bytes([3, 4, 0, 5, 0, 6])
-    print("A01 outro Unit com sessão suja: A atrasada descartada, resposta própria entregue: OK")
+    assert sent_quantities(modem) == [2], "outro Unit não passa por sonda"
+    print("A01 outro Unit: sem sonda; A antiga descartada; resposta própria entregue: OK")
 
 
 async def a01_link_never_quiet_resets_session():
@@ -201,21 +231,24 @@ async def a01_link_never_quiet_resets_session():
             loop.call_later(0.05, chatter)
 
     chatter()
+    started = loop.time()
     response = await port.transact(17, 3, READ_2)
+    assert loop.time() - started < port.rtu_drain_limit + 0.2, "drenagem passou do limite"
     assert response == bridge.exception_pdu(3, 11), response.hex()
     assert port.remote_writer is None, "enlace que não silencia deve restabelecer a sessão"
     assert port.rtu_correlation_resets == 1
     await asyncio.sleep(max(0.0, stop - loop.time()) + 0.1)
-    print("A01 enlace que não silencia: sessão restabelecida sem enviar: OK")
+    print("A01 enlace que não silencia: sessão restabelecida dentro do limite, sem enviar: OK")
 
 
 async def main():
     await a02_frame_from_other_unit_is_discarded()
     await a01_stale_buffer_discarded_before_send()
-    await a01_order_b_then_late_a_not_delivered()
-    await a01_recovers_after_ambiguity_and_late_a_during_drain()
+    await a01_q01_r3_old_a_alone_in_window_is_discarded()
+    await a01_order_late_a_then_probe_then_b()
+    await a01_order_b_then_late_a()
     await a01_mute_unit_then_valid_response()
-    await a01_other_unit_not_delayed_and_late_frame_discarded()
+    await a01_other_unit_not_probed_and_late_frame_discarded()
     await a01_link_never_quiet_resets_session()
 
 
