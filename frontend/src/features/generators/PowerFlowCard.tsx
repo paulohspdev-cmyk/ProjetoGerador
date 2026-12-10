@@ -143,6 +143,8 @@ export type CardCommandFeedback = {
   text: string;
 };
 
+export const IN_PROGRESS_COOLDOWN_MS = 60_000;
+
 export function classifyCardCommandFeedback(
   label: string,
   result: {
@@ -152,6 +154,12 @@ export function classifyCardCommandFeedback(
     reason?: string | null | undefined;
   },
 ): CardCommandFeedback {
+  if (result.state === "in_progress") {
+    return {
+      tone: "warning",
+      text: result.reason || `Comando ${label} em andamento, aguarde — não repita o comando`,
+    };
+  }
   const failed = result.ok === false || result.state === "failed" || result.state === "rejected";
   const confirmed = !failed && result.ok === true && result.feedback_confirmed === true;
   if (confirmed) {
@@ -178,12 +186,21 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
   const confirmCmd = useCommandGuard();
   const { alarms: industrialAlarms, error: alarmsError } = useActiveIndustrialAlarmsState();
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
+  const [inProgressCooldown, setInProgressCooldown] = useState<{
+    action: IndustrialCommandAction;
+    expectedRunning: boolean | null;
+  } | null>(null);
   const [commandMessage, setCommandMessage] = useState<CardCommandFeedback | null>(null);
   useEffect(() => {
     if (!commandMessage || commandMessage.tone !== "success") return;
     const timer = window.setTimeout(() => setCommandMessage(null), 4000);
     return () => window.clearTimeout(timer);
   }, [commandMessage]);
+  useEffect(() => {
+    if (!inProgressCooldown) return;
+    const timer = window.setTimeout(() => setInProgressCooldown(null), IN_PROGRESS_COOLDOWN_MS);
+    return () => window.clearTimeout(timer);
+  }, [inProgressCooldown]);
 
   const telemetry = readGeneratorTelemetry(gen);
   const {
@@ -349,8 +366,18 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
     [gen, industrialAlarms],
   );
 
+  useEffect(() => {
+    if (!inProgressCooldown || inProgressCooldown.expectedRunning === null) return;
+    if (runningKnown && running === inProgressCooldown.expectedRunning) {
+      setInProgressCooldown(null);
+    }
+  }, [inProgressCooldown, running, runningKnown]);
+
   const canOperate =
-    can("operate") && !gen.telemetryStale && (gen.status === "online" || gen.status === "alerta");
+    can("operate") &&
+    inProgressCooldown === null &&
+    !gen.telemetryStale &&
+    (gen.status === "online" || gen.status === "alerta");
   const canAction = (action: IndustrialCommandAction) =>
     canOperate && gen.capabilities?.[action] === true;
   const canStart = canAction("start") && runningKnown && !running;
@@ -358,12 +385,19 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
 
   const runCommand = async (action: IndustrialCommandAction) => {
     const label = action.toUpperCase().replaceAll("_", " ");
-    if (!canAction(action) || commandBusy || !confirmCmd(label)) return;
+    if (!canAction(action) || commandBusy || inProgressCooldown !== null || !confirmCmd(label))
+      return;
 
     setCommandBusy(action);
     setCommandMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
+      if ((result.state as string | undefined) === "in_progress") {
+        setInProgressCooldown({
+          action,
+          expectedRunning: action === "start" ? true : action === "stop" ? false : null,
+        });
+      }
       setCommandMessage(classifyCardCommandFeedback(label, result));
       await refresh();
     } catch (error) {

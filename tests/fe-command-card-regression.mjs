@@ -46,7 +46,28 @@ for (const label of ["START", "STOP"]) {
     "error",
     `${label}: state=rejected deve prevalecer sobre flags positivos`,
   );
+  const inProg = classifyCardCommandFeedback(label, {
+    ok: false,
+    feedback_confirmed: false,
+    state: "in_progress",
+  });
+  assert.equal(inProg.tone, "warning", `${label}: in_progress deve ser warning`);
+  assert.match(inProg.text, /em andamento.*não repita/i);
+  assert.equal(
+    classifyCardCommandFeedback(label, { ok: true, feedback_confirmed: true, state: "in_progress" })
+      .tone,
+    "warning",
+    `${label}: in_progress nunca pode virar success`,
+  );
 }
+
+assert.ok(
+  card.includes("export const IN_PROGRESS_COOLDOWN_MS = 60_000;") &&
+    card.includes("inProgressCooldown === null") &&
+    card.includes('=== "in_progress"') &&
+    card.includes("running === inProgressCooldown.expectedRunning"),
+  "FAB-0063b: card vertical deve desabilitar comandos por 60s ou até mudança de estado em in_progress",
+);
 
 assert.ok(
   card.includes('if (!commandMessage || commandMessage.tone !== "success") return;'),
