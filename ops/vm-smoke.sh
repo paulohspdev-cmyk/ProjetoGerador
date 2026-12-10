@@ -187,7 +187,11 @@ done
 if [[ ${#BRIDGE_STATUS_FILES[@]} -eq 0 ]]; then
   fail "status da bridge ausente em /run/rc-geradores"
 elif [[ ! -f "$BASE/ops/bridge_metrics_check.py" ]]; then
-  info "verificador de metricas da bridge ausente neste release"
+  if (( REQUIRE_BRIDGE_METRICS == 1 )); then
+    fail "verificador de metricas da bridge ausente com --require-bridge-metrics (sem evidencia do contrato v1)"
+  else
+    info "verificador de metricas da bridge ausente neste release"
+  fi
 else
   METRICS_RC=0
   METRICS_ARGS=()

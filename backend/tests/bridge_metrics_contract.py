@@ -108,6 +108,25 @@ cases.update({
     "generators [5]": (lambda s: s["ports"][0].update(generators=[5]), "item invalido"),
     "process lista": (lambda s: s.update(process=[]), "process: ausente ou nao e objeto"),
 })
+# Q01 rev. 04: tipos estritos (bool nao e numero; texto nao e numero).
+cases.update({
+    "versao bool": (lambda s: s.update(metricsVersion=True), "metricsVersion True"),
+    "versao texto": (lambda s: s.update(metricsVersion="1"), "metricsVersion '1'"),
+    "versao float": (lambda s: s.update(metricsVersion=1.0), "metricsVersion 1.0"),
+    "waitMsP95 texto": (lambda s: s["ports"][0]["metrics"]["queue"].update(waitMsP95="bad"), "waitMsP95: deve ser numero"),
+    "waitMsP95 bool": (lambda s: s["ports"][0]["metrics"]["queue"].update(waitMsP95=True), "waitMsP95: deve ser numero"),
+    "latencia texto": (lambda s: s["ports"][0]["metrics"]["latencyMs"].update(p95="420"), "p95: deve ser numero"),
+    "lag bool": (lambda s: s["process"]["loopLagMs"].update(max=True), "max: deve ser numero"),
+    "contador bool": (lambda s: s["ports"][0]["metrics"]["requests"].update(ok=True), "contador deve ser inteiro"),
+    "contador float": (lambda s: s["process"].update(fds=55.0), "contador deve ser inteiro"),
+    "updatedAt bool": (lambda s: s.update(updatedAt=True), "status desatualizado"),
+    "lastValidResponseAt texto": (lambda s: s["ports"][0]["metrics"].update(lastValidResponseAt="ontem"), "lastValidResponseAt"),
+    "lastOkAt bool": (lambda s: s["ports"][0]["units"][0].update(lastOkAt=False), "lastOkAt"),
+    "backoffUntil texto": (lambda s: s["ports"][0]["units"][0].update(backoffUntil="x"), "backoffUntil"),
+    "unit fora de faixa": (lambda s: s["ports"][0]["units"][0].update(unit=300), "fora de 0..255"),
+    "instance numero": (lambda s: s.update(instance=5), "instance: deve ser texto"),
+    "instance ausente": (lambda s: s.pop("instance"), "instance ausente"),
+})
 for name, (fn, expected) in cases.items():
     rc, out = run(mutated(fn))
     assert rc == 1 and expected in out, f"{name}: rc={rc} {out}"
@@ -146,6 +165,19 @@ if bash:
     block = SMOKE.read_text(encoding="utf-8")
     block = block[block.index("# RCG-07 FAB-0091: metricas da bridge"):]
     block = block[: block.index("\nfi\n") + 4]
+    # Modo estrito sem verificador instalado = falha (sem evidencia do contrato).
+    for strict, expect_fail in ((1, True), (0, False)):
+        with tempfile.TemporaryDirectory(prefix="rc-smoke-") as tmp:
+            status = Path(tmp, "status.json")
+            status.write_text("{}", encoding="utf-8")
+            script = (
+                f"FAILURES=0\nREQUIRE_BRIDGE_METRICS={strict}\n"
+                "ok(){ echo \"OK   $*\"; }\ninfo(){ echo \"INFO $*\"; }\nfail(){ echo \"ERRO $*\"; FAILURES=$((FAILURES+1)); }\n"
+                f"BASE='{Path(tmp).as_posix()}'\nRC_BRIDGE_STATUS_FILE='{status.as_posix()}'\n"
+                + block + "\necho FAILURES=$FAILURES\n"
+            )
+            result = subprocess.run([bash, "-c", script], capture_output=True, text=True)
+            assert ("FAILURES=0" not in result.stdout) == expect_fail, (strict, result.stdout, result.stderr)
     for fake_rc, fake_out, expect_fail in ((1, "Traceback (most recent call last):\nKeyError: 'x'", True),
                                            (3, "INFO status sem metricsVersion", False),
                                            (0, "OK metricas v1 conferidas em 1 arquivo(s) de status", False),

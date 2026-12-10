@@ -56,6 +56,12 @@ def is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
 
 
+def nullable(obj: dict, key: str, check, where: str, rep: Report, kind: str) -> None:
+    value = obj.get(key)
+    if value is not None and not check(value):
+        rep.error(f"{where}.{key}: deve ser {kind} ou null (recebido {value!r})")
+
+
 def scan_forbidden(node, path: str, rep: Report) -> None:
     if isinstance(node, dict):
         for key, value in node.items():
@@ -100,10 +106,14 @@ def check_status(status: dict, label: str, now: float, rep: Report) -> None:
         rep.error(f"{label}: status desatualizado (updatedAt={updated}; limite {MAX_STATUS_AGE_S} s)")
     elif updated - now > FUTURE_TOLERANCE_S:
         rep.error(f"{label}: updatedAt {updated} no futuro (tolerancia {FUTURE_TOLERANCE_S} s)")
-    if status.get("metricsVersion") != CONTRACT_VERSION:
-        rep.error(f"{label}: metricsVersion {status.get('metricsVersion')!r} diferente de {CONTRACT_VERSION}")
+    version = status.get("metricsVersion")
+    if type(version) is not int or version != CONTRACT_VERSION:  # True == 1 em Python: bool nao vale
+        rep.error(f"{label}: metricsVersion {version!r} diferente de {CONTRACT_VERSION} (inteiro)")
         return
     scan_forbidden(status, label, rep)
+    if "instance" not in status:
+        rep.error(f"{label}: campo instance ausente (string ou null)")
+    nullable(status, "instance", lambda v: isinstance(v, str) and v != "", label, rep, "texto nao vazio")
 
     proc = status.get("process")
     if need(proc, PROCESS_KEYS, f"{label}.process", rep):
@@ -162,7 +172,9 @@ def check_status(status: dict, label: str, now: float, rep: Report) -> None:
                 rep.error(f"{where}.queue.limit {queue['limit']}: fila deve ser finita e <= 8 (H06)")
             if is_count(queue.get("depth")) and is_count(queue.get("limit")) and queue["depth"] > queue["limit"]:
                 rep.error(f"{where}.queue: profundidade {queue['depth']} acima do limite {queue['limit']}")
+            nullable(queue, "waitMsP95", is_number, f"{where}.queue", rep, "numero >= 0")
         percentiles(metrics["latencyMs"], f"{where}.latencyMs", rep)
+        nullable(metrics, "lastValidResponseAt", is_count, where, rep, "epoch inteiro")
         if not is_count(metrics.get("rapidClients")):
             rep.error(f"{where}.rapidClients: contador deve ser inteiro >= 0")
         units = item.get("units")
@@ -175,7 +187,12 @@ def check_status(status: dict, label: str, now: float, rep: Report) -> None:
                 rep.error(f"{where}.units: item invalido {unit!r}")
                 continue
             if need(unit, UNIT_KEYS, f"{where}.unit", rep):
-                counts(unit, ("unit", "requests", "ok", "exception", "timeout", "crcError", "consecutiveFailures"), f"{where}.unit[{unit.get('unit')}]", rep)
+                uwhere = f"{where}.unit[{unit.get('unit')}]"
+                counts(unit, ("unit", "requests", "ok", "exception", "timeout", "crcError", "consecutiveFailures"), uwhere, rep)
+                nullable(unit, "lastOkAt", is_count, uwhere, rep, "epoch inteiro")
+                nullable(unit, "backoffUntil", is_number, uwhere, rep, "epoch")
+                if is_count(unit.get("unit")) and not 0 <= unit["unit"] <= 255:
+                    rep.error(f"{uwhere}: Unit Modbus fora de 0..255")
                 seen.add(unit.get("unit"))
         generators = item.get("generators") or []
         if not isinstance(generators, list):

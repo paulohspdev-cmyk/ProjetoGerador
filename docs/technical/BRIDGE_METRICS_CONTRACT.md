@@ -18,6 +18,14 @@
 
 Convencoes:
 
+- **Tipos estritos.** `metricsVersion` e o inteiro `1`: `true`, `"1"` e `1.0` sao recusados.
+- Booleano nunca vale como numero, e texto nunca vale como numero.
+- Campos anulaveis aceitam o tipo indicado ou `null`:
+  - `instance`: texto nao vazio;
+  - `lastValidResponseAt` e `lastOkAt`: epoch inteiro;
+  - `backoffUntil`: epoch;
+  - `waitMsP95` e percentis: numero >= 0.
+
 - Contadores sao inteiros >= 0, monotonicos desde `process.startedAt`, e zeram no restart.
 - Percentis (`p50`, `p95`, `max`) sao da janela movel dos ultimos 60 s, em ms. Sem amostra: `null`.
 - Horarios em epoch, em segundos (inteiro).
@@ -102,6 +110,7 @@ Limites no smoke:
 3. Bridge anterior ao contrato (sem `metricsVersion`): **INFO**.
    - E compatibilidade operacional, e **nao** evidencia do contrato v1.
    - Na homologacao, rodar com `--require-bridge-metrics`: o verificador recebe `--require-v1` e o status legado vira ERRO.
+   - Nesse modo, a **ausencia do verificador** no release tambem e ERRO. Sem o modo estrito, e so INFO.
 4. Contrato v1, violacao e **ERRO**. O verificador confere:
    - forma de cada objeto e lista (item `null` ou de outro tipo e ERRO, sem traceback);
    - `ports` presente e nao vazio;
