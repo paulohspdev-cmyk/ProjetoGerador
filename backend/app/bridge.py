@@ -15,6 +15,7 @@ homologados para InteliGen 200, com intertravamento e auditoria.
 import asyncio
 import json
 import os
+import socket
 import struct
 import time
 from pathlib import Path
@@ -27,6 +28,54 @@ REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_
 LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
 TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        value = default
+    return min(high, max(low, value))
+
+
+# RCG-07 Setor 4 (1): keepalive TCP + detecção de meio-aberto nas sessões do modem.
+# Ocioso: sondas após KEEPALIVE_IDLE s, a cada KEEPALIVE_INTERVAL s, KEEPALIVE_COUNT falhas
+# = conexão morta (padrão 30 + 10*3 = 60 s). Com dados pendentes sem ACK (modem sumiu no meio
+# do envio), TCP_USER_TIMEOUT (Linux) derruba no mesmo prazo. Sem dependência nova.
+KEEPALIVE_IDLE = _env_int("RC_BRIDGE_KEEPALIVE_IDLE", 30, 5, 3600)
+KEEPALIVE_INTERVAL = _env_int("RC_BRIDGE_KEEPALIVE_INTERVAL", 10, 1, 600)
+KEEPALIVE_COUNT = _env_int("RC_BRIDGE_KEEPALIVE_COUNT", 3, 1, 20)
+keepalive_stats = {"applied": 0, "failed": 0}
+
+
+def configure_keepalive(writer) -> dict:
+    """Liga SO_KEEPALIVE (+ idle/intervalo/contagem e TCP_USER_TIMEOUT quando existirem)."""
+    sock = writer.get_extra_info("socket") if writer is not None else None
+    applied: dict = {}
+    if sock is None:
+        return applied
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        applied["SO_KEEPALIVE"] = 1
+        for name, value in (
+            ("TCP_KEEPIDLE", KEEPALIVE_IDLE),
+            ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL),
+            ("TCP_KEEPCNT", KEEPALIVE_COUNT),
+            ("TCP_USER_TIMEOUT", (KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_COUNT) * 1000),
+        ):
+            option = getattr(socket, name, None)
+            if option is None:
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+                applied[name] = value
+            except OSError:
+                pass  # opção não suportada nesta plataforma: segue com o que foi aplicado
+        keepalive_stats["applied"] += 1
+    except OSError as exc:
+        keepalive_stats["failed"] += 1
+        log(f"keepalive não aplicado: {type(exc).__name__}: {exc}")
+    return applied
 RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
 # Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
 STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
@@ -976,6 +1025,7 @@ class BridgePort:
             await close_writer(writer)
             return
         peer = writer.get_extra_info("peername")
+        configure_keepalive(writer)
         old = self.remote_writer
         if self.remote_reader is not None and self.remote_reader is not reader:
             self._forget_session(self.remote_reader)

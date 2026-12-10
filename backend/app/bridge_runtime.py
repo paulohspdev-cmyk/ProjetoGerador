@@ -498,6 +498,7 @@ class ModemAdmissionPort:
         if self._closing:
             await bridge.close_writer(writer)
             return
+        bridge.configure_keepalive(writer)  # RCG-07 Setor 4 (1)
         peer = writer.get_extra_info("peername")
         address = self._peer_ip(peer)
         now_mono = time.monotonic()
