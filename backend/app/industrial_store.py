@@ -63,6 +63,17 @@ def init_industrial_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_industrial_alarm_active ON industrial_alarms(active,severity,last_seen);
             CREATE INDEX IF NOT EXISTS idx_industrial_alarm_generator ON industrial_alarms(generator_id,active);
 
+            -- RCG-06 FAB-0071: barreira do escritor de alarmes observados (uma linha). A
+            -- geração vigente só é trocada por escrita SQLite, serializada com a transação do
+            -- escritor: o commit de um escritor invalidado é impossível.
+            CREATE TABLE IF NOT EXISTS alarm_writer_fence(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                generation INTEGER NOT NULL DEFAULT 0,
+                claimed_at INTEGER NOT NULL DEFAULT 0,
+                last_commit_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO alarm_writer_fence(id, generation) VALUES (1, 0);
+
             CREATE TABLE IF NOT EXISTS process_events(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at INTEGER NOT NULL,
@@ -172,13 +183,50 @@ def _current_metric_keys(generator: dict | None) -> set[str]:
     return set(metrics)
 
 
-def refresh_observed_alarms(generators: list[dict]) -> int:
+class AlarmCommitRejected(RuntimeError):
+    """A geração do escritor não é mais a vigente: a transação foi revertida."""
+
+
+def claim_alarm_writer() -> int:
+    """Invalida qualquer escritor anterior e devolve a nova geração vigente.
+
+    É uma escrita SQLite (BEGIN IMMEDIATE): espera a transação de um escritor em curso
+    terminar. Depois dela, nenhum escritor com geração antiga consegue confirmar.
+    """
+    init_industrial_db()
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE alarm_writer_fence SET generation=generation+1, claimed_at=? WHERE id=1",
+            (_now(),),
+        )
+        return int(conn.execute("SELECT generation FROM alarm_writer_fence WHERE id=1").fetchone()[0])
+
+
+def refresh_observed_alarms(
+    generators: list[dict],
+    *,
+    preserve_generator_ids=(),
+    writer_generation: int | None = None,
+) -> int:
     """Persiste somente condições que a API/Rapid consegue comprovar.
 
     Alarmes nativos detalhados entram pela mesma estrutura somente quando um
     Controller Pack homologar seus códigos ou bitfields.
+
+    RCG-06 FAB-0071:
+    - ``preserve_generator_ids``: geradores sem observação comprovada neste ciclo (ex.:
+      telemetria pendente). Não geram alarme novo e seus alarmes ativos NÃO são limpos; os
+      demais geradores são aplicados normalmente.
+    - ``writer_generation``: geração obtida em claim_alarm_writer. Dentro da MESMA transação
+      (BEGIN IMMEDIATE, que segura o lock de escrita do SQLite até o COMMIT) é feito um UPDATE
+      condicional da linha de geração; rowcount != 1 -> rollback e AlarmCommitRejected. Como a
+      invalidação (claim_alarm_writer) também é escrita, ela só ocorre antes do BEGIN (o UPDATE
+      falha) ou depois do COMMIT: não há janela entre a checagem e o commit.
     """
     init_industrial_db()
+    preserved = {str(gid) for gid in (preserve_generator_ids or ()) if gid}
+    generators = [g for g in generators if str(g.get("id") or "") not in preserved]
     desired: dict[str, dict] = {}
     for generator in generators:
         gid = str(generator.get("id") or "")
@@ -219,6 +267,16 @@ def refresh_observed_alarms(generators: list[dict]) -> int:
         # antecipado, dois workers podem observar a mesma alarm_key ausente e
         # ambos tentar INSERT, causando UNIQUE constraint em uma das threads.
         conn.execute("BEGIN IMMEDIATE")
+        if writer_generation is not None:
+            fenced = conn.execute(
+                "UPDATE alarm_writer_fence SET last_commit_at=? WHERE id=1 AND generation=?",
+                (now, int(writer_generation)),
+            )
+            if fenced.rowcount != 1:
+                # Exceção dentro do `with db.connect()`: sem commit; close() reverte.
+                raise AlarmCommitRejected(
+                    f"escritor de alarmes geração {writer_generation} não é mais o vigente"
+                )
         rows = conn.execute(
             "SELECT * FROM industrial_alarms WHERE source LIKE 'derived.%' OR source='rapid.metric'"
         ).fetchall()
@@ -254,6 +312,8 @@ def refresh_observed_alarms(generators: list[dict]) -> int:
         for key, previous in existing.items():
             if key in desired or not bool(previous["active"]):
                 continue
+            if str(previous.get("generator_id") or "") in preserved:
+                continue  # sem observação comprovada: mantém o último estado
             conn.execute("UPDATE industrial_alarms SET active=0,cleared_at=?,last_seen=? WHERE alarm_key=?", (now, now, key))
             _insert_event(conn, previous.get("generator_id"), previous.get("asset_id"), previous["source"],
                           "alarm_cleared", "info", previous.get("code") or "", previous.get("message") or key)

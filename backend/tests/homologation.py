@@ -131,3 +131,19 @@ assert dse_proposal["packId"] == "dse/dse-gencomm-v1"
 assert dse_proposal["proposedChanges"]["createModelSpecificProductionPackFor"] == "DSE4520 MKII"
 
 print("Homologation evidence gates: OK")
+
+# RCG-06 FAB-0071: alarmes com preservação por gerador e commit_guard (store).
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+alarms_fence = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "alarms_store_fence.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert alarms_fence.returncode == 0, alarms_fence.stdout
+print("Alarmes: preservação por gerador e commit_guard (RCG-06 FAB-0071): OK")
