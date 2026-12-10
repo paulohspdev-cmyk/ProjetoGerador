@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import contextvars
 import json
+import math
 import os
 import struct
 import time
@@ -129,6 +130,193 @@ _command_authorization: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
+# RCG-07 FAB-0089 (Q01 B3 / E01 N08): estados explícitos do comando e bloqueio de reenvio.
+# Estágios: requested -> authorized -> sent -> protocol_accepted -> feedback_confirmed.
+# Terminais: confirmed | rejected (nada escrito, ou o protocolo recusou) | indeterminate (pode ter
+# sido escrito e o resultado é desconhecido) | expired (prazo vencido antes da escrita, ou feedback
+# não observado no prazo depois de aceito). Falha de log/persistência DEPOIS da escrita nunca vira
+# "falhou". A bridge nunca repete um comando automaticamente.
+#
+# Revisão Q01 05: guarda de reenvio, reserva da intenção, despacho e publicação do desfecho
+# acontecem dentro da MESMA trava por gerador (não bloqueante: um 2º pedido concorrente é
+# recusado sem escrever). A intenção é persistida ("sent") ANTES do despacho; se a bridge morrer
+# depois da escrita e antes do desfecho, o registro "sent" continua bloqueando após o restart.
+# Revisão Q01 09: o bloqueio só é liberado por uma leitura NOVA de RPM feita pela própria bridge
+# (somente leitura, pelo caminho do executor, dentro da trava do gerador), adquirida depois de
+# envio + RC_COMMAND_STATE_SETTLE_SECONDS, com valor finito e na faixa. Nunca pelo snapshot de
+# telemetria (que mistura valores last-known com carimbo global novo). A leitura libera o bloqueio
+# mas NÃO executa o pedido que a disparou: devolve o RPM lido e o operador decide se reenvia.
+COMMAND_STATE_FILE = Path(
+    os.environ.get(
+        "RC_COMMAND_STATE_FILE",
+        str(Path(os.environ.get("RC_DATA_DIR", "/var/lib/rc-geradores")) / "command-state.json"),
+    )
+)
+COMMAND_STATE_SETTLE_SECONDS = int(os.environ.get("RC_COMMAND_STATE_SETTLE_SECONDS", "45"))
+UNRESOLVED_COMMAND_STATES = frozenset({"sent", "indeterminate", "expired"})
+COMMAND_STATE_RPM_MAX = 4000
+_command_outcomes: dict[str, dict] = {}
+_command_outcomes_loaded = False
+_generator_command_locks: dict[str, asyncio.Lock] = {}
+
+
+class CommandResendBlocked(PermissionError):
+    """Último comando do gerador sem resultado conhecido; exige leitura de estado antes."""
+
+
+class CommandRequestExpired(PermissionError):
+    """Prazo do pedido vencido antes da 1ª escrita: nada foi escrito."""
+
+
+def _load_command_outcomes() -> None:
+    global _command_outcomes_loaded
+    if _command_outcomes_loaded:
+        return
+    _command_outcomes_loaded = True
+    try:
+        data = json.loads(COMMAND_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _command_outcomes.update(
+                {str(key): value for key, value in data.items() if isinstance(value, dict)}
+            )
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log(f"estado de comandos ilegível ({COMMAND_STATE_FILE}): {exc}")
+
+
+def _save_command_outcomes() -> bool:
+    try:
+        COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(_command_outcomes, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, COMMAND_STATE_FILE)
+        return True
+    except Exception as exc:
+        log(f"falha ao persistir estado de comandos: {exc}")
+        return False
+
+
+def _valid_rpm(value) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0 <= value <= COMMAND_STATE_RPM_MAX
+    ):
+        raise ValueError(f"leitura de RPM inválida: {value!r}")
+    return int(value)
+
+
+async def read_command_feedback_rpm(executor, generator, port_bridge, unit) -> int:
+    """Leitura NOVA de RPM, somente leitura, pelo caminho do executor (nunca cache/snapshot)."""
+    if executor in ("ig200_privileged", "comap_privileged", "icnt_privileged"):
+        address = {
+            "ig200_privileged": IG200_RPM_ADDRESS,
+            "comap_privileged": IG4_RPM_ADDRESS,
+            "icnt_privileged": ICNT_RPM_ADDRESS,
+        }[executor]
+        return _valid_rpm((await port_bridge.read_registers_privileged(unit, address, 1))[0])
+    if executor not in ("il4_amf25_privileged", "ignt_basebox_privileged"):
+        raise PermissionError(f"executor sem leitura de estado: {executor}")
+    host = str(generator.get("host") or "").strip()
+    tcp_port = int(generator.get("listen_port") or 502)
+    tcp_unit = int(generator.get("modbus_unit") or 1)
+    reader = writer = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, tcp_port), timeout=4.0)
+        if executor == "il4_amf25_privileged":
+            rpm, _tid = await _il4_read_rpm(reader, writer, 0x6900, tcp_unit)
+            return _valid_rpm(rpm)
+        # BaseBox: mesma sequência de leitura do executor (AccessCode = autenticação, sem efeito).
+        tid = 0x5900
+        code = _ignt_basebox_access_code(str(generator.get("id") or ""))
+        auth = await _ignt_tcp_request(reader, writer, tid, tcp_unit, _ignt_access_pdu(code))
+        ensure_write_ok(auth, 16)
+        state, _tid = await _ignt_snapshot(reader, writer, tid, tcp_unit)
+        return _valid_rpm(state.get("rpm"))
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+def _unresolved_outcome(generator_id: str) -> dict | None:
+    _load_command_outcomes()
+    outcome = _command_outcomes.get(str(generator_id))
+    if not outcome or outcome.get("state") not in UNRESOLVED_COMMAND_STATES:
+        return None
+    return outcome
+
+
+async def resolve_resend_block(generator_id, executor, generator, port_bridge, unit) -> dict | None:
+    """Chamado com a trava do gerador. None = sem bloqueio; senão {"reason", "stateRead"}.
+
+    Antes de envio + acomodação: bloqueado. Depois: lê RPM agora (leitura nova); leitura válida
+    libera o bloqueio e devolve o valor; leitura inválida/falha mantém o bloqueio.
+    """
+    outcome = _unresolved_outcome(generator_id)
+    if outcome is None:
+        return None
+    label = f"último {str(outcome.get('action') or '').upper()} terminou {outcome.get('state')}"
+    release_at = int(outcome.get("at") or 0) + COMMAND_STATE_SETTLE_SECONDS
+    if time.time() < release_at:
+        return {
+            "reason": (
+                f"reenvio bloqueado: {label}; leitura de estado só depois de "
+                f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(release_at))}"
+            ),
+            "stateRead": None,
+        }
+    try:
+        rpm = await read_command_feedback_rpm(executor, generator, port_bridge, unit)
+    except Exception as exc:
+        return {
+            "reason": f"reenvio bloqueado: {label}; leitura de estado falhou ({exc})",
+            "stateRead": None,
+        }
+    acquired_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _command_outcomes.pop(str(generator_id), None)
+    _save_command_outcomes()
+    return {
+        "reason": (
+            f"{label}; leitura de estado agora: rpm={rpm} ({acquired_at}). Bloqueio liberado; "
+            "confira o estado e reenvie somente se ainda necessário"
+        ),
+        "stateRead": {"rpm": rpm, "acquiredAt": acquired_at},
+    }
+
+
+def _reserve_command_intent(generator_id: str, action: str) -> bool:
+    """Persiste a intenção ANTES do despacho; sem persistência, nada é enviado."""
+    _load_command_outcomes()
+    previous = _command_outcomes.get(str(generator_id))
+    _command_outcomes[str(generator_id)] = {"state": "sent", "action": action, "at": int(time.time())}
+    if _save_command_outcomes():
+        return True
+    if previous is None:
+        _command_outcomes.pop(str(generator_id), None)
+    else:
+        _command_outcomes[str(generator_id)] = previous
+    return False
+
+
+def _record_command_outcome(generator_id: str, action: str, state: str, written: bool) -> bool:
+    """Publica o desfecho (dentro da trava do gerador). Devolve se o reenvio ficou bloqueado."""
+    _load_command_outcomes()
+    key = str(generator_id)
+    if state in UNRESOLVED_COMMAND_STATES and written:
+        _command_outcomes[key] = {"state": state, "action": action, "at": int(time.time())}
+        _save_command_outcomes()
+        return True
+    _command_outcomes.pop(key, None)
+    _save_command_outcomes()  # se falhar, o "sent" persistido bloqueia após restart (conservador)
+    return False
+
+
 def require_pack_command_homologation(pack, action, generator=None, *, audit: bool = True) -> dict:
     generator = generator or {}
     decision = command_homologation_decision(pack, action, generator.get("id"))
@@ -152,10 +340,16 @@ def require_pack_command_homologation(pack, action, generator=None, *, audit: bo
 
 
 @contextlib.contextmanager
-def command_authorization_scope(pack, action, generator):
+def command_authorization_scope(pack, action, generator, *, deadline=None, trace=None):
     """Escopo da intenção autorizada pelo socket; os executores só escrevem dentro dele."""
     token = _command_authorization.set(
-        {"pack": pack, "action": str(action or "").lower(), "generator": dict(generator or {})}
+        {
+            "pack": pack,
+            "action": str(action or "").lower(),
+            "generator": dict(generator or {}),
+            "deadline": deadline,
+            "trace": trace,
+        }
     )
     try:
         yield
@@ -170,8 +364,18 @@ def authorize_command_write() -> dict:
         raise PermissionError(
             "controle bloqueado: escrita de comando fora de uma intenção autorizada pelo socket"
         )
-    # Revisão Q01 09: instante da decisão capturado UMA vez (UTC + monotônico); a janela é
-    # reavaliada DEPOIS da auditoria gravada e imediatamente antes da escrita.
+    deadline = scope.get("deadline")
+
+    def ensure_deadline() -> None:
+        if deadline is not None and time.time() > float(deadline):
+            raise CommandRequestExpired(
+                "pedido de comando expirou antes da escrita (espera por trava/intertravamento/"
+                "auditoria); nada escrito"
+            )
+
+    ensure_deadline()
+    # Revisão Q01 09: instante da decisão capturado UMA vez (UTC + monotônico); janela e prazo
+    # são reavaliados DEPOIS da auditoria gravada e imediatamente antes da escrita.
     decided_utc = time.time()
     decided_mono = time.monotonic()
     decision = require_pack_command_homologation(scope["pack"], scope["action"], scope["generator"])
@@ -183,6 +387,12 @@ def authorize_command_write() -> dict:
                 "controle bloqueado: janela de validação em campo venceu durante a autorização; "
                 "nada escrito"
             )
+    ensure_deadline()
+    trace = scope.get("trace")
+    if trace is not None:
+        # RCG-07 FAB-0089 (B3/N08): a partir daqui o controlador pode receber a escrita; qualquer
+        # erro é "indeterminate", nunca "falhou".
+        trace["written"] = True
     return decision
 
 
@@ -1485,10 +1695,109 @@ bridges = {}
 control_server = None
 
 
+async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, port, unit, action, stages):
+    """Executada com a trava do gerador: guarda, reserva, despacho e publicação do desfecho."""
+    generator_id = str(generator["id"])
+    block = await resolve_resend_block(generator_id, executor, generator, port_bridge, unit)
+    if block is not None:
+        # Nada escrito: bloqueado, ou leitura de estado feita agora (o pedido não é executado).
+        return {
+            "device": int(req.get("device") or 0), "generator": generator.get("tag"), "port": port,
+            "unit": unit, "executor": executor, "action": action, "ok": False, "accepted": False,
+            "state": "rejected", "stages": stages, "written": False,
+            "resendBlocked": block["stateRead"] is None, "stateRead": block["stateRead"],
+            "error": block["reason"],
+        }
+    stages.append("authorized")
+    deadline = req.get("deadline")
+    deadline = float(deadline) if deadline is not None else None
+    base = {"device": int(req.get("device") or 0), "generator": generator.get("tag"), "port": port,
+            "unit": unit, "executor": executor, "action": action}
+    if deadline is not None and time.time() > deadline:
+        log(f"controle {action}: pedido expirado antes do envio gerador={generator.get('tag')}")
+        return {**base, "ok": False, "accepted": False, "state": "expired", "stages": stages,
+                "written": False, "resendBlocked": False,
+                "error": "pedido de comando expirou antes do envio; nada foi escrito"}
+    if not _reserve_command_intent(generator_id, action):
+        raise PermissionError("intenção do comando não pôde ser persistida; nada foi enviado")
+
+    trace = {"written": False}
+    stages.append("sent")
+    controller_label = executor
+    try:
+        with command_authorization_scope(pack, action, generator, deadline=deadline, trace=trace):
+            if executor == "ig200_privileged":
+                result = await port_bridge.execute_privileged_command(
+                    executor, unit, action, password=req.get("password")
+                )
+                controller_label = "IG200"
+            elif executor == "comap_privileged":
+                result = await port_bridge.execute_privileged_command(executor, unit, action)
+                controller_label = "IG4"
+            elif executor == "ignt_basebox_privileged":
+                result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
+                controller_label = "IG-NT BaseBox"
+            elif executor == "il4_amf25_privileged":
+                result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
+                controller_label = "InteliLite 4 AMF25"
+            else:
+                result = await port_bridge.execute_privileged_command(executor, unit, action)
+                controller_label = "InteliCompact NT"
+    except Exception as exc:
+        written = bool(trace["written"])
+        if written:
+            state = "indeterminate"
+            error = (f"resultado indeterminado após a escrita ({exc}); não reenvie: "
+                     "aguarde a leitura de estado")
+        else:
+            state = "expired" if isinstance(exc, CommandRequestExpired) else "rejected"
+            error = str(exc)
+        blocked = _record_command_outcome(generator_id, action, state, written)
+        try:
+            db.add_event(generator_id, "ERROR", f"Controle remoto {action.upper()} [{state}]: {error}")
+        except Exception:
+            pass
+        log(f"controle privilegiado {state}: {exc}")
+        return {**base, "ok": False, "accepted": False, "error": error, "state": state,
+                "stages": stages, "written": written, "resendBlocked": blocked}
+
+    written = bool(trace["written"])
+    if result.get("accepted") is True:
+        stages.append("protocol_accepted")
+        if result.get("feedback_confirmed") is True:
+            stages.append("feedback_confirmed")
+            state = "confirmed"
+        else:
+            state = "expired"  # aceito, mas o feedback não veio no prazo do contrato
+    else:
+        state = "rejected"
+    response = {**result, **base, "state": state, "stages": stages, "written": written}
+    response["ok"] = state == "confirmed"
+    # Daqui em diante NADA muda o estado: falhas de persistência só são informadas.
+    response["resendBlocked"] = _record_command_outcome(generator_id, action, state, written)
+    try:
+        db.add_event(
+            generator_id,
+            "INFO" if state == "confirmed" else "ERROR",
+            f"Controle remoto {controller_label} {action.upper()} [{state}]: "
+            f"{result.get('reason', '')}; retorno={result.get('return_value', '-')}",
+        )
+        response["eventPersisted"] = True
+    except Exception as exc:
+        response["eventPersisted"] = False
+        log(f"controle {action}: estado {state} mantido; falha ao gravar evento: {exc}")
+    log(
+        f"controle {controller_label} {action}: gerador={generator.get('tag')} "
+        f"unit={unit} estado={state} retorno={result.get('return_value')}"
+    )
+    return response
+
+
 async def handle_control(reader, writer):
-    response = {"ok": False, "error": "requisição inválida"}
+    response = {"ok": False, "error": "requisição inválida", "state": "rejected"}
     generator = None
     action = ""
+    stages = ["requested"]
     try:
         raw = await asyncio.wait_for(reader.readline(), 5)
         if not raw or len(raw) > 4096:
@@ -1553,52 +1862,27 @@ async def handle_control(reader, writer):
             if port_bridge.remote_writer is None:
                 raise ConnectionError(f"modem da porta {port} está desconectado")
 
-        with command_authorization_scope(pack, action, generator):
-            if executor == "ig200_privileged":
-                result = await port_bridge.execute_privileged_command(
-                    executor, unit, action, password=req.get("password")
-                )
-                controller_label = "IG200"
-            elif executor == "comap_privileged":
-                result = await port_bridge.execute_privileged_command(executor, unit, action)
-                controller_label = "IG4"
-            elif executor == "ignt_basebox_privileged":
-                result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
-                controller_label = "IG-NT BaseBox"
-            elif executor == "il4_amf25_privileged":
-                result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
-                controller_label = "InteliLite 4 AMF25"
-            else:
-                result = await port_bridge.execute_privileged_command(executor, unit, action)
-                controller_label = "InteliCompact NT"
-
-        response = {
-            **result,
-            "device": int(req.get("device")),
-            "generator": generator.get("tag"),
-            "port": port,
-            "unit": unit,
-            "executor": executor,
-        }
-        level = "INFO" if result.get("feedback_confirmed") else "ERROR"
-        db.add_event(
-            generator["id"],
-            level,
-            f"Controle remoto {controller_label} {action.upper()}: "
-            f"{result.get('reason', '')}; retorno={result.get('return_value', '-')}",
-        )
-        log(
-            f"controle {controller_label} {action}: gerador={generator.get('tag')} "
-            f"unit={unit} aceito={result.get('accepted')} retorno={result.get('return_value')}"
-        )
+        generator_key = str(generator["id"])
+        lock = _generator_command_locks.setdefault(generator_key, asyncio.Lock())
+        if lock.locked():
+            raise PermissionError("comando já em andamento para este gerador")
+        async with lock:
+            response = await _dispatch_command_locked(
+                req, generator, pack, executor, port_bridge, port, unit, action, stages
+            )
     except Exception as exc:
-        response = {"ok": False, "accepted": False, "error": str(exc), "action": action}
+        # Só falhas ANTES da trava/reserva chegam aqui: nada foi escrito.
+        response = {
+            "ok": False, "accepted": False, "error": str(exc), "action": action,
+            "state": "rejected", "stages": stages, "written": False,
+            "resendBlocked": isinstance(exc, CommandResendBlocked),
+        }
         if generator:
             try:
-                db.add_event(generator["id"], "ERROR", f"Controle remoto IG200 falhou: {exc}")
+                db.add_event(generator["id"], "ERROR", f"Controle remoto {action.upper()} [rejected]: {exc}")
             except Exception:
                 pass
-        log(f"controle privilegiado recusado/falhou: {exc}")
+        log(f"controle privilegiado recusado: {exc}")
     finally:
         try:
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))

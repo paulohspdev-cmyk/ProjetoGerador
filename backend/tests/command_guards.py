@@ -169,3 +169,16 @@ _gate = _gate_subprocess.run(
 )
 assert _gate.returncode == 0, _gate.stdout
 print("Gate de homologação no socket da bridge (RCG-07 FAB-0089): OK")
+
+# RCG-07 FAB-0089 (Q01 B3 / E01 N08): estados explícitos e bloqueio de reenvio no socket.
+_states = _gate_subprocess.run(
+    [_gate_sys.executable, str(_GatePath(__file__).resolve().parent / "bridge_command_states.py")],
+    cwd=_GatePath(__file__).resolve().parents[1],
+    stdout=_gate_subprocess.PIPE,
+    stderr=_gate_subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert _states.returncode == 0, _states.stdout
+print("Estados explícitos do comando e bloqueio de reenvio (RCG-07 FAB-0089 B3/N08): OK")

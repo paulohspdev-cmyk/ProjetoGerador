@@ -1,0 +1,360 @@
+"""RCG-07 FAB-0089 (Q01 B3 / E01 N08): estados explícitos do comando no socket da bridge.
+
+Antes: qualquer exceção depois da escrita (eco inválido, timeout, modem caiu, falha ao gravar o
+evento no SQLite) virava {"accepted": false, "error": ...} e o evento "Controle remoto IG200
+falhou": a API respondia 409 e o operador reenviava um START que pode ter sido executado.
+"""
+
+import asyncio
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+
+tmp = tempfile.TemporaryDirectory(prefix="rc-bridge-states-")
+os.environ["RC_DATA_DIR"] = tmp.name
+os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "bridge-states.db")
+os.environ["RC_ENABLE_IG200_CONTROL"] = "1"
+
+from app import bridge, db  # noqa: E402
+
+bridge.ENABLE_IG200_CONTROL = True
+db.init_db()
+assert bridge.COMMAND_STATE_FILE == Path(tmp.name) / "command-state.json"
+
+IG200 = db.create_generator({
+    "tag": "GEN200", "name": "Gerador 200", "site": "LAB", "enabled": True,
+    "controller_type": "COMAP", "controller_model": "InteliGen 200", "transport": "reverse_tcp",
+    "listen_port": 15001, "modbus_unit": 1, "rapid_device_num": 200,
+})
+bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
+calls = []
+writes = []
+behaviour = {"mode": "confirmed", "delay": 0.0, "gate": None, "entered": None, "rpm": 0}
+reads = []
+
+
+class FakePort:
+    remote_writer = object()
+
+    async def read_registers_privileged(self, unit, address, count):
+        reads.append((unit, address, count))
+        value = behaviour["rpm"]
+        if isinstance(value, Exception):
+            raise value
+        return [value]
+
+    async def execute_privileged_command(self, executor, unit, action, password=None):
+        calls.append(action)
+        mode = behaviour["mode"]
+        if mode == "interlock":
+            raise PermissionError("partida bloqueada: intertravamento")
+        if behaviour["delay"]:
+            await asyncio.sleep(behaviour["delay"])  # espera por trava/intertravamento
+        bridge.authorize_command_write()  # como os executores reais, antes da 1ª escrita
+        writes.append(action)
+        if behaviour["entered"] is not None:
+            behaviour["entered"].set()
+        if behaviour["gate"] is not None:
+            await behaviour["gate"].wait()
+        if mode == "echo_error":
+            raise ValueError("eco FC06 inválido: 0600")
+        if mode == "no_feedback":
+            return {"ok": False, "accepted": True, "feedback_confirmed": False,
+                    "reason": "aceito, sem feedback", "return_value": "0x000001FF"}
+        return {"ok": True, "accepted": True, "feedback_confirmed": True,
+                "reason": "confirmado", "return_value": "0x000001FF"}
+
+
+bridge.bridges[15001] = FakePort()
+
+
+class Writer:
+    def __init__(self):
+        self.data = b""
+
+    def write(self, data):
+        self.data += data
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+def call(action="start", **extra) -> dict:
+    async def run():
+        reader = asyncio.StreamReader()
+        request = {"confirm": "REMOTE_CONTROL_CONFIRMED", "action": action,
+                   "executor": "ig200_privileged", "device": 200, **extra}
+        reader.feed_data((json.dumps(request) + "\n").encode())
+        reader.feed_eof()
+        writer = Writer()
+        await bridge.handle_control(reader, writer)
+        return json.loads(writer.data.decode())
+    return asyncio.run(run())
+
+
+def settle_elapsed() -> None:
+    """Simula a passagem do prazo de acomodação desde o envio (memória e arquivo)."""
+    outcome = bridge._command_outcomes[IG200["id"]]
+    outcome["at"] = int(time.time()) - bridge.COMMAND_STATE_SETTLE_SECONDS - 1
+    assert bridge._save_command_outcomes()
+
+
+def fresh_telemetry(offset: int, values=None) -> None:
+    outcome = bridge._command_outcomes[IG200["id"]]
+    values = {"rpm": 0} if values is None else values
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO generator_telemetry_snapshots(generator_id, values_json, "
+            "defined_json, updated_at) VALUES (?, ?, ?, ?)",
+            (IG200["id"], json.dumps(values), json.dumps(sorted(values)),
+             int(outcome["at"]) + bridge.COMMAND_STATE_SETTLE_SECONDS + offset),
+        )
+
+
+# 1) Confirmado: todos os estágios.
+r = call()
+assert r["state"] == "confirmed" and r["written"] is True and r["resendBlocked"] is False, r
+assert r["stages"] == ["requested", "authorized", "sent", "protocol_accepted", "feedback_confirmed"], r
+print("Confirmado: requested -> authorized -> sent -> protocol_accepted -> feedback_confirmed: OK")
+
+# 2) Falha ao gravar o evento DEPOIS da escrita: continua confirmado (nunca "falhou").
+original_add_event = db.add_event
+
+
+def broken_add_event(*args, **kwargs):
+    raise RuntimeError("database is locked")
+
+
+bridge.db.add_event = broken_add_event
+r = call()
+bridge.db.add_event = original_add_event
+assert r["state"] == "confirmed" and r["accepted"] is True and r["eventPersisted"] is False, r
+assert r["resendBlocked"] is False
+print("Falha de persistência do evento após a escrita: estado confirmado mantido: OK")
+
+# 3) Intertravamento antes da escrita: rejeitado, sem bloqueio.
+behaviour["mode"] = "interlock"
+r = call()
+assert r["state"] == "rejected" and r["written"] is False and r["resendBlocked"] is False, r
+print("Intertravamento antes da escrita: rejected, written=false, sem bloqueio: OK")
+
+# 4) Erro DEPOIS da escrita: indeterminado + bloqueio de reenvio, sem repetição automática.
+behaviour["mode"] = "echo_error"
+calls.clear()
+r = call()
+assert r["state"] == "indeterminate" and r["written"] is True and r["resendBlocked"] is True, r
+assert "não reenvie" in r["error"], r
+assert calls == ["start"], calls
+behaviour["mode"] = "confirmed"
+for action in ("start", "stop"):
+    r = call(action)
+    assert r["state"] == "rejected" and r["resendBlocked"] is True and "reenvio bloqueado" in r["error"], r
+assert calls == ["start"], calls
+print("Erro após a escrita: indeterminate, START/STOP seguintes bloqueados, 1 só escrita: OK")
+
+# 5) Bloqueio persiste a restart da bridge.
+saved = json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))
+assert saved[IG200["id"]]["state"] == "indeterminate", saved
+bridge._command_outcomes.clear()
+bridge._command_outcomes_loaded = False
+r = call()
+assert r["resendBlocked"] is True and calls == ["start"], r
+print("Bloqueio de reenvio sobrevive ao restart (command-state.json): OK")
+
+# 6) Revisão Q01 09: só uma leitura NOVA de RPM, finita e na faixa, feita pela bridge depois da
+# acomodação, libera; snapshot de telemetria (cache) nunca libera.
+reads.clear()
+fresh_telemetry(5, values={"rpm": 1500})  # snapshot "novo" com rpm (last-known): não vale
+r = call()
+assert r["resendBlocked"] is True and "só depois de" in r["error"] and reads == [] and calls == ["start"], r
+settle_elapsed()
+for bad in (float("nan"), float("inf"), -1, 4001, True, ConnectionError("modem caiu")):
+    behaviour["rpm"] = bad
+    r = call()
+    assert r["resendBlocked"] is True and r["stateRead"] is None and calls == ["start"], (bad, r)
+assert len(reads) == 6 and all(item == (1, bridge.IG200_RPM_ADDRESS, 1) for item in reads), reads
+behaviour["rpm"] = 0
+r = call()
+assert r["state"] == "rejected" and r["written"] is False and r["resendBlocked"] is False, r
+assert r["stateRead"]["rpm"] == 0 and "reenvie somente se ainda necessário" in r["error"], r
+assert calls == ["start"], calls  # a leitura libera, mas o pedido que a disparou NÃO é executado
+assert IG200["id"] not in json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))
+r = call()
+assert r["state"] == "confirmed" and calls == ["start", "start"], r
+with db.connect() as conn:
+    conn.execute("DELETE FROM generator_telemetry_snapshots WHERE generator_id=?", (IG200["id"],))
+print("Liberação só por leitura nova de RPM pós-acomodação (NaN/Inf/fora da faixa/falha/snapshot "
+      "não liberam); a leitura não executa o pedido: OK")
+
+# 7) Aceito sem feedback no prazo: expired + bloqueio.
+behaviour["mode"] = "no_feedback"
+r = call()
+assert r["state"] == "expired" and r["stages"][-1] == "protocol_accepted" and r["resendBlocked"] is True, r
+r = call()
+assert r["resendBlocked"] is True and calls == ["start", "start", "start"], (r, calls)
+settle_elapsed()
+r = call()
+assert r["stateRead"] is not None and r["resendBlocked"] is False, r
+behaviour["mode"] = "confirmed"
+print("Aceito sem feedback: expired e bloqueia reenvio até leitura de estado: OK")
+
+# 8) Pedido com prazo vencido: expired antes do envio, nada escrito, sem bloqueio.
+calls.clear()
+r = call(deadline=time.time() - 1)
+assert r["state"] == "expired" and r["written"] is False and calls == [], r
+r = call(deadline=time.time() + 30)
+assert r["state"] == "confirmed" and calls == ["start"], r
+print("Prazo do pedido vencido: expired antes do envio, nada escrito: OK")
+
+def clear_telemetry():
+    with db.connect() as conn:
+        conn.execute("DELETE FROM generator_telemetry_snapshots WHERE generator_id=?", (IG200["id"],))
+
+
+def request_line(action="start", **extra) -> bytes:
+    return (json.dumps({"confirm": "REMOTE_CONTROL_CONFIRMED", "action": action,
+                        "executor": "ig200_privileged", "device": 200, **extra}) + "\n").encode()
+
+
+async def handler_call(action="start", **extra) -> dict:
+    reader = asyncio.StreamReader()
+    reader.feed_data(request_line(action, **extra))
+    reader.feed_eof()
+    writer = Writer()
+    await bridge.handle_control(reader, writer)
+    return json.loads(writer.data.decode())
+
+
+# 9) Revisão Q01 05 (contraprova): A escreve e espera; B concorrente é recusado SEM escrever; A
+# perde o eco -> indeterminate; B depois disso continua bloqueado. Intenção persistida antes.
+clear_telemetry()
+writes.clear()
+calls.clear()
+
+
+async def concurrent():
+    behaviour.update(mode="echo_error", gate=asyncio.Event(), entered=asyncio.Event())
+    first = asyncio.create_task(handler_call())
+    await behaviour["entered"].wait()
+    on_disk = json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))
+    assert on_disk[IG200["id"]]["state"] == "sent", on_disk  # reservado ANTES do desfecho
+    second = await handler_call()
+    behaviour["gate"].set()
+    first_result = await first
+    behaviour.update(gate=None, entered=None, mode="confirmed")
+    third = await handler_call()
+    return first_result, second, third
+
+
+a, b, c = asyncio.run(concurrent())
+assert a["state"] == "indeterminate" and a["resendBlocked"] is True, a
+assert b["state"] == "rejected" and "em andamento" in b["error"] and b["written"] is False, b
+assert c["state"] == "rejected" and c["resendBlocked"] is True, c
+assert writes == ["start"], writes
+print("Concorrência: 2º pedido recusado sem escrever enquanto o 1º está em curso; 1 só escrita; "
+      "intenção 'sent' persistida antes do desfecho: OK")
+
+# 10) Morte da bridge depois da escrita e antes do desfecho: o 'sent' persistido bloqueia no restart.
+bridge._command_outcomes.clear()
+bridge._command_outcomes[IG200["id"]] = {"state": "sent", "action": "start", "at": int(time.time())}
+assert bridge._save_command_outcomes()
+bridge._command_outcomes.clear()
+bridge._command_outcomes_loaded = False
+writes.clear()
+r = call()
+assert r["resendBlocked"] is True and "terminou sent" in r["error"] and writes == [], r
+settle_elapsed()
+r = call()
+assert r["stateRead"] is not None and writes == [], r
+r = call()
+assert r["state"] == "confirmed" and writes == ["start"], r
+print("Intenção 'sent' sem desfecho (processo morreu) bloqueia após o restart até leitura de estado: OK")
+
+# 11) Prazo vence ENQUANTO o executor espera: expired no ponto da escrita, nada escrito, sem bloqueio.
+writes.clear()
+behaviour["delay"] = 0.4
+r = call(deadline=time.time() + 0.2)
+behaviour["delay"] = 0.0
+assert r["state"] == "expired" and r["written"] is False and writes == [] and r["resendBlocked"] is False, r
+assert IG200["id"] not in bridge._command_outcomes
+print("Prazo vencido durante a espera do executor: expired no ponto da escrita, nada escrito: OK")
+
+# 12) Sem persistir a intenção, nada é despachado.
+real_file = bridge.COMMAND_STATE_FILE
+blocker = Path(tmp.name) / "arquivo-no-lugar-do-diretorio"
+blocker.write_text("x")
+bridge.COMMAND_STATE_FILE = blocker / "command-state.json"
+calls.clear()
+r = call()
+bridge.COMMAND_STATE_FILE = real_file
+assert r["state"] == "rejected" and "não pôde ser persistida" in r["error"] and calls == [], r
+print("Falha ao persistir a intenção: rejected, executor não chamado: OK")
+
+# 13) Leitura de estado dos executores TCP diretos (IL4 AMF25 e BaseBox) contra um servidor Modbus
+# TCP local: FC16 só no AccessCode do BaseBox (autenticação), FC03 para o RPM; valor fora da faixa
+# (IL4) e RPM negativo (BaseBox) não liberam.
+import struct  # noqa: E402
+
+bridge._ignt_basebox_access_code = lambda generator_id: "0000"
+
+
+async def direct_probe(executor, rpm_raw):
+    seen = []
+
+    async def serve(reader, writer):
+        try:
+            while True:
+                header = await reader.readexactly(7)
+                tid, _proto, length, unit = struct.unpack(">HHHB", header)
+                pdu = await reader.readexactly(length - 1)
+                seen.append(pdu[0])
+                if pdu[0] == 16:
+                    reply = pdu[:5]
+                else:
+                    reply = bytes([3, 2]) + struct.pack(">H", rpm_raw & 0xFFFF)
+                writer.write(struct.pack(">HHHB", tid, 0, len(reply) + 1, unit) + reply)
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    tcp_port = server.sockets[0].getsockname()[1]
+    original = asyncio.open_connection
+
+    async def redirect(host, port, *args, **kwargs):
+        return await original("127.0.0.1", tcp_port, *args, **kwargs)
+
+    bridge.asyncio.open_connection = redirect
+    try:
+        generator = {"id": "gen-direct", "host": "192.0.2.10", "listen_port": 502, "modbus_unit": 1}
+        try:
+            return await bridge.read_command_feedback_rpm(executor, generator, None, 1), seen
+        except ValueError as exc:
+            return exc, seen
+    finally:
+        bridge.asyncio.open_connection = original
+        server.close()
+        await server.wait_closed()
+
+
+rpm, seen = asyncio.run(direct_probe("il4_amf25_privileged", 1500))
+assert rpm == 1500 and seen == [3], (rpm, seen)
+bad, _seen = asyncio.run(direct_probe("il4_amf25_privileged", 5000))
+assert isinstance(bad, ValueError), bad
+rpm, seen = asyncio.run(direct_probe("ignt_basebox_privileged", 0))
+assert rpm == 0 and seen[0] == 16 and set(seen[1:]) == {3}, (rpm, seen)
+bad, _seen = asyncio.run(direct_probe("ignt_basebox_privileged", -5))
+assert isinstance(bad, ValueError), bad
+print("Leitura de estado TCP direta (IL4/BaseBox): só FC03 (+AccessCode no BaseBox); fora da faixa "
+      "não libera: OK")
+print("RC Geradores estados explícitos do comando na bridge (FAB-0089 B3/N08): OK")
