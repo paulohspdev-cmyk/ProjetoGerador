@@ -28,6 +28,8 @@ LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
 TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
 RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
+# Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
+STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
 CONTROL_SOCKET = os.environ.get("RC_RAPID_CONTROL_SOCKET", "/run/rc-geradores/control.sock")
 ENABLE_IG200_CONTROL = os.environ.get("RC_ENABLE_IG200_CONTROL", "0").strip() == "1"
 ENABLE_IG4_PROD_CONTROL = os.environ.get("RC_ENABLE_IG4_PROD_CONTROL", "0").strip() == "1"
@@ -111,6 +113,56 @@ ICNT_STOP_RETURN = 0x000002FE
 
 def log(message):
     print(f"[rapid-bridge] {message}", flush=True)
+
+
+async def close_writer(writer, timeout=None):
+    """Fecha um StreamWriter sem esperar indefinidamente pelo peer; aborta no limite."""
+    if writer is None:
+        return
+    try:
+        writer.close()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(writer.wait_closed(), STOP_TIMEOUT if timeout is None else timeout)
+    except Exception:
+        transport = getattr(writer, "transport", None)
+        if transport is not None:
+            try:
+                transport.abort()
+            except Exception:
+                pass
+
+
+async def close_server(server, writers=(), label="listener"):
+    """Encerra um listener com clientes conectados sem travar (RCG-06 B01).
+
+    No Python >= 3.12.1, ``Server.wait_closed()`` só retorna depois que todas as
+    conexões aceitas caem. Por isso os clientes são fechados antes da espera, e a
+    espera tem limite: um listener nunca bloqueia a reconciliação nem o SIGTERM.
+    """
+    if server is None:
+        return
+    server.close()
+    close_clients = getattr(server, "close_clients", None)  # Python >= 3.13
+    if close_clients is not None:
+        try:
+            close_clients()
+        except Exception:
+            pass
+    pending = [close_writer(writer) for writer in list(writers)]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    try:
+        await asyncio.wait_for(server.wait_closed(), STOP_TIMEOUT)
+    except TimeoutError:
+        abort_clients = getattr(server, "abort_clients", None)  # Python >= 3.13
+        if abort_clients is not None:
+            try:
+                abort_clients()
+            except Exception:
+                pass
+        log(f"{label}: conexões não encerraram em {STOP_TIMEOUT:g}s; listener fechado mesmo assim")
 
 
 def mbap(tid, unit, pdu):
@@ -668,6 +720,7 @@ class BridgePort:
             )
         self.remote_server = None
         self.local_server = None
+        self.local_writers = set()
         self.remote_reader = None
         self.remote_writer = None
         self.remote_peer = None
@@ -728,15 +781,20 @@ class BridgePort:
         log(f"porta {self.remote_port}: modem em {REMOTE_BIND}:{self.remote_port}; Rapid SCADA em {LOCAL_BIND}:{self.local_port}")
 
     async def stop(self):
-        if self.remote_server:
-            self.remote_server.close()
-            await self.remote_server.wait_closed()
-            self.remote_server = None
-        if self.local_server:
-            self.local_server.close()
-            await self.local_server.wait_closed()
-            self.local_server = None
+        # RCG-06 B01: parar de aceitar, derrubar modem e sessões Rapid e só então
+        # esperar os listeners (com limite). A ordem antiga esperava wait_closed()
+        # com o modem conectado e congelava a reconciliação inteira.
+        remote_server, self.remote_server = self.remote_server, None
+        local_server, self.local_server = self.local_server, None
+        for server in (remote_server, local_server):
+            if server is not None:
+                server.close()
         await self.clear_remote()
+        local_writers = list(self.local_writers)
+        self.local_writers.clear()
+        label = f"porta {self.remote_port}"
+        await close_server(remote_server, (), label)
+        await close_server(local_server, local_writers, f"porta local {self.local_port}")
 
     async def clear_remote(self, only_writer=None):
         writer = self.remote_writer
@@ -747,11 +805,7 @@ class BridgePort:
         self.remote_peer = None
         self.connected_at = None
         if writer:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await close_writer(writer)
 
     async def accept_remote(self, reader, writer):
         peer = writer.get_extra_info("peername")
@@ -1250,6 +1304,7 @@ class BridgePort:
     async def accept_local(self, reader, writer):
         peer = writer.get_extra_info("peername")
         log(f"porta local {self.local_port}: Rapid SCADA conectado de {peer}")
+        self.local_writers.add(writer)
         try:
             while not reader.at_eof():
                 header = await reader.readexactly(7)
@@ -1265,11 +1320,8 @@ class BridgePort:
         except Exception as exc:
             log(f"porta local {self.local_port}: sessão encerrada por erro: {exc}")
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            self.local_writers.discard(writer)
+            await close_writer(writer)
             log(f"porta local {self.local_port}: Rapid SCADA desconectado")
 
 
