@@ -46,8 +46,12 @@ async def _measure_h06_isolation() -> dict:
 
     m_a = ReverseTcpModem("127.0.0.1", p_a.remote_port, bus_a)
     m_b = ReverseTcpModem("127.0.0.1", p_b.remote_port, bus_b)
-    c_a = RapidClient("127.0.0.1", p_a.remote_port, p_a.local_port, p_a.units, poll_interval_s=0.3)
-    c_b = RapidClient("127.0.0.1", p_b.remote_port, p_b.local_port, p_b.units, poll_interval_s=0.2)
+    c_a = RapidClient(
+        "127.0.0.1", p_a.remote_port, p_a.local_port, p_a.units, poll_interval_s=0.3, epoch_provider=bus_a.current_epoch
+    )
+    c_b = RapidClient(
+        "127.0.0.1", p_b.remote_port, p_b.local_port, p_b.units, poll_interval_s=0.2, epoch_provider=bus_b.current_epoch
+    )
 
     try:
         await asyncio.gather(m_a.start(), m_b.start())
@@ -102,13 +106,16 @@ async def _measure_h08_sqlite_lock() -> dict:
     sut_pid = await sut.start(ready_timeout_s=20.0)
     collector = ProcessMetricsCollector(pid=sut_pid, telemetry_file=sut.telemetry_file, interval_s=0.25)
 
+    buses = [ModbusBusSimulator(cfg.remote_port, cfg.units, cfg.framing) for cfg in topo]
     modems = [
-        ReverseTcpModem("127.0.0.1", cfg.remote_port, ModbusBusSimulator(cfg.remote_port, cfg.units, cfg.framing))
-        for cfg in topo
+        ReverseTcpModem("127.0.0.1", cfg.remote_port, bus)
+        for cfg, bus in zip(topo, buses)
     ]
     clients = [
-        RapidClient("127.0.0.1", cfg.remote_port, cfg.local_port, cfg.units, poll_interval_s=0.2)
-        for cfg in topo
+        RapidClient(
+            "127.0.0.1", cfg.remote_port, cfg.local_port, cfg.units, poll_interval_s=0.2, epoch_provider=bus.current_epoch
+        )
+        for cfg, bus in zip(topo, buses)
     ]
 
     try:

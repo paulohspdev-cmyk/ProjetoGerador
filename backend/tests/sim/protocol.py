@@ -1,4 +1,4 @@
-"""Codec Modbus TCP (MBAP) e Modbus RTU (+ CRC16) + oráculo zero-swap."""
+"""Codec Modbus TCP (MBAP) e Modbus RTU (+ CRC16) + oráculo 1:1 com época por pedido."""
 
 from __future__ import annotations
 
@@ -79,17 +79,35 @@ def parse_read_response_pdu(pdu: bytes) -> list[int]:
 
 
 def oracle_register_value(remote_port: int, unit: int, address: int, fc: int = FC_READ_HOLDING) -> int:
-    """Valor determinístico de 16 bits que identifica (porta, unit, fc, endereço).
-
-    Qualquer entrega trocada entre Units, endereços ou portas diverge imediatamente.
-    """
+    """Assinatura determinística de 16 bits para (porta, unit, fc, endereço)."""
     high = ((unit & 0x3F) << 2) | (fc & 0x03)
     low = (address + (remote_port & 0xFF)) & 0xFF
     return ((high & 0xFF) << 8) | low
 
 
-def oracle_registers(remote_port: int, unit: int, address: int, count: int, fc: int = FC_READ_HOLDING) -> list[int]:
-    return [oracle_register_value(remote_port, unit, address + idx, fc) for idx in range(count)]
+def oracle_registers(
+    remote_port: int,
+    unit: int,
+    address: int,
+    count: int,
+    fc: int = FC_READ_HOLDING,
+    *,
+    epoch: int | None = None,
+) -> list[int]:
+    """Gera registradores com época monotônica por pedido (casamento 1:1).
+
+    Quando ``epoch`` é informado e ``count >= 2``, ``reg[0]`` carrega ``epoch & 0xFFFF``
+    e ``reg[1:]`` carregam a assinatura ``(porta, unit, fc, endereço)``.
+    Para ``count == 1``, ``reg[0]`` codifica ``(unit << 10) | (epoch & 0x3FF)``.
+    """
+    if epoch is None:
+        return [oracle_register_value(remote_port, unit, address + idx, fc) for idx in range(count)]
+    if count == 1:
+        return [(((unit & 0x3F) << 10) | (epoch & 0x3FF)) & 0xFFFF]
+    regs = [epoch & 0xFFFF]
+    for idx in range(1, count):
+        regs.append(oracle_register_value(remote_port, unit, address + idx, fc))
+    return regs
 
 
 def verify_oracle_response(
@@ -99,23 +117,95 @@ def verify_oracle_response(
     count: int,
     fc: int,
     pdu: bytes,
-) -> tuple[bool, str]:
-    """Valida a integridade da resposta recebida pelo cliente Rapid."""
+    *,
+    min_epoch_exclusive: int | None = None,
+) -> tuple[bool, str, int | None]:
+    """Valida a integridade 1:1 da resposta recebida pelo cliente Rapid.
+
+    Retorna ``(ok, detail, observed_epoch)``.
+    Se ``min_epoch_exclusive`` for informado, qualquer resposta com ``epoch <= min_epoch_exclusive``
+    (duplicata ou resposta atrasada do mesmo Unit/bloco) é reprovada como violação de integridade.
+    """
     if not pdu:
-        return False, "PDU vazio"
+        return False, "PDU vazio", None
     resp_fc = pdu[0]
     if resp_fc == (fc | 0x80):
-        return True, f"exception:0x{pdu[1]:02x}" if len(pdu) >= 2 else "exception:malformed"
+        detail = f"exception:0x{pdu[1]:02x}" if len(pdu) >= 2 else "exception:malformed"
+        return True, detail, None
     if resp_fc != fc:
-        return False, f"funcao trocada: esperado={fc} recebido={resp_fc}"
+        return False, f"funcao trocada: esperado={fc} recebido={resp_fc}", None
     try:
         regs = parse_read_response_pdu(pdu)
     except ValueError as exc:
-        return False, str(exc)
-    expected = oracle_registers(remote_port, unit, address, count, fc)
-    if regs != expected:
-        return False, (
+        return False, str(exc), None
+    if len(regs) != count:
+        return False, f"quantidade de registradores divergente: esperado={count} recebido={len(regs)}", None
+
+    if min_epoch_exclusive is None:
+        expected = oracle_registers(remote_port, unit, address, count, fc)
+        if regs != expected:
+            return (
+                False,
+                f"ZERO-SWAP VIOLATION porta={remote_port} unit={unit} addr={address} "
+                f"esperado={[hex(x) for x in expected[:4]]} recebido={[hex(x) for x in regs[:4]]}",
+                None,
+            )
+        return True, "ok", None
+
+    # Modo época 1:1
+    if count == 1:
+        obs_unit = (regs[0] >> 10) & 0x3F
+        obs_epoch = regs[0] & 0x3FF
+        if obs_unit != (unit & 0x3F):
+            return False, f"ZERO-SWAP VIOLATION unit esperado={unit} recebido={obs_unit}", obs_epoch
+        min_mod = min_epoch_exclusive & 0x3FF
+        if obs_epoch == min_mod or ((obs_epoch - min_mod) & 0x3FF) > 512:
+            return (
+                False,
+                f"STALE/DUPLICATE EPOCH VIOLATION porta={remote_port} unit={unit} "
+                f"epoch={obs_epoch} <= min_exclusive={min_mod}",
+                obs_epoch,
+            )
+        return True, "ok", obs_epoch
+
+    obs_epoch = regs[0]
+    expected_tail = [oracle_register_value(remote_port, unit, address + idx, fc) for idx in range(1, count)]
+    if regs[1:] != expected_tail:
+        return (
+            False,
             f"ZERO-SWAP VIOLATION porta={remote_port} unit={unit} addr={address} "
-            f"esperado={[hex(x) for x in expected[:4]]} recebido={[hex(x) for x in regs[:4]]}"
+            f"esperado_tail={[hex(x) for x in expected_tail[:3]]} recebido_tail={[hex(x) for x in regs[1:4]]}",
+            obs_epoch,
         )
-    return True, "ok"
+    # Aritmética modular 16-bit: aceita apenas obs_epoch estritamente posterior a min_epoch_exclusive
+    min_mod = min_epoch_exclusive & 0xFFFF
+    delta = (obs_epoch - min_mod) & 0xFFFF
+    if delta == 0 or delta > 32768:
+        return (
+            False,
+            f"STALE/DUPLICATE EPOCH VIOLATION porta={remote_port} unit={unit} addr={address} "
+            f"obs_epoch={obs_epoch} <= min_exclusive={min_mod}",
+            obs_epoch,
+        )
+    return True, "ok", obs_epoch
+
+
+def verify_oracle_epoch_contract() -> None:
+    """Auto-verificação determinística do oráculo 1:1: duplicata e época antiga devem falhar."""
+    pdu_e5 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 1, 1000, 4, FC_READ_HOLDING, epoch=5))
+    ok_new, detail_new, ep = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5, min_epoch_exclusive=4)
+    assert ok_new and detail_new == "ok" and ep == 5, (ok_new, detail_new, ep)
+
+    # Mesma época (duplicata idêntica do mesmo Unit/endereço) -> DEVE FALHAR
+    ok_dup, detail_dup, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5, min_epoch_exclusive=5)
+    assert not ok_dup and "STALE/DUPLICATE EPOCH" in detail_dup, (ok_dup, detail_dup)
+
+    # Época anterior (resposta atrasada) -> DEVE FALHAR
+    ok_old, detail_old, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5, min_epoch_exclusive=6)
+    assert not ok_old and "STALE/DUPLICATE EPOCH" in detail_old, (ok_old, detail_old)
+
+    # Outro Unit no mesmo endereço -> DEVE FALHAR
+    pdu_u2 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 2, 1000, 4, FC_READ_HOLDING, epoch=6))
+    ok_u2, detail_u2, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_u2, min_epoch_exclusive=5)
+    assert not ok_u2 and "ZERO-SWAP VIOLATION" in detail_u2, (ok_u2, detail_u2)
+

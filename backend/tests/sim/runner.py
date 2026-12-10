@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 from .h_criteria import run_h01_to_h12_suite
+from .protocol import verify_oracle_epoch_contract
 from .report_fmt import compare_reports, render_summary_markdown
 from .scale_and_soak import run_multi_instance_scale, run_soak_test
 from .scenarios import run_fault_injection_suite, run_scale_scenario
@@ -34,6 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generators", type=int, default=22, help="Quantidade de geradores")
     parser.add_argument("--instances", type=int, default=1, help="Número de instâncias (modo multi)")
     parser.add_argument("--units-per-port", type=int, default=2, help="Units por porta reverse TCP")
+    parser.add_argument("--admission-ports", type=int, default=4, help="Portas de admissão ativas (default 4)")
     parser.add_argument("--rtu-ratio", type=float, default=0.5, help="Proporção de portas em Modbus RTU (0..1)")
     parser.add_argument("--duration", type=float, default=15.0, help="Duração em segundos (scale/multi/soak dry-run)")
     parser.add_argument("--hours", type=float, default=0.0, help="Duração em horas (modo soak; ex.: 24)")
@@ -74,8 +76,9 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
             rtu_ratio=args.rtu_ratio,
             duration_s=args.duration,
             poll_interval_s=args.poll_interval,
+            admission_port_count=args.admission_ports,
         )
-        rc = 0 if result["integrity_violations"] == 0 and result["responses_ok"] > 0 else 1
+        rc = 0 if result["thresholds_passed"] else 1
         return rc, result
 
     if args.mode == "multi":
@@ -86,8 +89,9 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
             rtu_ratio=args.rtu_ratio,
             duration_s=args.duration,
             poll_interval_s=args.poll_interval,
+            admission_ports_per_instance=args.admission_ports,
         )
-        rc = 0 if result["integrity_violations"] == 0 and result["responses_ok"] > 0 else 1
+        rc = 0 if result["thresholds_passed"] else 1
         return rc, result
 
     if args.mode == "soak":
@@ -105,18 +109,21 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         ok = result["integrity_violations"] == 0 and result["rss_growth_passed"] and result["responses_ok"] > 0
         return (0 if ok else 1), result
 
-    # self-test: escala pequena (8 geradores, 4s) + bateria completa de falhas
+    # self-test: contrato do oráculo 1:1 + escala pequena (8g, 4s, admissão ativa) + bateria de falhas
+    verify_oracle_epoch_contract()
     scale_res = await run_scale_scenario(
         8,
         units_per_port=2,
         rtu_ratio=0.5,
         duration_s=4.0,
         poll_interval_s=0.25,
+        admission_port_count=2,
     )
     faults_res = await run_fault_injection_suite()
     ok = (
         scale_res["integrity_violations"] == 0
         and scale_res["responses_ok"] > 0
+        and scale_res["admission_ports_active"] == 2
         and faults_res["all_passed"]
         and faults_res["integrity_violations"] == 0
     )

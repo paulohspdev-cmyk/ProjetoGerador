@@ -15,7 +15,7 @@ from .controller import ModbusBusSimulator, UnitFaultRule
 from .metrics import ProcessMetricsCollector, summarize_ms
 from .modem import ReverseTcpModem
 from .rapid_client import RapidClient
-from .scenarios import build_topology
+from .scenarios import build_topology, evaluate_scale_thresholds
 
 
 async def run_multi_instance_scale(
@@ -28,6 +28,7 @@ async def run_multi_instance_scale(
     poll_interval_s: float = 1.0,
     base_port_start: int = 35001,
     local_offset: int = 10000,
+    admission_ports_per_instance: int = 4,
 ) -> dict:
     """Executa ``generators`` (ex.: 1000) particionados em ``instances`` (1 ou N) processos da bridge.
 
@@ -60,12 +61,27 @@ async def run_multi_instance_scale(
                 local_offset=local_offset,
                 base_port=next_port,
             )
-            next_port += len(topo) + 10
+            max_remote = max(cfg.remote_port for cfg in topo)
+            adm_ports = [max_remote + 1 + i for i in range(max(0, int(admission_ports_per_instance)))]
+            next_port = max_remote + 1 + len(adm_ports) + 10
             total_ports += len(topo)
 
-            sut = IsolatedBridgeProcess(topo, local_offset=local_offset, bridge_timeout_s=2.0)
+            sut = IsolatedBridgeProcess(
+                topo,
+                local_offset=local_offset,
+                bridge_timeout_s=2.0,
+                admission_ports=adm_ports,
+            )
             suts.append(sut)
-            per_instance_meta.append({"index": idx, "generators": n_gens, "ports": len(topo), "topology": topo})
+            per_instance_meta.append(
+                {
+                    "index": idx,
+                    "generators": n_gens,
+                    "ports": len(topo),
+                    "admission_ports": len(adm_ports),
+                    "topology": topo,
+                }
+            )
 
         t0 = time.monotonic()
         pids = await asyncio.gather(*(s.start(ready_timeout_s=max(30.0, len(s.topology) * 0.25)) for s in suts))
@@ -83,6 +99,7 @@ async def run_multi_instance_scale(
                         cfg.local_port,
                         cfg.units,
                         poll_interval_s=poll_interval_s,
+                        epoch_provider=bus.current_epoch,
                     )
                 )
 
@@ -149,7 +166,10 @@ async def run_multi_instance_scale(
             key=lambda x: x.get("max_ms") or 0.0,
             default=summarize_ms([]),
         )
-        return {
+        adm_cfg_total = sum(m["admission_ports"] for m in per_instance_meta)
+        adm_act_total = sum(len(s.read_status().get("admissionPorts", [])) for s in suts)
+        offered_target = round(generators / poll_interval_s, 2) if poll_interval_s > 0 else 0.0
+        result = {
             "scenario": f"scale-{generators}g-{total_ports}p-{len(suts)}inst",
             "platform": platform.platform(),
             "python": platform.python_version(),
@@ -157,15 +177,20 @@ async def run_multi_instance_scale(
             "generators": generators,
             "ports": total_ports,
             "instances": len(suts),
+            "admission_ports_configured": adm_cfg_total,
+            "admission_ports_active": adm_act_total,
             "units_per_port": units_per_port,
             "duration_s": duration_s,
             "poll_interval_s": poll_interval_s,
+            "base_latency_ms": 2.0,
+            "offered_rate_target_req_s": offered_target,
             "sut_startup_s": startup_s,
             "modems_connected": connected_count,
             "requests_total": total_reqs,
             "responses_ok": total_ok,
             "success_rate_pct": round((total_ok / total_reqs) * 100.0, 2) if total_reqs else 0.0,
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
+            "goodput_ok_per_s": round(total_ok / duration_s, 2) if duration_s > 0 else 0.0,
             "exceptions_0b": total_0b,
             "client_timeouts": total_tout,
             "client_conn_errors": total_err,
@@ -197,6 +222,10 @@ async def run_multi_instance_scale(
             },
             "per_instance": inst_summaries,
         }
+        thresholds_passed, threshold_failures = evaluate_scale_thresholds(result)
+        result["thresholds_passed"] = thresholds_passed
+        result["threshold_failures"] = threshold_failures
+        return result
     finally:
         await asyncio.gather(*(c.stop() for c in all_clients), return_exceptions=True)
         await asyncio.gather(*(m.stop() for m in all_modems), return_exceptions=True)
@@ -230,7 +259,9 @@ async def run_soak_test(
     effective_fault_s = min(fault_interval_s, max(2.0, duration_s / 4.0))
 
     topology = build_topology(generators, units_per_port=units_per_port, rtu_ratio=rtu_ratio)
-    sut = IsolatedBridgeProcess(topology, bridge_timeout_s=2.0)
+    max_remote = max(cfg.remote_port for cfg in topology)
+    adm_ports = [max_remote + 1 + i for i in range(4)]
+    sut = IsolatedBridgeProcess(topology, bridge_timeout_s=2.0, admission_ports=adm_ports)
     sut_pid = await sut.start(ready_timeout_s=max(30.0, len(topology) * 0.25))
     collector = ProcessMetricsCollector(pid=sut_pid, telemetry_file=sut.telemetry_file, interval_s=1.0)
 
@@ -251,6 +282,7 @@ async def run_soak_test(
                     cfg.local_port,
                     cfg.units,
                     poll_interval_s=poll_interval_s,
+                    epoch_provider=bus.current_epoch,
                 )
             )
 

@@ -110,6 +110,8 @@ class IsolatedBridgeProcess:
         replace_active_after_s: int = 30,
         connect_rate_limit: int = 30,
         rtu_quiet_ms: int = 120,
+        unit_backoff_base_s: float = 5.0,
+        admission_ports: list[int] | None = None,
     ) -> None:
         _assert_safe_loopback(bind_host)
         self.topology = topology
@@ -120,6 +122,8 @@ class IsolatedBridgeProcess:
         self.replace_active_after_s = int(replace_active_after_s)
         self.connect_rate_limit = int(connect_rate_limit)
         self.rtu_quiet_ms = int(rtu_quiet_ms)
+        self.unit_backoff_base_s = float(unit_backoff_base_s)
+        self.admission_ports = sorted({int(p) for p in (admission_ports or [])})
 
         self._tmp = tempfile.TemporaryDirectory(prefix="rc-bridge-sim-", ignore_cleanup_errors=True)
         self.data_dir = Path(self._tmp.name)
@@ -154,6 +158,7 @@ class IsolatedBridgeProcess:
         env["RC_RAPID_REPLACE_ACTIVE_AFTER"] = str(self.replace_active_after_s)
         env["RC_RAPID_CONNECT_RATE_LIMIT"] = str(self.connect_rate_limit)
         env["RC_RAPID_RTU_QUIET_MS"] = str(self.rtu_quiet_ms)
+        env["RC_RAPID_UNIT_BACKOFF_BASE"] = str(self.unit_backoff_base_s)
         env["RC_RAPID_REQUIRE_ALLOWLIST"] = "1"
         env["RC_RAPID_REMOTE_ALLOWED_CIDRS"] = "127.0.0.0/8"
         env["RC_RAPID_BRIDGE_STOP_TIMEOUT"] = "2"
@@ -164,7 +169,10 @@ class IsolatedBridgeProcess:
         env["RC_ENABLE_IGNT_BASEBOX_CONTROL"] = "0"
         env["RC_ENABLE_IL4_AMF25_CONTROL"] = "0"
         env["RC_ENABLE_ICNT_CONTROL"] = "0"
-        env.pop("RC_MODEM_ADMISSION_PORTS", None)
+        if self.admission_ports:
+            env["RC_MODEM_ADMISSION_PORTS"] = ",".join(str(p) for p in self.admission_ports)
+        else:
+            env.pop("RC_MODEM_ADMISSION_PORTS", None)
 
         self._log_fh = open(self.log_file, "w", encoding="utf-8")
         self.proc = subprocess.Popen(

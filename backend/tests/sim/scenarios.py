@@ -75,6 +75,54 @@ def _can_bind_secondary_loopback(ip: str = "127.0.0.2") -> bool:
         return False
 
 
+def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str]]:
+    """Aplica os limiares H08/H12 (FAB-0092) ao resultado de escala sem mascarar atrasos."""
+    failures: list[str] = []
+    gens = int(result.get("generators") or 0)
+    viol = int(result.get("integrity_violations") or 0)
+    if viol != 0:
+        failures.append(f"integrity_violations={viol} (esperado 0)")
+
+    succ = float(result.get("success_rate_pct") or 0.0)
+    if succ < 99.9:
+        failures.append(f"success_rate_pct={succ}% (< 99.9%)")
+
+    offered = float(result.get("offered_rate_target_req_s") or 0.0)
+    achieved = float(result.get("throughput_req_per_s") or 0.0)
+    if offered > 0 and achieved < offered * 0.85:
+        failures.append(f"throughput={achieved} req/s (< 85% da carga oferecida {offered} req/s)")
+
+    pm = result.get("process_metrics") or {}
+    lag = pm.get("event_loop_lag") or {}
+    lag_p95 = lag.get("p95_ms")
+    lag_max = lag.get("max_ms")
+    if lag_p95 is not None and lag_p95 >= 20.0:
+        failures.append(f"event_loop_lag.p95={lag_p95}ms (>= 20ms)")
+    if lag_max is not None and lag_max >= 150.0:
+        failures.append(f"event_loop_lag.max={lag_max}ms (>= 150ms)")
+
+    rl = result.get("read_latency") or {}
+    base_lat = float(result.get("base_latency_ms") or 0.0)
+    p95_limit = 25.0 if gens <= 200 else 50.0
+    p99_limit = 100.0 if gens <= 200 else 150.0
+    if rl.get("p95_ms") is not None and (rl["p95_ms"] - base_lat) >= p95_limit:
+        failures.append(f"overhead.p95={round(rl['p95_ms'] - base_lat, 2)}ms (>= {p95_limit}ms)")
+    if rl.get("p99_ms") is not None and (rl["p99_ms"] - base_lat) >= p99_limit:
+        failures.append(f"overhead.p99={round(rl['p99_ms'] - base_lat, 2)}ms (>= {p99_limit}ms)")
+
+    cpu_limit = 30.0 if gens <= 50 else 80.0
+    cpu_avg = pm.get("cpu_pct_avg")
+    if cpu_avg is not None and cpu_avg >= cpu_limit:
+        failures.append(f"cpu_pct_avg={cpu_avg}% (>= {cpu_limit}%)")
+
+    adm_cfg = int(result.get("admission_ports_configured") or 0)
+    adm_act = int(result.get("admission_ports_active") or 0)
+    if adm_cfg > 0 and adm_act < adm_cfg:
+        failures.append(f"admission_ports_active={adm_act} (< configurado {adm_cfg})")
+
+    return len(failures) == 0, failures
+
+
 async def run_scale_scenario(
     generators: int,
     *,
@@ -84,16 +132,20 @@ async def run_scale_scenario(
     poll_interval_s: float = 0.5,
     base_latency_ms: float = 2.0,
     bridge_timeout_s: float = 2.0,
+    admission_port_count: int = 4,
 ) -> dict:
-    """Executa cenário de escala (22, 50, 200 ou 500 geradores) contra a bridge real."""
+    """Executa cenário de escala (22, 50, 200 ou 500 geradores) com admissão ativa contra a bridge real."""
     topology = build_topology(
         generators,
         units_per_port=units_per_port,
         rtu_ratio=rtu_ratio,
     )
+    max_remote = max(cfg.remote_port for cfg in topology)
+    admission_ports = [max_remote + 1 + i for i in range(max(0, int(admission_port_count)))]
     sut = IsolatedBridgeProcess(
         topology,
         bridge_timeout_s=bridge_timeout_s,
+        admission_ports=admission_ports,
     )
 
     started_wall = time.monotonic()
@@ -119,6 +171,7 @@ async def run_scale_scenario(
                 cfg.local_port,
                 cfg.units,
                 poll_interval_s=poll_interval_s,
+                epoch_provider=bus.current_epoch,
             )
             modems.append(modem)
             clients.append(client)
@@ -159,22 +212,28 @@ async def run_scale_scenario(
 
         status_snapshot = sut.read_status()
         ports_status = status_snapshot.get("ports", [])
+        admission_status = status_snapshot.get("admissionPorts", [])
         bridge_connected_ports = sum(1 for p in ports_status if p.get("connected"))
         bridge_timeouts = sum(int(p.get("timeouts") or 0) for p in ports_status)
         bridge_errors = sum(int(p.get("errors") or 0) for p in ports_status)
+        offered_target = round(generators / poll_interval_s, 2) if poll_interval_s > 0 else 0.0
 
-        return {
+        result = {
             "scenario": f"scale-{generators}g-{len(topology)}p",
             "platform": platform.platform(),
             "python": platform.python_version(),
             "unix_control_socket_skipped": sut.unix_control_socket_skipped,
             "generators": generators,
             "ports": len(topology),
+            "admission_ports_configured": len(admission_ports),
+            "admission_ports_active": len(admission_status),
             "units_per_port": units_per_port,
             "rtu_ports": sum(1 for t in topology if t.framing == "modbus_rtu"),
             "tcp_ports": sum(1 for t in topology if t.framing == "modbus_tcp"),
             "duration_s": duration_s,
             "poll_interval_s": poll_interval_s,
+            "base_latency_ms": base_latency_ms,
+            "offered_rate_target_req_s": offered_target,
             "sut_startup_s": startup_s,
             "modems_connected": connected_count,
             "bridge_reported_connected_ports": bridge_connected_ports,
@@ -182,6 +241,7 @@ async def run_scale_scenario(
             "responses_ok": total_ok,
             "success_rate_pct": round((total_ok / total_reqs) * 100.0, 2) if total_reqs else 0.0,
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
+            "goodput_ok_per_s": round(total_ok / duration_s, 2) if duration_s > 0 else 0.0,
             "exceptions_0b": total_0b,
             "exceptions_other": total_other_exc,
             "client_timeouts": total_timeouts,
@@ -193,6 +253,10 @@ async def run_scale_scenario(
             "read_latency": summarize_ms(all_latencies),
             "process_metrics": collector.summary(),
         }
+        thresholds_passed, threshold_failures = evaluate_scale_thresholds(result)
+        result["thresholds_passed"] = thresholds_passed
+        result["threshold_failures"] = threshold_failures
+        return result
     finally:
         await asyncio.gather(*(c.stop() for c in clients), return_exceptions=True)
         await asyncio.gather(*(m.stop() for m in modems), return_exceptions=True)
@@ -214,6 +278,8 @@ async def run_fault_injection_suite() -> dict:
         replace_active_after_s=5,
         connect_rate_limit=15,
         rtu_quiet_ms=100,
+        unit_backoff_base_s=0.5,
+        admission_ports=[base_port + 2, base_port + 3],
     )
     sut_pid = await sut.start(ready_timeout_s=20.0)
     collector = ProcessMetricsCollector(pid=sut_pid, telemetry_file=sut.telemetry_file, interval_s=0.5)
@@ -222,8 +288,22 @@ async def run_fault_injection_suite() -> dict:
     rtu_bus = ModbusBusSimulator(rtu_cfg.remote_port, rtu_cfg.units, framing="modbus_rtu", base_latency_ms=2.0)
     tcp_modem = ReverseTcpModem("127.0.0.1", tcp_cfg.remote_port, tcp_bus, reconnect_delay_s=0.15)
     rtu_modem = ReverseTcpModem("127.0.0.1", rtu_cfg.remote_port, rtu_bus, reconnect_delay_s=0.15)
-    tcp_client = RapidClient("127.0.0.1", tcp_cfg.remote_port, tcp_cfg.local_port, tcp_cfg.units, request_timeout_s=5.0)
-    rtu_client = RapidClient("127.0.0.1", rtu_cfg.remote_port, rtu_cfg.local_port, rtu_cfg.units, request_timeout_s=5.0)
+    tcp_client = RapidClient(
+        "127.0.0.1",
+        tcp_cfg.remote_port,
+        tcp_cfg.local_port,
+        tcp_cfg.units,
+        request_timeout_s=5.0,
+        epoch_provider=tcp_bus.current_epoch,
+    )
+    rtu_client = RapidClient(
+        "127.0.0.1",
+        rtu_cfg.remote_port,
+        rtu_cfg.local_port,
+        rtu_cfg.units,
+        request_timeout_s=5.0,
+        epoch_provider=rtu_bus.current_epoch,
+    )
 
     checks: dict[str, dict] = {}
 
@@ -320,14 +400,15 @@ async def run_fault_injection_suite() -> dict:
             "rtu": [st_rtu_exc, st_rtu_after],
         }
 
-        # 6. Resposta duplicada (não pode desalinhar leitura seguinte)
+        # 6. Resposta duplicada no MESMO Unit e MESMO endereço (oráculo de época 1:1 detectaria duplicata entregue!)
         tcp_bus.set_fault(1, UnitFaultRule(duplicate=True, one_shot=True))
         rtu_bus.set_fault(1, UnitFaultRule(duplicate=True, one_shot=True))
         st_tcp_d1, _, _ = await tcp_client.read_once(1, 3, 1000, 4)
         st_rtu_d1, _, _ = await rtu_client.read_once(1, 3, 1000, 4)
         await asyncio.sleep(0.05)
-        st_tcp_d2, _, _ = await tcp_client.read_once(1, 3, 1004, 4)
-        st_rtu_d2, _, _ = await rtu_client.read_once(1, 3, 1004, 4)
+        # Mesmo Unit 1 e mesmo endereço 1000: só passa se época for estritamente NOVA!
+        st_tcp_d2, _, _ = await tcp_client.read_once(1, 3, 1000, 4)
+        st_rtu_d2, _, _ = await rtu_client.read_once(1, 3, 1000, 4)
         checks["06_duplicate_response"] = {
             "passed": (
                 st_tcp_d1 == "ok"
@@ -341,25 +422,45 @@ async def run_fault_injection_suite() -> dict:
             "rtu": [st_rtu_d1, st_rtu_d2],
         }
 
-        # 7. Resposta atrasada / órfã após timeout (A01 zero-swap em TCP e RTU)
-        # Injeta atraso > bridge_timeout (0.8s) com marcador 0xDEAD no 1º registrador
-        tcp_bus.set_fault(2, UnitFaultRule(delayed_ms=1100.0, override_first_reg=0xDEAD, one_shot=True))
-        rtu_bus.set_fault(2, UnitFaultRule(delayed_ms=1100.0, override_first_reg=0xDEAD, one_shot=True))
+        # 7. Resposta atrasada / órfã após timeout (A01/H01/H02: exige RECUPERAÇÃO REAL "ok" com época nova!)
+        # Injeta atraso > bridge_timeout (0.8s); a resposta atrasada chega com a época antiga
+        tcp_bus.set_fault(2, UnitFaultRule(delayed_ms=1050.0, one_shot=True))
+        rtu_bus.set_fault(2, UnitFaultRule(delayed_ms=1050.0, one_shot=True))
         st_tcp_t1, _, _ = await tcp_client.read_once(2, 3, 1000, 4)
         st_rtu_t1, _, _ = await rtu_client.read_once(2, 3, 1000, 4)
-        await asyncio.sleep(0.5)  # resposta atrasada 0xDEAD chega agora no buffer TCP!
-        # Próxima leitura no mesmo Unit/endereço nunca pode receber 0xDEAD
-        st_tcp_t2, _, _ = await tcp_client.read_once(2, 3, 1000, 4)
-        st_rtu_t2, _, _ = await rtu_client.read_once(2, 3, 1000, 4)
+        await asyncio.sleep(0.6)  # resposta atrasada chega no buffer TCP e backoff de 0.5s expira
+        # Aguarda recuperação real (com 0 violações de época antiga): nunca aprova duas exceções 0x0B!
+        tcp_recovered = False
+        rtu_recovered = False
+        tcp_seq_states = [st_tcp_t1]
+        rtu_seq_states = [st_rtu_t1]
+        rec_deadline = time.monotonic() + 6.0
+        while time.monotonic() < rec_deadline and (not tcp_recovered or not rtu_recovered):
+            if not tcp_recovered:
+                st, _, _ = await tcp_client.read_once(2, 3, 1000, 4)
+                tcp_seq_states.append(st)
+                if st == "ok":
+                    tcp_recovered = True
+            if not rtu_recovered:
+                st, _, _ = await rtu_client.read_once(2, 3, 1000, 4)
+                rtu_seq_states.append(st)
+                if st == "ok":
+                    rtu_recovered = True
+            if not tcp_recovered or not rtu_recovered:
+                await asyncio.sleep(0.25)
         checks["07_delayed_orphan_zero_swap"] = {
             "passed": (
                 st_tcp_t1 == "exception:0x0b"
                 and st_rtu_t1 == "exception:0x0b"
+                and tcp_recovered
+                and rtu_recovered
                 and tcp_client.stats.integrity_violations == 0
                 and rtu_client.stats.integrity_violations == 0
             ),
-            "tcp_after_timeout": [st_tcp_t1, st_tcp_t2],
-            "rtu_after_timeout": [st_rtu_t1, st_rtu_t2],
+            "tcp_sequence": tcp_seq_states,
+            "rtu_sequence": rtu_seq_states,
+            "tcp_recovered_new_epoch": tcp_recovered,
+            "rtu_recovered_new_epoch": rtu_recovered,
             "integrity_violations": tcp_client.stats.integrity_violations + rtu_client.stats.integrity_violations,
         }
 

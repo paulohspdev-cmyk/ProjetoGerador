@@ -68,6 +68,19 @@ class ModbusBusSimulator:
         self.unit_rules: dict[int, UnitFaultRule] = {}
         self.stats = BusStats()
         self._custom_hooks: dict[int, Callable[[int, bytes], UnitFaultRule | None]] = {}
+        self._unit_epoch: dict[int, int] = {int(u): 0 for u in self.units}
+
+    def current_epoch(self, unit: int) -> int:
+        """Retorna a última época emitida pela controladora para ``unit``."""
+        return int(self._unit_epoch.get(int(unit), 0))
+
+    def _next_epoch(self, unit: int) -> int:
+        u = int(unit)
+        nxt = (self._unit_epoch.get(u, 0) + 1) & 0xFFFF
+        if nxt == 0:
+            nxt = 1
+        self._unit_epoch[u] = nxt
+        return nxt
 
     def set_fault(self, unit: int, rule: UnitFaultRule | None) -> None:
         if rule is None:
@@ -130,7 +143,8 @@ class ModbusBusSimulator:
             resp_pdu = build_exception_pdu(fc, rule.modbus_exception)
         elif fc in READ_FUNCTIONS:
             req_fc, addr, count = parse_read_request_pdu(pdu)
-            regs = oracle_registers(self.remote_port, unit, addr, count, req_fc)
+            epoch = self._next_epoch(unit)
+            regs = oracle_registers(self.remote_port, unit, addr, count, req_fc, epoch=epoch)
             if rule is not None and rule.override_first_reg is not None and regs:
                 regs[0] = rule.override_first_reg & 0xFFFF
             resp_pdu = build_read_response_pdu(req_fc, regs)

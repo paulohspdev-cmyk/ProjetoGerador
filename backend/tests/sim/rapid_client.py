@@ -46,6 +46,7 @@ class RapidClient:
         poll_interval_s: float = 0.5,
         request_timeout_s: float = 6.0,
         register_blocks: list[tuple[int, int, int]] | None = None,
+        epoch_provider=None,
     ) -> None:
         self.host = host
         self.remote_port = int(remote_port)
@@ -58,6 +59,8 @@ class RapidClient:
             (FC_READ_HOLDING, 1000, 4),
             (FC_READ_INPUT, 2000, 2),
         ]
+        self._epoch_provider = epoch_provider
+        self._last_accepted_epoch: dict[int, int] = {}
         self.stats = RapidPortStats()
         self._running = False
         self._task: asyncio.Task | None = None
@@ -108,6 +111,15 @@ class RapidClient:
             tid = self._next_tid()
             pdu = build_read_pdu(fc, address, count)
             frame = encode_mbap(tid, unit, pdu)
+            min_epoch_excl: int | None = None
+            if self._epoch_provider is not None:
+                min_epoch_excl = int(self._epoch_provider(unit))
+                prev_acc = self._last_accepted_epoch.get(unit)
+                if prev_acc is not None:
+                    # Garante monotonicidade mesmo se o barramento atrasar
+                    delta = (prev_acc - min_epoch_excl) & 0xFFFF
+                    if 0 < delta < 32768:
+                        min_epoch_excl = prev_acc
             started = time.perf_counter()
             self.stats.requests_sent += 1
             try:
@@ -143,7 +155,15 @@ class RapidClient:
                     self.stats.violation_samples.append(msg)
                 return "integrity_violation", elapsed, resp_pdu
 
-            ok, detail = verify_oracle_response(self.remote_port, unit, address, count, fc, resp_pdu)
+            ok, detail, obs_epoch = verify_oracle_response(
+                self.remote_port,
+                unit,
+                address,
+                count,
+                fc,
+                resp_pdu,
+                min_epoch_exclusive=min_epoch_excl,
+            )
             if not ok:
                 self.stats.integrity_violations += 1
                 if len(self.stats.violation_samples) < 20:
@@ -151,6 +171,8 @@ class RapidClient:
                 return "integrity_violation", elapsed, resp_pdu
 
             if detail == "ok":
+                if obs_epoch is not None:
+                    self._last_accepted_epoch[unit] = obs_epoch
                 self.stats.responses_ok += 1
                 self.stats.latencies_ms.append(elapsed)
                 self.stats.per_unit_ok[unit] = self.stats.per_unit_ok.get(unit, 0) + 1
