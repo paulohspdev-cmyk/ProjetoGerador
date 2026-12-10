@@ -391,6 +391,25 @@ def _rtu_frame(unit: int, pdu: bytes) -> bytes:
     return body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
 
 
+class RtuCorrelationLost(ConnectionError):
+    """RCG-06 A01: o enlace RTU não silenciou; a sessão é restabelecida."""
+
+
+class RtuSessionBarrier(ConnectionError):
+    """RCG-06 A01: Unit voltou a responder após timeout; sessão TCP fechada sem entregar dados."""
+
+
+class RtuSessionChanged(TimeoutError):
+    """RCG-06 A01: o par reader/writer mudou durante a transação; nada entregue nem enviado."""
+
+
+class RtuUnitBlocked(TimeoutError):
+    """RCG-06 A01: Unit com resposta antiga possível e sem prova de sessão limpa; nada entregue."""
+
+
+RTU_MAX_READ_REGISTERS = 125
+
+
 def _validate_rtu_crc(frame: bytes) -> None:
     if len(frame) < 4:
         raise ValueError("frame RTU curto")
@@ -709,6 +728,12 @@ class HardenedBridgePort(bridge.BridgePort):
                 self._unit_backoff_until.pop(unit, None)
                 self._unit_last_response_at[unit] = int(time.time())
                 return response
+            except RtuSessionChanged as exc:
+                bridge.log(
+                    f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}; "
+                    "nada entregue, próxima tentativa usa a sessão nova"
+                )
+                return bridge.exception_pdu(function, 11)
             except asyncio.TimeoutError:
                 self.timeouts += 1
                 failures = int(self._unit_consecutive_timeouts.get(unit, 0)) + 1
@@ -777,19 +802,48 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             raise ValueError(
                 f"timeout RTU inválido na porta {int(remote_port)}: {self.rtu_timeout}"
             )
+        # RCG-06 A01 (desenho R5 validado pelo Q01): RTU não tem transaction id.
+        # Depois de um timeout do Unit X a classe (FC, byte count) expirada fica ANTIGA e X fica
+        # BLOQUEADO: nenhum dado de X é entregue nesta sessão TCP. Uma sonda de vida (classe que
+        # não pode ser confundida com nenhuma antiga) só decide QUANDO reabrir: concluída, a
+        # bridge fecha a sessão TCP do modem sem entregar nada; o modem reconecta e a sessão nova
+        # começa zerada, com drenagem até silêncio antes do 1º envio. Sonda sem resposta: X segue
+        # bloqueado, sem reabrir (escravo mudo não faz a porta oscilar). Sem sonda distinguível:
+        # falha fechada (exceção 11, nada enviado). Estado vinculado ao par reader/writer.
+        quiet_ms = float(os.environ.get("RC_RAPID_RTU_QUIET_MS", "300") or 300)
+        self.rtu_quiet = min(2.0, max(0.05, quiet_ms / 1000.0))
+        self.rtu_drain_limit = max(1.0, self.rtu_timeout + 2 * self.rtu_quiet)
+        self._rtu_state_reader = None
+        self._rtu_dirty = False
+        self._rtu_stale: dict[int, set[tuple[int, int]]] = {}
+        self.rtu_discarded_frames = 0
+        self.rtu_stale_frames = 0
+        self.rtu_drained_bytes = 0
+        self.rtu_liveness_probes = 0
+        self.rtu_probe_expired = 0
+        self.rtu_last_probe_expired: dict | None = None
+        self.rtu_session_reopens = 0
+        self.rtu_blocked_without_probe = 0
+        self.rtu_correlation_resets = 0
 
-    async def _read_rtu_response(
-        self,
-        expected_unit: int,
-        expected_function: int,
-        expected_byte_count: int | None = None,
-    ) -> bytes:
+    def _rtu_session_state(self) -> None:
         reader = self.remote_reader
-        if reader is None:
-            raise ConnectionError("modem desconectado")
+        if self._rtu_state_reader is not reader:
+            self._rtu_state_reader = reader
+            # Sessão nova: estado zerado; drenagem até silêncio antes do 1º envio.
+            self._rtu_dirty = reader is not None
+            self._rtu_stale = {}
 
+    def _mark_rtu_stale(self, reader, unit: int, function: int, byte_count: int) -> None:
+        """Registra resposta possivelmente tardia, só se o estado ainda for desta sessão."""
+        if self._rtu_state_reader is not reader:
+            return
+        self._rtu_dirty = True
+        self._rtu_stale.setdefault(int(unit), set()).add((int(function), int(byte_count)))
+
+    async def _read_rtu_frame(self, reader, deadline: float):
+        """Lê um frame RTU completo com CRC válido: (unit, function, byte_count|None, frame)."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.rtu_timeout
 
         async def read_exactly(count: int) -> bytes:
             remaining = deadline - loop.time()
@@ -800,42 +854,182 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             self.last_rx_at = int(time.time())
             return data
 
-        while True:
-            head = await read_exactly(2)
-            unit, function = head[0], head[1]
-
-            if unit != int(expected_unit):
-                raise ValueError(f"Unit ID RTU inesperado {unit}; esperado {int(expected_unit)}")
-            if function not in (expected_function, expected_function | 0x80):
-                raise ValueError(f"função RTU inesperada {function}; esperada {expected_function}")
-
-            if function & 0x80:
-                tail = await read_exactly(3)
-                frame = head + tail
-                _validate_rtu_crc(frame)
-                return frame[1:-2]
-
-            if function not in bridge.READ_FUNCTIONS:
-                raise PermissionError(f"FC{function:02d} bloqueada no caminho RTU somente leitura")
-
-            byte_count_raw = await read_exactly(1)
-            byte_count = byte_count_raw[0]
-            if byte_count <= 0 or byte_count > 250:
-                raise ValueError(f"byte count RTU inválido: {byte_count}")
-
-            tail = await read_exactly(byte_count + 2)
-            frame = head + byte_count_raw + tail
+        head = await read_exactly(2)
+        unit, function = head[0], head[1]
+        if function & 0x80:
+            frame = head + await read_exactly(3)
             _validate_rtu_crc(frame)
+            return unit, function, None, frame
+        if function not in bridge.READ_FUNCTIONS:
+            # Sem tamanho conhecido não há como delimitar o frame: fluxo perdido.
+            raise ValueError(
+                f"função RTU {function} não delimitável no caminho somente leitura"
+            )
+        byte_count_raw = await read_exactly(1)
+        byte_count = byte_count_raw[0]
+        if byte_count <= 0 or byte_count > 250:
+            raise ValueError(f"byte count RTU inválido: {byte_count}")
+        frame = head + byte_count_raw + await read_exactly(byte_count + 2)
+        _validate_rtu_crc(frame)
+        return unit, function, byte_count, frame
 
-            if expected_byte_count is not None and byte_count != int(expected_byte_count):
-                bridge.log(
-                    f"porta {self.remote_port}: descartando resposta RTU atrasada "
-                    f"Unit {unit} FC{function:02d} byte_count={byte_count}; "
-                    f"esperado={int(expected_byte_count)}"
+    def _log_discarded_rtu(self, unit: int, function: int, byte_count, why: str) -> None:
+        self.rtu_discarded_frames += 1
+        bridge.log(
+            f"porta {self.remote_port}: descartando frame RTU ({why}) Unit {unit} FC{function:02X}"
+            + (f" byte_count={byte_count}" if byte_count is not None else "")
+        )
+
+    def _check_rtu_pair(self, reader, writer, where: str) -> None:
+        if self.remote_reader is not reader or self.remote_writer is not writer:
+            raise RtuSessionChanged(f"sessão do modem trocou {where}")
+
+    async def _drain_rtu_until_quiet(self, reader, writer) -> int:
+        """Descarta tudo até o enlace ficar `rtu_quiet` segundos em silêncio (só neste par)."""
+        if reader is None:
+            return 0
+        loop = asyncio.get_running_loop()
+        limit = loop.time() + self.rtu_drain_limit
+        drained = 0
+        while True:
+            self._check_rtu_pair(reader, writer, "durante a drenagem")
+            if loop.time() >= limit:
+                self.rtu_correlation_resets += 1
+                raise RtuCorrelationLost(
+                    f"porta {self.remote_port}: enlace RTU não silenciou em "
+                    f"{self.rtu_drain_limit:.1f}s; sessão será restabelecida"
                 )
-                continue
+            wait = min(self.rtu_quiet, limit - loop.time())
+            try:
+                data = await asyncio.wait_for(reader.read(512), max(0.001, wait))
+            except asyncio.TimeoutError:
+                if wait < self.rtu_quiet:
+                    continue  # janela truncada pelo limite: não prova silêncio
+                break  # silêncio
+            if not data:
+                self._check_rtu_pair(reader, writer, "durante a drenagem")
+                raise ConnectionError("modem fechou a conexão durante a drenagem RTU")
+            drained += len(data)
+        if drained:
+            self.rtu_drained_bytes += drained
+            bridge.log(
+                f"porta {self.remote_port}: {drained} bytes RTU antigos descartados antes do envio"
+            )
+        return drained
 
-            return frame[1:-2]
+    async def _read_rtu_response(
+        self,
+        expected_unit: int,
+        expected_function: int,
+        expected_byte_count: int | None = None,
+        reader=None,
+    ) -> bytes:
+        reader = reader if reader is not None else self.remote_reader
+        if reader is None:
+            raise ConnectionError("modem desconectado")
+        deadline = asyncio.get_running_loop().time() + self.rtu_timeout
+        unit_class = (int(expected_unit), int(expected_function))
+        try:
+            while True:
+                unit, function, byte_count, frame = await self._read_rtu_frame(reader, deadline)
+                if (unit, function & 0x7F) != unit_class:
+                    # RCG-06 A02: frame íntegro de outro Unit/função; descarta sem derrubar a porta.
+                    self._log_discarded_rtu(unit, function, byte_count, "outro Unit/função")
+                    continue
+                if function & 0x80 or expected_byte_count is None or byte_count == expected_byte_count:
+                    return frame[1:-2]
+                self._log_discarded_rtu(unit, function, byte_count, "tamanho de outra requisição")
+        except asyncio.TimeoutError:
+            if expected_byte_count is not None:
+                self._mark_rtu_stale(reader, expected_unit, expected_function, expected_byte_count)
+            raise
+
+    def _liveness_probe_class(self, unit: int, pdu: bytes):
+        """(função, quantidade, aceita_exceção) distinguível de toda classe antiga, ou None."""
+        stale = self._rtu_stale.get(int(unit), set())
+        original = int(pdu[0])
+        other = 4 if original == 3 else 3
+        stale_functions = {function for function, _ in stale}
+        for function in (other, original):
+            if function not in stale_functions:
+                # FC sem nada antigo: qualquer resposta dela (normal ou exceção) é nova.
+                return function, 1, True
+        quantity = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else 1
+        order = list(range(1, quantity + 1)) + list(range(quantity + 1, RTU_MAX_READ_REGISTERS + 1))
+        for function in (other, original):
+            for candidate in order:
+                if (function, candidate * 2) not in stale:
+                    # Ambas as FCs contaminadas: só resposta NORMAL com tamanho livre conclui.
+                    return function, candidate, False
+        return None
+
+    async def _rtu_liveness_probe(self, unit: int, pdu: bytes, reader, writer) -> None:
+        """Unit bloqueado: decide se a sessão deve ser reaberta. Nunca libera dados."""
+        choice = self._liveness_probe_class(unit, pdu)
+        if choice is None:
+            self.rtu_blocked_without_probe += 1
+            bridge.log(
+                f"porta {self.remote_port}: Unit {unit} bloqueado sem sonda distinguível; "
+                "nada enviado nem entregue até nova sessão"
+            )
+            raise RtuUnitBlocked(f"Unit {unit} bloqueado sem sonda distinguível")
+        function, quantity, accept_exception = choice
+        probe = bytes([function]) + pdu[1:3] + struct.pack(">H", quantity)
+        frame = _rtu_frame(unit, probe)
+        self.rtu_liveness_probes += 1
+        self._check_rtu_pair(reader, writer, "antes do envio da sonda")
+        writer.write(frame)
+        await writer.drain()
+        self.bytes_tx += len(frame)
+        self.last_tx_at = int(time.time())
+        self._check_rtu_pair(reader, writer, "após o envio da sonda")
+        deadline = asyncio.get_running_loop().time() + self.rtu_timeout
+        try:
+            while True:
+                rx_unit, rx_function, byte_count, _frame = await self._read_rtu_frame(reader, deadline)
+                if self.remote_reader is not reader:
+                    break  # sessão trocou durante o await: resultado descartado abaixo
+                if rx_unit != int(unit):
+                    self._log_discarded_rtu(rx_unit, rx_function, byte_count, "outro Unit/função")
+                    continue
+                if (rx_function & 0x7F) == function:
+                    if rx_function & 0x80:
+                        if accept_exception:
+                            break
+                        self._log_discarded_rtu(rx_unit, rx_function, None, "exceção ambígua na sonda")
+                        continue
+                    if byte_count == quantity * 2:
+                        break
+                self.rtu_stale_frames += 1
+                self._log_discarded_rtu(rx_unit, rx_function, byte_count, "resposta antiga de Unit bloqueado")
+        except asyncio.TimeoutError:
+            if self.remote_reader is not reader or self.remote_writer is not writer:
+                raise RtuSessionChanged(f"durante a sonda do Unit {unit}") from None
+            if self.remote_reader is reader:
+                self.rtu_probe_expired += 1
+                self.rtu_last_probe_expired = {
+                    "unit": int(unit), "function": function, "quantity": quantity, "at": int(time.time()),
+                }
+                self._mark_rtu_stale(reader, unit, function, quantity * 2)
+                bridge.log(
+                    f"porta {self.remote_port}: EVENTO sonda RTU expirada Unit {unit} FC{function:02d} "
+                    f"qtd {quantity}; Unit segue bloqueado, sessão mantida"
+                )
+            raise RtuUnitBlocked(f"Unit {unit} sem resposta à sonda") from None
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+            if self.remote_reader is not reader:
+                raise RtuSessionChanged(f"durante a sonda do Unit {unit}") from None
+            raise
+        if self.remote_reader is not reader or self.remote_writer is not writer:
+            # Nunca fechar por engano o modem recém-reconectado.
+            raise RtuSessionChanged(f"durante a sonda do Unit {unit}; resultado descartado")
+        self.rtu_session_reopens += 1
+        bridge.log(
+            f"porta {self.remote_port}: Unit {unit} respondeu à sonda após timeout; "
+            "fechando sessão TCP sem entregar dados (barreira RCG-06 A01)"
+        )
+        await self.clear_remote(only_writer=writer)
+        raise RtuSessionBarrier(f"porta {self.remote_port}: sessão reaberta para limpar Unit {unit}")
 
     async def request_locked(self, unit, pdu):
         if not pdu:
@@ -848,27 +1042,73 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
 
+        # RCG-06 A01: um único par reader/writer por transação; se mudar em qualquer ponto,
+        # aborta (nada entregue nem enviado na sessão nova; ela começa com drenagem própria).
+        try:
+            return await self._request_rtu_pair(unit, pdu, reader, writer)
+        except (RtuSessionChanged, RtuSessionBarrier):
+            raise  # barreira: fechamento intencional desta sessão pela própria bridge
+        except Exception as exc:
+            if self.remote_reader is not reader or self.remote_writer is not writer:
+                # Erro de I/O do par ANTIGO (ex.: reset durante writer.drain()): não pode
+                # aplicar backoff nem fechar a sessão nova (revisão Q01 R6).
+                raise RtuSessionChanged(
+                    f"durante a transação ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
+
+    async def _request_rtu_pair(self, unit, pdu, reader, writer):
+        function = pdu[0]
+        self._rtu_session_state()
+        if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
+            # Nada recebido antes deste envio pode virar resposta dele.
+            await self._drain_rtu_until_quiet(reader, writer)
+            self._check_rtu_pair(reader, writer, "após a drenagem")
+            self._rtu_dirty = False
+        if int(unit) in self._rtu_stale:
+            await self._rtu_liveness_probe(int(unit), pdu, reader, writer)  # sempre levanta
+        self._check_rtu_pair(reader, writer, "antes do envio")
         frame = _rtu_frame(unit, pdu)
         writer.write(frame)
         await writer.drain()
         self.bytes_tx += len(frame)
         self.last_tx_at = int(time.time())
+        self._check_rtu_pair(reader, writer, "após o envio")
 
         expected_byte_count = None
         if function in bridge.READ_FUNCTIONS and len(pdu) >= 5:
             register_count = struct.unpack(">H", pdu[3:5])[0]
             expected_byte_count = int(register_count) * 2
 
-        return await self._read_rtu_response(
-            int(unit),
-            int(function),
-            expected_byte_count=expected_byte_count,
-        )
+        try:
+            response = await self._read_rtu_response(
+                int(unit),
+                int(function),
+                expected_byte_count=expected_byte_count,
+                reader=reader,
+            )
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, ValueError):
+            self._check_rtu_pair(reader, writer, "durante a leitura")
+            raise
+        self._check_rtu_pair(reader, writer, "antes de entregar a resposta")
+        return response
 
     def snapshot(self):
         return {
             **super().snapshot(),
             "rtuTimeoutSeconds": self.rtu_timeout,
+            "rtuQuietSeconds": self.rtu_quiet,
+            "rtuSessionDirty": self._rtu_dirty,
+            "rtuBlockedUnits": sorted(self._rtu_stale),
+            "rtuDiscardedFrames": self.rtu_discarded_frames,
+            "rtuStaleFrames": self.rtu_stale_frames,
+            "rtuDrainedBytes": self.rtu_drained_bytes,
+            "rtuLivenessProbes": self.rtu_liveness_probes,
+            "rtuProbeExpired": self.rtu_probe_expired,
+            "rtuLastProbeExpired": self.rtu_last_probe_expired,
+            "rtuSessionReopens": self.rtu_session_reopens,
+            "rtuBlockedWithoutProbe": self.rtu_blocked_without_probe,
+            "rtuCorrelationResets": self.rtu_correlation_resets,
         }
 
     async def ig200_command(self, unit, action, password=None):
