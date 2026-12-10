@@ -67,26 +67,81 @@ export function ConnectivityScreen() {
 
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    let consecutiveErrors = 0;
+    let timer: number | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
     const load = async () => {
+      if (inFlight || !active) return;
+      inFlight = true;
       try {
-        const [system, inventory] = await Promise.all([
+        const [systemResult, inventoryResult] = await Promise.allSettled([
           rcApi.system.health(),
           rcApi.fieldDevices.list(),
         ]);
-        if (active) {
-          setHealth(system as ProductDiagnostics);
-          setDevices(inventory);
-          setError("");
+        if (!active) return;
+
+        const errors: string[] = [];
+        if (systemResult.status === "fulfilled") {
+          setHealth(systemResult.value as ProductDiagnostics);
+        } else {
+          errors.push(errText(systemResult.reason));
         }
-      } catch (loadError) {
-        if (active) setError(errText(loadError));
+        if (inventoryResult.status === "fulfilled") {
+          setDevices(inventoryResult.value);
+        } else {
+          errors.push(errText(inventoryResult.reason));
+        }
+
+        if (errors.length === 0) {
+          consecutiveErrors = 0;
+          setError("");
+        } else {
+          consecutiveErrors += 1;
+          setError(errors.join(" · "));
+        }
+      } finally {
+        inFlight = false;
       }
     };
-    void load();
-    const timer = window.setInterval(() => void load(), 5000);
+
+    const schedule = () => {
+      if (!active || document.hidden) return;
+      clearTimer();
+      const delay = Math.min(15_000 * 2 ** Math.min(consecutiveErrors, 2), 60_000);
+      timer = window.setTimeout(async () => {
+        timer = null;
+        if (!active || document.hidden) return;
+        await load();
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (!active) return;
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void load().finally(schedule);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) {
+      void load().finally(schedule);
+    }
     return () => {
       active = false;
-      window.clearInterval(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 

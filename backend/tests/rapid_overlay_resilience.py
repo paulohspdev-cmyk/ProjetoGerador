@@ -151,7 +151,9 @@ try:
     assert rapid._has_controller_health({"fuel_level": 50}, ["fuel_level"]) is False
 
     # Cold start sem snapshot não pode parecer telemetria atual nem last-known.
+    # (Processo novo: também sem o snapshot em memória do gravador de fundo.)
     snapshots.clear()
+    rapid._snapshot_latest.clear()
     rapid.read_channels = lambda _nums: ({}, "falha de comunicação sintética")
     rows = rapid.overlay_generators([generator])
     assert rows[0]["telemetryStale"] is True

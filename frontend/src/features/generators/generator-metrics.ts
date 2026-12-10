@@ -12,19 +12,28 @@ export function displayGeneratorName(generator: Generator | string) {
   return n ? `Gerador ${String(Number(n)).padStart(2, "0")}` : tag;
 }
 
+export function isTelemetryUnavailable(gen: Pick<Generator, "status" | "telemetryStale">): boolean {
+  return (
+    Boolean(gen.telemetryStale) || gen.status === "offline" || gen.status === "nao_configurado"
+  );
+}
+
 export function hasMetric(gen: Generator, key: string) {
-  if (gen.telemetryStale) return false;
+  if (isTelemetryUnavailable(gen)) return false;
   const defined = gen.definedMetrics ?? gen.availableMetrics;
   if (defined) return defined.includes(key);
   return Object.prototype.hasOwnProperty.call(gen.metrics ?? {}, key);
 }
 
 export function hasFreshMetric(gen: Generator, key: string) {
-  return !gen.telemetryStale && (gen.definedMetrics ?? gen.availableMetrics ?? []).includes(key);
+  return (
+    !isTelemetryUnavailable(gen) && (gen.definedMetrics ?? gen.availableMetrics ?? []).includes(key)
+  );
 }
 
 export function metricNumber(gen: Generator, key: string, value: number | null | undefined) {
   if (gen.telemetryStale) return null;
+  if (isTelemetryUnavailable(gen)) return null;
 
   const defined = gen.definedMetrics ?? gen.availableMetrics;
   if (defined && !defined.includes(key)) return null;
