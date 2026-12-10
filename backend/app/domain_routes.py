@@ -431,7 +431,7 @@ async def _execute_generator_reconfigure(
             actor=actor(user),
             allow_industrial_identity=True,
         )
-        domain_store.sync_legacy_generators()
+        domain_store.sync_legacy_generators(require_generator_id=generator["id"])
         if should_provision:
             provision_result = await _privileged_operation(generator["id"], "provision")
             updated = db.get_generator(generator["id"])
@@ -448,7 +448,7 @@ async def _execute_generator_reconfigure(
                 actor="system:reconfigure-rollback",
                 allow_industrial_identity=True,
             )
-            domain_store.sync_legacy_generators()
+            domain_store.sync_legacy_generators(require_generator_id=generator["id"])
             if was_provisioned:
                 await _privileged_operation(generator["id"], "provision")
         except Exception as rollback_exc:
