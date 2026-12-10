@@ -405,10 +405,13 @@ def _validate_rtu_crc(frame: bytes) -> None:
 class ModemAdmissionPort:
     """Listener passivo para modem ainda não vinculado a gerador."""
 
+    _closing = False
+
     def __init__(self, remote_port: int):
         self.remote_port = int(remote_port)
         self.allowed_networks, self.allowlist_source = _networks_for_port(self.remote_port)
         self.server = None
+        self._closing = False  # RCG-06 (Q01 #273): ver BridgePort._closing
         self._writers: set = set()
         self._peers: dict[int, dict] = {}
         self._attempts = defaultdict(deque)
@@ -441,6 +444,7 @@ class ModemAdmissionPort:
         return True
 
     async def start(self):
+        self._closing = False
         self.server = await asyncio.start_server(
             self.accept_remote,
             bridge.REMOTE_BIND,
@@ -450,6 +454,7 @@ class ModemAdmissionPort:
 
     async def stop(self):
         # RCG-06 B01: fechar os modems em espera ANTES de esperar o listener.
+        self._closing = True  # antes de qualquer await
         server, self.server = self.server, None
         writers = list(self._writers)
         self._writers.clear()
@@ -468,13 +473,12 @@ class ModemAdmissionPort:
                 accepted=False,
                 reason=reason,
             )
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+        await bridge.close_writer(writer)
 
     async def accept_remote(self, reader, writer):
+        if self._closing:
+            await bridge.close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         address = self._peer_ip(peer)
         now_mono = time.monotonic()
@@ -528,11 +532,7 @@ class ModemAdmissionPort:
         finally:
             self._writers.discard(writer)
             self._peers.pop(key, None)
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await bridge.close_writer(writer)
 
     def snapshot(self) -> dict:
         peers = sorted(
@@ -638,11 +638,7 @@ class HardenedBridgePort(bridge.BridgePort):
         peer = writer.get_extra_info("peername")
         self._record_peer(peer, accepted=False, reason=reason)
         bridge.log(f"porta {self.remote_port}: conexão rejeitada de {peer}: {reason}")
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+        await bridge.close_writer(writer)
 
     def _clear_unit_backoff(self) -> None:
         self._unit_consecutive_timeouts.clear()
@@ -670,6 +666,9 @@ class HardenedBridgePort(bridge.BridgePort):
         }
 
     async def accept_remote(self, reader, writer):
+        if self._closing:
+            await bridge.close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         address = self._peer_ip(peer)
         now_mono = time.monotonic()

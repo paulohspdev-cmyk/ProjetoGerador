@@ -114,6 +114,97 @@ async def b01_admission_port_with_modem():
     print(f"B01 admissão com modem conectado: stop em {elapsed:.2f}s")
 
 
+async def b01_second_bind_failure_with_modem_attempt():
+    """Q01 #273: falha no SEGUNDO bind (porta local) com modem tentando entrar."""
+    port = free_port_pair()
+    item = runtime.HardenedBridgePort(port)
+    original = asyncio.start_server
+    attempts = []
+
+    async def flaky_start_server(callback, host=None, port_arg=None, **kwargs):
+        if port_arg == item.local_port:
+            # Modem chega entre os dois binds; antes da correção o listener remoto já
+            # aceitava e o rollback esperava wait_closed() com o modem conectado.
+            try:
+                _r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 3.0)
+                attempts.append("conectou")
+                w.close()
+            except (OSError, TimeoutError):
+                attempts.append("recusado")
+            raise OSError(98, "porta local ocupada (simulada)")
+        return await original(callback, host, port_arg, **kwargs)
+
+    asyncio.start_server = flaky_start_server
+    try:
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(item.start(), STOP_BUDGET)
+            raise AssertionError("start() deveria falhar no segundo bind")
+        except TimeoutError:
+            raise AssertionError("start() travou no rollback do segundo bind (Q01 #273)") from None
+        except OSError:
+            pass
+        elapsed = time.monotonic() - started
+    finally:
+        asyncio.start_server = original
+    assert attempts == ["recusado"], f"listener remoto aceitou antes do segundo bind: {attempts}"
+    assert item.remote_server is None and item.local_server is None
+    again = runtime.HardenedBridgePort(port)  # porta remota foi liberada
+    await again.start()
+    await again.stop()
+    print(f"Q01 falha no segundo bind com modem tentando entrar: erro em {elapsed:.2f}s, nada aceito")
+
+
+async def deliver_stream_to(handler):
+    """Entrega ao handler um stream real (lado servidor) e devolve o lado cliente."""
+    delivered = asyncio.get_running_loop().create_future()
+
+    async def on_connect(reader, writer):
+        task = asyncio.ensure_future(handler(reader, writer))
+        delivered.set_result(task)
+        await task
+
+    aux = await asyncio.start_server(on_connect, "127.0.0.1", 0)
+    aux_port = aux.sockets[0].getsockname()[1]
+    client_reader, client_writer = await asyncio.open_connection("127.0.0.1", aux_port)
+    task = await asyncio.wait_for(delivered, 3.0)
+    return aux, task, client_reader, client_writer
+
+
+async def assert_closed_on_entry(item, handler, label, registered):
+    aux, task, client_reader, client_writer = await deliver_stream_to(handler)
+    try:
+        await asyncio.wait_for(task, 3.0)
+    except TimeoutError:
+        raise AssertionError(f"{label}: handler não retornou após stop()") from None
+    try:
+        data = await asyncio.wait_for(client_reader.read(1), 2.0)
+    except ConnectionError:
+        data = b""
+    assert data == b"", f"{label}: stream aceito após stop() ficou aberto"
+    assert not registered(), f"{label}: stream aceito após stop() foi registrado"
+    client_writer.close()
+    aux.close()
+    await aux.wait_closed()
+
+
+async def closing_window_streams_are_closed():
+    """Q01 #273: stream entregue a handler depois do início do stop() é fechado na entrada."""
+    port = free_port_pair()
+    item = runtime.HardenedBridgePort(port)
+    await item.start()
+    await item.stop()
+    await assert_closed_on_entry(item, item.accept_remote, "ponte/remoto", lambda: item.remote_writer is not None)
+    await assert_closed_on_entry(item, item.accept_local, "ponte/local", lambda: bool(item.local_writers))
+
+    port = free_port_pair()
+    admission = runtime.ModemAdmissionPort(port)
+    await admission.start()
+    await admission.stop()
+    await assert_closed_on_entry(admission, admission.accept_remote, "admissão", lambda: bool(admission._writers))
+    print("Q01 janela de stop: streams entregues após o stop são fechados e não registrados: OK")
+
+
 async def a06_reconcile_isolates_failed_port():
     busy_port = free_port_pair()
     ok_port = free_port_pair()
@@ -157,6 +248,8 @@ async def a06_reconcile_isolates_failed_port():
 async def main():
     await b01_bridge_port_with_modem_and_rapid()
     await b01_admission_port_with_modem()
+    await b01_second_bind_failure_with_modem_attempt()
+    await closing_window_streams_are_closed()
     await a06_reconcile_isolates_failed_port()
 
 

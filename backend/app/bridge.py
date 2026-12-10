@@ -150,7 +150,8 @@ async def close_server(server, writers=(), label="listener"):
             close_clients()
         except Exception:
             pass
-    pending = [close_writer(writer) for writer in list(writers)]
+    writers = list(writers)
+    pending = [close_writer(writer) for writer in writers]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
     try:
@@ -162,7 +163,17 @@ async def close_server(server, writers=(), label="listener"):
                 abort_clients()
             except Exception:
                 pass
-        log(f"{label}: conexões não encerraram em {STOP_TIMEOUT:g}s; listener fechado mesmo assim")
+        # Python 3.12 não tem abort_clients: aborta manualmente os transports conhecidos.
+        # Todo stream aceito está rastreado ou se fecha sozinho (flag _closing), então
+        # não sobra sessão antiga viva depois do stop.
+        for writer in writers:
+            transport = getattr(writer, "transport", None)
+            if transport is not None:
+                try:
+                    transport.abort()
+                except Exception:
+                    pass
+        log(f"{label}: conexões não encerraram em {STOP_TIMEOUT:g}s; transports abortados")
 
 
 def mbap(tid, unit, pdu):
@@ -708,6 +719,8 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
 
 
 class BridgePort:
+    _closing = False
+
     def __init__(self, remote_port):
         self.remote_port = int(remote_port)
         self.local_port = self.remote_port + LOCAL_OFFSET
@@ -721,6 +734,9 @@ class BridgePort:
         self.remote_server = None
         self.local_server = None
         self.local_writers = set()
+        # RCG-06 (Q01 #273): ligado antes do primeiro await do stop(); stream entregue
+        # a um handler depois disso é fechado na entrada, sem registrar sessão.
+        self._closing = False
         self.remote_reader = None
         self.remote_writer = None
         self.remote_peer = None
@@ -770,13 +786,27 @@ class BridgePort:
         }
 
     async def start(self):
-        self.remote_server = await asyncio.start_server(self.accept_remote, REMOTE_BIND, self.remote_port)
+        # RCG-06 (Q01 #273): os dois binds acontecem SEM aceitar conexões
+        # (start_serving=False não chama listen()); só depois de ambos darem certo
+        # os listeners passam a servir. Falha no segundo bind não deixa modem pendurado.
+        self._closing = False
+        remote_server = await asyncio.start_server(
+            self.accept_remote, REMOTE_BIND, self.remote_port, start_serving=False
+        )
         try:
-            self.local_server = await asyncio.start_server(self.accept_local, LOCAL_BIND, self.local_port)
+            local_server = await asyncio.start_server(
+                self.accept_local, LOCAL_BIND, self.local_port, start_serving=False
+            )
         except Exception:
-            self.remote_server.close()
-            await self.remote_server.wait_closed()
-            self.remote_server = None
+            await close_server(remote_server, (), f"porta {self.remote_port} (rollback)")
+            raise
+        self.remote_server = remote_server
+        self.local_server = local_server
+        try:
+            await remote_server.start_serving()
+            await local_server.start_serving()
+        except Exception:
+            await self.stop()
             raise
         log(f"porta {self.remote_port}: modem em {REMOTE_BIND}:{self.remote_port}; Rapid SCADA em {LOCAL_BIND}:{self.local_port}")
 
@@ -784,6 +814,7 @@ class BridgePort:
         # RCG-06 B01: parar de aceitar, derrubar modem e sessões Rapid e só então
         # esperar os listeners (com limite). A ordem antiga esperava wait_closed()
         # com o modem conectado e congelava a reconciliação inteira.
+        self._closing = True  # antes de qualquer await
         remote_server, self.remote_server = self.remote_server, None
         local_server, self.local_server = self.local_server, None
         for server in (remote_server, local_server):
@@ -808,6 +839,9 @@ class BridgePort:
             await close_writer(writer)
 
     async def accept_remote(self, reader, writer):
+        if self._closing:
+            await close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         old = self.remote_writer
         self.remote_reader = reader
@@ -816,11 +850,7 @@ class BridgePort:
         self.connected_at = int(time.time())
         self.connection_count += 1
         if old and old is not writer:
-            try:
-                old.close()
-                await old.wait_closed()
-            except Exception:
-                pass
+            await close_writer(old)
         log(f"porta {self.remote_port}: modem conectado de {peer}")
         try:
             await writer.wait_closed()
@@ -1302,6 +1332,9 @@ class BridgePort:
         }
 
     async def accept_local(self, reader, writer):
+        if self._closing:
+            await close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         log(f"porta local {self.local_port}: Rapid SCADA conectado de {peer}")
         self.local_writers.add(writer)
