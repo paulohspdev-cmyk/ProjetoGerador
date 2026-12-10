@@ -7,6 +7,11 @@ import { rcApi, type IndustrialCommandAction } from "@/lib/api";
 import { industrialApi, type MaintenancePlan } from "@/lib/industrial-api";
 
 import { useGenerators } from "./GeneratorsProvider";
+import {
+  IN_PROGRESS_COOLDOWN_MS,
+  setCommandCooldown,
+  useCommandCooldown,
+} from "./command-cooldown";
 import { buildGeneratorDetailModel } from "./detail/generator-detail-model";
 import { GeneratorDetailProfessionalLower } from "./detail/GeneratorDetailProfessionalLower";
 import { GeneratorDetailProfessionalTop } from "./detail/GeneratorDetailProfessionalTop";
@@ -18,7 +23,7 @@ export type CommandBanner = {
   text: string;
 };
 
-export const IN_PROGRESS_COOLDOWN_MS = 60_000;
+export { IN_PROGRESS_COOLDOWN_MS };
 
 export function classifyCommandBanner(
   label: string,
@@ -66,15 +71,12 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const { refresh } = useGenerators();
   const confirmCmd = useCommandGuard();
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
-  const [inProgressCooldown, setInProgressCooldown] = useState<{
-    action: IndustrialCommandAction;
-    expectedRunning: boolean | null;
-  } | null>(null);
   const [message, setMessage] = useState<CommandBanner | null>(null);
   const [plans, setPlans] = useState<MaintenancePlan[]>([]);
   const [maintenanceError, setMaintenanceError] = useState("");
 
   const model = useMemo(() => buildGeneratorDetailModel(gen), [gen]);
+  const inProgressCooldown = useCommandCooldown(gen.id, model.runningKnown, model.running);
   const { events, eventError, trends, trendErrors, trendsLoading, configuredTrendMetrics } =
     useGeneratorDetailData(gen);
 
@@ -100,19 +102,6 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
       active = false;
     };
   }, [gen.id, gen.tag]);
-
-  useEffect(() => {
-    if (!inProgressCooldown) return;
-    const timer = window.setTimeout(() => setInProgressCooldown(null), IN_PROGRESS_COOLDOWN_MS);
-    return () => window.clearTimeout(timer);
-  }, [inProgressCooldown]);
-
-  useEffect(() => {
-    if (!inProgressCooldown || inProgressCooldown.expectedRunning === null) return;
-    if (model.runningKnown && model.running === inProgressCooldown.expectedRunning) {
-      setInProgressCooldown(null);
-    }
-  }, [inProgressCooldown, model.running, model.runningKnown]);
 
   const configured = gen.enabled !== false && gen.status !== "nao_configurado";
   const operationallyReachable = !gen.telemetryStale && gen.status !== "offline";
@@ -156,13 +145,15 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     setMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
-      if ((result.state as string | undefined) === "in_progress") {
-        setInProgressCooldown({
+      const banner = classifyCommandBanner(label, result);
+      if (result.state === "in_progress") {
+        setCommandCooldown(gen.id, {
           action,
           expectedRunning: action === "start" ? true : action === "stop" ? false : null,
+          message: banner.text,
         });
       }
-      setMessage(classifyCommandBanner(label, result));
+      setMessage(banner);
       await refresh();
     } catch (error) {
       setMessage({
@@ -174,30 +165,36 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     }
   };
 
+  const visibleMessage =
+    message ??
+    (inProgressCooldown ? { tone: "warning" as const, text: inProgressCooldown.message } : null);
+
   const bannerToneClass =
-    message?.tone === "error"
+    visibleMessage?.tone === "error"
       ? "border-offline/50 bg-offline/15 text-offline"
-      : message?.tone === "warning"
+      : visibleMessage?.tone === "warning"
         ? "border-alert/50 bg-alert/15 text-alert"
         : "border-online/50 bg-online/15 text-online";
 
   return (
     <article className="gen-detail-professional gen-detail-fit scroll-slim relative min-h-0 min-w-0 flex-1 overflow-hidden">
-      {message && (
+      {visibleMessage && (
         <div
-          role={message.tone === "error" ? "alert" : "status"}
-          data-command-tone={message.tone}
+          role={visibleMessage.tone === "error" ? "alert" : "status"}
+          data-command-tone={visibleMessage.tone}
           className={`absolute right-3 top-3 z-20 flex max-w-md items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${bannerToneClass}`}
         >
-          <span>{message.text}</span>
-          <button
-            type="button"
-            onClick={() => setMessage(null)}
-            aria-label="Fechar"
-            className="grid size-7 place-items-center rounded-md hover:bg-white/5"
-          >
-            ×
-          </button>
+          <span>{visibleMessage.text}</span>
+          {message && (
+            <button
+              type="button"
+              onClick={() => setMessage(null)}
+              aria-label="Fechar"
+              className="grid size-7 place-items-center rounded-md hover:bg-white/5"
+            >
+              ×
+            </button>
+          )}
         </div>
       )}
 
