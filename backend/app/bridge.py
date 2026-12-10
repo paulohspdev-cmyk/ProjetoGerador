@@ -47,6 +47,38 @@ KEEPALIVE_INTERVAL = _env_int("RC_BRIDGE_KEEPALIVE_INTERVAL", 10, 1, 600)
 KEEPALIVE_COUNT = _env_int("RC_BRIDGE_KEEPALIVE_COUNT", 3, 1, 20)
 keepalive_stats = {"applied": 0, "failed": 0}
 
+# RCG-07 Setor 4 (2) / I1: todo drain tem prazo; a fila do lock da porta também.
+DRAIN_TIMEOUT = float(_env_int("RC_BRIDGE_DRAIN_TIMEOUT", 5, 1, 60))
+QUEUE_TIMEOUT = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, TIMEOUT)), 1, 60))
+drain_stats = {"timeouts": 0}
+
+
+class DrainTimeout(ConnectionError):
+    """O peer não esvaziou o buffer de envio no prazo: só esta sessão é encerrada."""
+
+
+def _abort_writer(writer) -> None:
+    transport = getattr(writer, "transport", None)
+    try:
+        if transport is not None and hasattr(transport, "abort"):
+            transport.abort()
+        else:
+            writer.close()
+    except Exception:
+        pass
+
+
+async def drain_with_deadline(writer, label: str = "envio", timeout: float | None = None) -> None:
+    """``writer.drain()`` com prazo (I1). Prazo esgotado: aborta o transport e levanta DrainTimeout."""
+    limit = DRAIN_TIMEOUT if timeout is None else float(timeout)
+    try:
+        await asyncio.wait_for(writer.drain(), limit)
+    except asyncio.TimeoutError:
+        drain_stats["timeouts"] += 1
+        _abort_writer(writer)
+        log(f"{label}: drain sem progresso em {limit:g}s; sessão encerrada")
+        raise DrainTimeout(f"{label}: drain excedeu {limit:g}s") from None
+
 
 def configure_keepalive(writer) -> dict:
     """Liga SO_KEEPALIVE (+ idle/intervalo/contagem e TCP_USER_TIMEOUT quando existirem)."""
@@ -684,7 +716,7 @@ async def _ignt_tcp_request(reader, writer, tid: int, unit: int, pdu: bytes) -> 
 
 async def _ignt_tcp_request_raw(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
     writer.write(mbap(tid, unit, pdu))
-    await writer.drain()
+    await drain_with_deadline(writer, "TCP direto")
     return await _ignt_tcp_response(reader, tid, unit)
 
 
@@ -1118,7 +1150,7 @@ class BridgePort:
             await self._discard_unsolicited(reader)
             self._require_session(reader, writer, generation)
             writer.write(frame)
-            await writer.drain()
+            await drain_with_deadline(writer, f"porta {self.remote_port} modem")
             self.bytes_tx += len(frame)
             self.last_tx_at = int(time.time())
             self._require_session(reader, writer, generation)  # troca durante o drain
@@ -1574,7 +1606,7 @@ class BridgePort:
                 pdu = await reader.readexactly(length - 1)
                 response_pdu = await self.transact(local_tid, unit, pdu)
                 writer.write(mbap(local_tid, unit, response_pdu))
-                await writer.drain()
+                await drain_with_deadline(writer, f"porta local {self.local_port} Rapid")
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
         except Exception as exc:
@@ -1702,7 +1734,7 @@ async def handle_control(reader, writer):
     finally:
         try:
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+            await drain_with_deadline(writer, "socket de controle")
         except Exception:
             pass
         writer.close()

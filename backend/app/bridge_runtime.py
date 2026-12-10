@@ -587,6 +587,7 @@ class HardenedBridgePort(bridge.BridgePort):
         self._unit_last_timeout_at: dict[int, int] = {}
         self._unit_last_response_at: dict[int, int] = {}
         self.unit_backoff_skips = 0
+        self.queue_timeouts = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -714,60 +715,71 @@ class HardenedBridgePort(bridge.BridgePort):
             return bridge.exception_pdu(function, 1)
 
         unit = int(unit)
-        async with self.remote_lock:
-            loop = asyncio.get_running_loop()
-            now_mono = loop.time()
-            until = self._unit_backoff_until.get(unit, 0.0)
-            if until > now_mono:
-                self.unit_backoff_skips += 1
-                return bridge.exception_pdu(function, 11)
+        # RCG-07 I1: orçamento de ponta a ponta inclui a fila do lock da porta.
+        try:
+            await asyncio.wait_for(self.remote_lock.acquire(), bridge.QUEUE_TIMEOUT)
+        except asyncio.TimeoutError:
+            self.queue_timeouts += 1
+            return bridge.exception_pdu(function, 6)  # Server Device Busy: nada enviado
+        try:
+            return await self._transact_holding_lock(unit, function, pdu)
+        finally:
+            self.remote_lock.release()
 
-            writer = self.remote_writer
-            try:
-                response = await self.request_locked(unit, pdu)
-                self._unit_consecutive_timeouts[unit] = 0
-                self._unit_backoff_until.pop(unit, None)
-                self._unit_last_response_at[unit] = int(time.time())
-                return response
-            except bridge.MbapSessionChanged as exc:  # RTU (A01) e MBAP (RCG-07 B1)
-                bridge.log(
-                    f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}; "
-                    "nada entregue, próxima tentativa usa a sessão nova"
-                )
-                return bridge.exception_pdu(function, 11)
-            except asyncio.TimeoutError:
-                self.timeouts += 1
-                failures = int(self._unit_consecutive_timeouts.get(unit, 0)) + 1
-                self._unit_consecutive_timeouts[unit] = failures
-                delay = min(UNIT_BACKOFF_MAX, UNIT_BACKOFF_BASE * (2 ** min(failures - 1, 8)))
-                self._unit_backoff_until[unit] = loop.time() + delay
-                self._unit_last_timeout_at[unit] = int(time.time())
-                bridge.log(
-                    f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; "
-                    f"backoff {delay:.1f}s sem derrubar os demais Units"
-                )
-                return bridge.exception_pdu(function, 11)
-            except (ConnectionError, asyncio.IncompleteReadError) as exc:
-                self.errors += 1
-                # Quando o modem cai, o Rapid SCADA continua consultando a porta local.
-                # Sem backoff isso gerava centenas de erros por minuto e inundava o journal.
-                # Uma nova sessão remota limpa o backoff imediatamente em accept_remote().
-                self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
-                bridge.log(
-                    f"porta {self.remote_port}: conexão perdida Unit {unit} FC{function:02d}: "
-                    f"{type(exc).__name__}; backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
-                )
-                await self.clear_remote(only_writer=writer)
-                return bridge.exception_pdu(function, 11)
-            except Exception as exc:
-                self.errors += 1
-                self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
-                bridge.log(
-                    f"porta {self.remote_port}: erro remoto Unit {unit} FC{function:02d}: {exc}; "
-                    f"backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
-                )
-                await self.clear_remote(only_writer=writer)
-                return bridge.exception_pdu(function, 11)
+    async def _transact_holding_lock(self, unit, function, pdu):
+        loop = asyncio.get_running_loop()
+        now_mono = loop.time()
+        until = self._unit_backoff_until.get(unit, 0.0)
+        if until > now_mono:
+            self.unit_backoff_skips += 1
+            return bridge.exception_pdu(function, 11)
+
+        writer = self.remote_writer
+        try:
+            response = await self.request_locked(unit, pdu)
+            self._unit_consecutive_timeouts[unit] = 0
+            self._unit_backoff_until.pop(unit, None)
+            self._unit_last_response_at[unit] = int(time.time())
+            return response
+        except bridge.MbapSessionChanged as exc:  # RTU (A01) e MBAP (RCG-07 B1)
+            bridge.log(
+                f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}; "
+                "nada entregue, próxima tentativa usa a sessão nova"
+            )
+            return bridge.exception_pdu(function, 11)
+        except asyncio.TimeoutError:
+            self.timeouts += 1
+            failures = int(self._unit_consecutive_timeouts.get(unit, 0)) + 1
+            self._unit_consecutive_timeouts[unit] = failures
+            delay = min(UNIT_BACKOFF_MAX, UNIT_BACKOFF_BASE * (2 ** min(failures - 1, 8)))
+            self._unit_backoff_until[unit] = loop.time() + delay
+            self._unit_last_timeout_at[unit] = int(time.time())
+            bridge.log(
+                f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; "
+                f"backoff {delay:.1f}s sem derrubar os demais Units"
+            )
+            return bridge.exception_pdu(function, 11)
+        except (ConnectionError, asyncio.IncompleteReadError) as exc:
+            self.errors += 1
+            # Quando o modem cai, o Rapid SCADA continua consultando a porta local.
+            # Sem backoff isso gerava centenas de erros por minuto e inundava o journal.
+            # Uma nova sessão remota limpa o backoff imediatamente em accept_remote().
+            self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
+            bridge.log(
+                f"porta {self.remote_port}: conexão perdida Unit {unit} FC{function:02d}: "
+                f"{type(exc).__name__}; backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
+            )
+            await self.clear_remote(only_writer=writer)
+            return bridge.exception_pdu(function, 11)
+        except Exception as exc:
+            self.errors += 1
+            self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
+            bridge.log(
+                f"porta {self.remote_port}: erro remoto Unit {unit} FC{function:02d}: {exc}; "
+                f"backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
+            )
+            await self.clear_remote(only_writer=writer)
+            return bridge.exception_pdu(function, 11)
 
     def snapshot(self):
         return {
@@ -784,6 +796,7 @@ class HardenedBridgePort(bridge.BridgePort):
             "unitBackoffBaseSeconds": UNIT_BACKOFF_BASE,
             "unitBackoffMaxSeconds": UNIT_BACKOFF_MAX,
             "unitBackoffSkips": self.unit_backoff_skips,
+            "queueTimeouts": self.queue_timeouts,
             "unitHealth": self._unit_health_snapshot(),
         }
 
@@ -1000,7 +1013,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self.rtu_liveness_probes += 1
         self._check_rtu_pair(reader, writer, "antes do envio da sonda")
         writer.write(frame)
-        await writer.drain()
+        await bridge.drain_with_deadline(writer, f"porta {self.remote_port} sonda RTU")
         self.bytes_tx += len(frame)
         self.last_tx_at = int(time.time())
         self._check_rtu_pair(reader, writer, "após o envio da sonda")
@@ -1104,7 +1117,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self._check_rtu_pair(reader, writer, "antes do envio")
         frame = _rtu_frame(unit, pdu)
         writer.write(frame)
-        await writer.drain()
+        await bridge.drain_with_deadline(writer, f"porta {self.remote_port} RTU")
         self.bytes_tx += len(frame)
         self.last_tx_at = int(time.time())
         self._check_rtu_pair(reader, writer, "após o envio")
@@ -1188,7 +1201,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 # Marcado ANTES do envio: timeout, cancelamento ou erro deixam a sessão suja.
                 self._rtu_pending_write_reader = reader
             writer.write(frame)
-            await writer.drain()
+            await bridge.drain_with_deadline(writer, f"porta {self.remote_port} {label}")
             self.bytes_tx += len(frame)
             self.last_tx_at = int(time.time())
             self._check_rtu_pair(reader, writer, "após o envio")
@@ -1446,7 +1459,7 @@ async def handle_ig4_lab_control(reader, writer):
     finally:
         try:
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+            await bridge.drain_with_deadline(writer, "socket IG4 LAB")
         except Exception:
             pass
         writer.close()
