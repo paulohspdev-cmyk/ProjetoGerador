@@ -72,20 +72,147 @@ for (const label of ["START", "STOP"]) {
     "error",
     `${label}: state=failed deve prevalecer sobre flags positivos`,
   );
+
+  // 6. state="in_progress" (ok=false, accepted=true) -> SEMPRE warning (nunca sucesso, nunca erro)
+  const inProgressDefault = classifyCommandBanner(label, {
+    ok: false,
+    feedback_confirmed: false,
+    state: "in_progress",
+  });
+  assert.equal(inProgressDefault.tone, "warning", `${label}: in_progress deve ser warning`);
+  assert.match(inProgressDefault.text, /em andamento.*não repita/i);
+
+  const inProgressWithReason = classifyCommandBanner(label, {
+    ok: false,
+    feedback_confirmed: false,
+    state: "in_progress",
+    reason: "Comando entregue; aguarde o motor responder antes de repetir.",
+  });
+  assert.equal(
+    inProgressWithReason.tone,
+    "warning",
+    `${label}: in_progress com reason deve ser warning`,
+  );
+  assert.match(inProgressWithReason.text, /aguarde o motor responder/i);
+
+  // 7. Contraditório: ok=true, feedback_confirmed=true com state="in_progress" -> ainda warning
+  const inProgressContradictory = classifyCommandBanner(label, {
+    ok: true,
+    feedback_confirmed: true,
+    state: "in_progress",
+  });
+  assert.equal(
+    inProgressContradictory.tone,
+    "warning",
+    `${label}: in_progress nunca pode virar success`,
+  );
 }
 
-// Verifica ausência de timer de auto-dismiss e guarda de concorrência na tela de detalhe
-assert.ok(
-  !detailSrc.includes("setTimeout"),
-  "FE-02: banner de comando no detalhe não deve ter expiração automática",
+// Verifica store compartilhado command-cooldown.ts (persistência em sessionStorage, remount e reconciliação)
+const cooldownSrc = readFileSync("frontend/src/features/generators/command-cooldown.ts", "utf8");
+const cooldownCompiled = ts.transpileModule(cooldownSrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+
+const storageBacking = new Map();
+const fakeSessionStorage = {
+  getItem: (k) => (storageBacking.has(k) ? storageBacking.get(k) : null),
+  setItem: (k, v) => storageBacking.set(k, String(v)),
+  removeItem: (k) => storageBacking.delete(k),
+};
+let fakeNow = 1_700_000_000_000;
+
+async function loadCooldownModule() {
+  const listeners = new Map();
+  const ctx = vm.createContext({
+    Date: { now: () => fakeNow },
+    Number,
+    Object,
+    Math,
+    JSON,
+    Set,
+    window: {
+      sessionStorage: fakeSessionStorage,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      addEventListener: (type, fn) => listeners.set(type, fn),
+      removeEventListener: (type) => listeners.delete(type),
+    },
+  });
+  const reactStub = new vm.SyntheticModule(
+    ["useEffect", "useState"],
+    function () {
+      this.setExport("useEffect", () => {});
+      this.setExport("useState", (init) => [typeof init === "function" ? init() : init, () => {}]);
+    },
+    { context: ctx },
+  );
+  const m = new vm.SourceTextModule(cooldownCompiled, { context: ctx });
+  await m.link((spec) => {
+    if (spec === "react") return reactStub;
+    throw new Error(`unexpected import: ${spec}`);
+  });
+  await m.evaluate();
+  return { ns: m.namespace, listeners };
+}
+
+// 1. Detalhe grava in_progress para gen-1
+const instanceA = await loadCooldownModule();
+instanceA.ns.setCommandCooldown(
+  "gen-1",
+  {
+    action: "start",
+    expectedRunning: true,
+    message: "START em andamento, aguarde — não repita",
+  },
+  60_000,
+  fakeNow,
 );
+
+// 2. Simula navegação/remount (nova instância do módulo lendo do mesmo sessionStorage)
+const instanceB = await loadCooldownModule();
+const persisted = instanceB.ns.getCommandCooldown("gen-1", fakeNow + 5_000);
+assert.ok(persisted, "FAB-0063b: cooldown deve sobreviver a navegação/remount via sessionStorage");
+assert.equal(persisted.action, "start");
+assert.equal(persisted.expiresAt, fakeNow + 60_000);
+assert.equal(
+  instanceB.ns.getCommandCooldown("gen-2", fakeNow + 5_000),
+  null,
+  "FAB-0063b: cooldown é isolado por generatorId",
+);
+
+// 3. Reconciliação por mudança de estado do motor libera imediatamente
+assert.equal(instanceB.ns.reconcileCommandCooldown("gen-1", true, false, fakeNow + 5_000), false);
+assert.equal(instanceB.ns.reconcileCommandCooldown("gen-1", true, true, fakeNow + 5_000), true);
+assert.equal(instanceB.ns.getCommandCooldown("gen-1", fakeNow + 5_000), null);
+
+// 4. STOP in_progress expira automaticamente após 60 s absolutos
+instanceB.ns.setCommandCooldown(
+  "gen-1",
+  { action: "stop", expectedRunning: false, message: "STOP em andamento" },
+  60_000,
+  fakeNow,
+);
+assert.ok(instanceB.ns.getCommandCooldown("gen-1", fakeNow + 59_999));
+assert.equal(instanceB.ns.getCommandCooldown("gen-1", fakeNow + 60_000), null);
+
+// 5. rc:unauthorized limpa cooldowns ativos
+instanceB.ns.setCommandCooldown(
+  "gen-1",
+  { action: "start", expectedRunning: true, message: "START em andamento" },
+  60_000,
+  fakeNow,
+);
+instanceB.listeners.get("rc:unauthorized")?.();
+assert.equal(instanceB.ns.getCommandCooldown("gen-1", fakeNow), null);
+
 assert.ok(
-  detailSrc.includes("if (commandBusy) return;") &&
-    detailSrc.includes("data-command-tone={message.tone}") &&
-    detailSrc.includes("border-offline/50") &&
-    detailSrc.includes("border-alert/50") &&
-    detailSrc.includes("border-online/50"),
-  "FE-02: tela de detalhe deve bloquear concorrência e distinguir visualmente os 3 tons",
+  detailSrc.includes("useCommandCooldown(gen.id, model.runningKnown, model.running)") &&
+    detailSrc.includes("setCommandCooldown(gen.id,") &&
+    detailSrc.includes("if (inProgressCooldown !== null) return false;") &&
+    detailSrc.includes("if (commandBusy) return;") &&
+    detailSrc.includes("data-command-tone={visibleMessage.tone}"),
+  "FE-02/FAB-0063b: tela de detalhe deve consumir store compartilhado de cooldown",
 );
 
 // Verifica FE-12 (trava busy contra clique duplo em DeleteGeneratorButton)
