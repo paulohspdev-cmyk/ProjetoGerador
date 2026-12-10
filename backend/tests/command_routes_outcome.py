@@ -157,9 +157,12 @@ class Writer:
         pass
 
 
+bridge_reply = {"data": b"x" * 70000 + b"\n"}
+
+
 async def long_line_bridge(path):
     reader = asyncio.StreamReader()
-    reader.feed_data(b"x" * 70000 + b"\n")
+    reader.feed_data(bridge_reply["data"])
     reader.feed_eof()
     return reader, Writer()
 
@@ -173,6 +176,20 @@ for route in (ui, external):
     assert not any(a[1].endswith("_failed") for a in audits), audits
 assert len(written) == 2
 print("Transporte real, linha longa após o envio: 200 'não repita' nas duas rotas, sem 'failed': OK")
+
+# Revisão Q01 09: resposta {} (e legada sem estado) depois do envio -> 200 indeterminado, nunca 409.
+for data in (b"{}\n", b'{"ok": false, "accepted": false, "error": "bridge antiga"}\n'):
+    bridge_reply["data"] = data
+    for route in (ui, external):
+        audits.clear()
+        r = route()
+        assert r["commandState"] == "indeterminate" and r["state"] == "in_progress", (data, r)
+        assert not any(a[1].endswith("_failed") for a in audits), audits
+bridge_reply["data"] = b'{"ok": false, "accepted": false, "state": "rejected", "error": "intertravamento"}\n'
+for route in (ui, external):
+    expect_409(route)
+print("Transporte real, {} ou resposta legada sem estado: 200 indeterminado; 409 só com recusa "
+      "explícita da bridge: OK")
 
 # 8) Uma chamada = um envio (sem repetição automática).
 assert len(sends) == 2 * (2 + 2 + 2 + 4 + 3), len(sends)
