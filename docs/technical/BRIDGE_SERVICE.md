@@ -95,7 +95,7 @@ O `ExecCondition` roda `ops/bridge_instance_check.py %i` antes de qualquer liste
 - `RC_BRIDGE_PORT_GROUP` esta vazio ou invalido: faixa invertida, porta fora de 1-65535 ou portas repetidas;
 - o grupo se sobrepoe ao de outra instancia (`/etc/rc-geradores/bridge-*.env`). Arquivo ilegivel tambem recusa;
 - outra instancia ja tem `RC_BRIDGE_CONTROL=1`;
-- a unit unica `rc-geradores-bridge.service` esta ativa, ou o `systemctl` nao responde.
+- a unit unica `rc-geradores-bridge.service` nao esta inequivocamente parada. Libera so com `ActiveState` `inactive` ou `failed`, lido por `systemctl show` com codigo 0. Unit ativa, em transicao, saida vazia ou desconhecida, `systemctl` com erro e qualquer excecao do verificador recusam (falha fechada).
 
 Outras protecoes:
 

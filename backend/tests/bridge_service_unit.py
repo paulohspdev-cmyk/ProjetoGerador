@@ -159,10 +159,19 @@ with tempfile.TemporaryDirectory(prefix="rc-instance-") as tmp:
     env_dir = base / "etc"
     env_dir.mkdir()
     fake = base / "fake_systemctl.py"
-    fake.write_text("import sys\nsys.exit(0 if __import__('os').environ.get('FAKE_SINGLE_ACTIVE') == '1' else 3)\n", encoding="utf-8")
+    # systemctl falso: FAKE_STATE vira a saida de `show -p ActiveState --value`;
+    # FAKE_RC forca o codigo de saida; FAKE_ERR escreve em stderr.
+    fake.write_text(
+        "import os, sys\n"
+        "assert sys.argv[1:] == ['show', '--property=ActiveState', '--value', 'rc-geradores-bridge.service'], sys.argv\n"
+        "sys.stderr.write(os.environ.get('FAKE_ERR', ''))\n"
+        "sys.stdout.write(os.environ.get('FAKE_STATE', 'inactive') + '\\n')\n"
+        "sys.exit(int(os.environ.get('FAKE_RC', '0')))\n",
+        encoding="utf-8",
+    )
     systemctl = f'"{sys.executable}" "{fake}"'
 
-    def instance(name, group, app=app_ok, control="0", single_active=False, others=None):
+    def instance(name, group, app=app_ok, control="0", single_active=False, others=None, state=None, fake_rc="0", fake_err=""):
         for f in env_dir.glob("*.env"):
             f.unlink()
         for other, (other_group, other_control) in (others or {}).items():
@@ -172,7 +181,9 @@ with tempfile.TemporaryDirectory(prefix="rc-instance-") as tmp:
         if group is not None:
             env["RC_BRIDGE_PORT_GROUP"] = group
         env["RC_BRIDGE_CONTROL"] = control
-        env["FAKE_SINGLE_ACTIVE"] = "1" if single_active else "0"
+        env["FAKE_STATE"] = state if state is not None else ("active" if single_active else "inactive")
+        env["FAKE_RC"] = fake_rc
+        env["FAKE_ERR"] = fake_err
         result = subprocess.run([sys.executable, str(CHECKER), name, "--app", str(app), "--env-dir", str(env_dir),
                                  "--systemctl", systemctl], capture_output=True, text=True, env=env)
         return result.returncode, result.stdout + result.stderr
@@ -192,7 +203,15 @@ with tempfile.TemporaryDirectory(prefix="rc-instance-") as tmp:
         "sobreposicao": (dict(group="15001-15010", others={"b": ("15010-15020", "0")}), "sobreposto"),
         "grupo vazio em outra": (dict(group="15001", others={"b": ("", "0")}), "instancia b"),
         "dois controles": (dict(group="15001", control="1", others={"b": ("15002", "1")}), "RC_BRIDGE_CONTROL=1"),
-        "unit unica ativa": (dict(group="15001", single_active=True), "ativa"),
+        "unit unica ativa": (dict(group="15001", single_active=True), "'active'"),
+        "unit unica ativando": (dict(group="15001", state="activating"), "'activating'"),
+        "unit unica parando": (dict(group="15001", state="deactivating"), "'deactivating'"),
+        "unit unica recarregando": (dict(group="15001", state="reloading"), "'reloading'"),
+        "estado vazio": (dict(group="15001", state=""), "ilegivel"),
+        "estado desconhecido": (dict(group="15001", state="banana"), "'banana'"),
+        # Q01 rev. 04: systemctl executa mas falha (rc 1, erro no stderr) -> recusa.
+        "systemctl com erro": (dict(group="15001", state="inactive", fake_rc="1", fake_err="Failed to connect to bus"), "saiu com 1"),
+        "systemctl rc 3": (dict(group="15001", state="inactive", fake_rc="3"), "saiu com 3"),
         "nome invalido": (dict(group="15001"), "nome de instancia"),
     }
     for label, (kwargs, expected) in refusals.items():
@@ -201,6 +220,15 @@ with tempfile.TemporaryDirectory(prefix="rc-instance-") as tmp:
         assert rc == 1 and expected in out, f"{label}: rc={rc} {out}"
     rc, out = instance("a", "15001", others={"b": ("15002-15003", "1")})
     assert rc == 0, out
+    rc, out = instance("a", "15001", state="failed")
+    assert rc == 0, out
+    # Erro interno ou uso invalido do verificador tambem recusa (nunca libera).
+    result = subprocess.run([sys.executable, str(CHECKER)], capture_output=True, text=True)
+    assert result.returncode == 1, result
+    result = subprocess.run([sys.executable, str(CHECKER), "a", "--app", str(app_ok), "--env-dir", str(env_dir),
+                             "--systemctl", '"sem-fechar'], capture_output=True, text=True,
+                            env={**__import__("os").environ, "RC_BRIDGE_PORT_GROUP": "15001"})
+    assert result.returncode == 1 and "NAO sobe" in result.stderr, result
     # systemctl indisponivel = recusa (falha fechada)
     result = subprocess.run([sys.executable, str(CHECKER), "a", "--app", str(app_ok), "--env-dir", str(env_dir),
                              "--systemctl", str(base / "nao-existe")], capture_output=True, text=True,

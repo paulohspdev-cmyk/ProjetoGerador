@@ -88,12 +88,26 @@ def code_supports_groups(app_dir: Path) -> bool:
     return False
 
 
-def single_unit_active(systemctl: str) -> bool:
+# Unico estado que libera: parada de forma inequivoca. Ativa, em transicao
+# (activating/deactivating/reloading/refreshing/maintenance), vazia ou desconhecida = recusa.
+STOPPED_STATES = {"inactive", "failed"}
+
+
+def single_unit_state(systemctl: str) -> str:
+    """ActiveState da unit unica, consultado com retorno verificado."""
     try:
-        result = subprocess.run([*shlex.split(systemctl), "is-active", "--quiet", SINGLE_UNIT], timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
+        result = subprocess.run(
+            [*shlex.split(systemctl), "show", "--property=ActiveState", "--value", SINGLE_UNIT],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise Refused(f"nao foi possivel consultar {SINGLE_UNIT}: {type(exc).__name__}") from exc
-    return result.returncode == 0
+    if result.returncode != 0:
+        raise Refused(f"nao foi possivel consultar {SINGLE_UNIT}: systemctl saiu com {result.returncode}")
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise Refused(f"estado de {SINGLE_UNIT} ilegivel: {result.stdout.strip()!r}")
+    return lines[0]
 
 
 def check(instance: str, app_dir: Path, env_dir: Path, systemctl: str, environ: dict[str, str]) -> set[int]:
@@ -120,8 +134,9 @@ def check(instance: str, app_dir: Path, env_dir: Path, systemctl: str, environ: 
             raise Refused(f"grupo sobreposto com a instancia {name}: {min(overlap)}..{max(overlap)}")
         if own_control and values.get("RC_BRIDGE_CONTROL", "0").strip() == "1":
             raise Refused(f"RC_BRIDGE_CONTROL=1 tambem na instancia {name}")
-    if single_unit_active(systemctl):
-        raise Refused(f"{SINGLE_UNIT} ativa: pare-a na janela de migracao antes de subir instancias")
+    state = single_unit_state(systemctl)
+    if state not in STOPPED_STATES:
+        raise Refused(f"{SINGLE_UNIT} em estado {state!r}: pare-a na janela de migracao antes de subir instancias")
     return own
 
 
@@ -142,4 +157,11 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit as exc:
+        # argparse/uso invalido tambem recusa (ExecCondition: 1 = pular a partida)
+        sys.exit(0 if exc.code == 0 else 1)
+    except BaseException as exc:  # falha fechada: qualquer erro recusa a instancia
+        print(f"rc-geradores-bridge: NAO sobe: erro no verificador: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(1)
