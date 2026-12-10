@@ -263,7 +263,7 @@ def _shutdown_reply(state: dict) -> dict:
         # B3: já escrito no equipamento -> nunca "recusado"; o diário ("sent") bloqueia reenvio.
         return {
             "ok": False, "accepted": False, "state": "indeterminate", "commandState": "indeterminate",
-            "written": True, "resendBlocked": not state["name"].startswith("ig4-lab"), "reason": "shutdown",
+            "written": True, "resendBlocked": True, "reason": "shutdown",  # diário comum (rev.41)
             "error": ("bridge encerrando com o comando já escrito no equipamento; resultado "
                       "indeterminado; não reenvie: aguarde a leitura de estado"),
         }

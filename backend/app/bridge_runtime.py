@@ -14,6 +14,7 @@ START do IG4 200 explicitamente habilitado e allowlisted na VM.
 """
 
 import asyncio
+import contextvars
 import ipaddress
 import json
 import os
@@ -1374,6 +1375,12 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                     f"START LAB recusado: estado crítico mudou entre validações; before={before}; immediate={immediate}"
                 )
 
+            # Q01 rev.40/41: 1ª escrita de efeito. Parada em curso já respondeu "não enviado" ->
+            # recusa aqui (nada escrito); senão marca escrito (parada responde indeterminate).
+            bridge.mark_control_write()
+            trace = _ig4_lab_trace.get()
+            if trace is not None:
+                trace["written"] = True
             arg_response = await self._ig4_lab_request_locked(
                 unit,
                 bridge.write_multiple_u32_pdu(IG4_COMMAND_ARGUMENT_ADDRESS, IG4_START_ARGUMENT),
@@ -1457,6 +1464,10 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         }
 
 
+IG4_LAB_JOURNAL_EXECUTOR = "comap_privileged"  # mesma identidade física/leitura de RPM do IG4
+_ig4_lab_trace: contextvars.ContextVar = contextvars.ContextVar("rc_ig4_lab_trace", default=None)
+
+
 async def handle_ig4_lab_control(reader, writer):
     response = {"ok": False, "accepted": False, "error": "requisição inválida", "action": "start"}
     generator = None
@@ -1483,31 +1494,79 @@ async def handle_ig4_lab_control(reader, writer):
         if port_bridge.remote_writer is None or port_bridge.remote_writer.is_closing():
             raise ConnectionError(f"modem da porta {port} está desconectado")
 
-        bridge.mark_control_write()  # rev.40: escrita a partir daqui -> parada responde indeterminate
-        result = await port_bridge.ig4_lab_start(unit)
-        response = {
-            **result,
-            "device": int(req.get("device") or 0),
-            "generator": generator.get("tag"),
-            "port": port,
-            "unit": unit,
-            "lab": True,
-        }
+        # Q01 rev.41: o IG4 LAB usa o MESMO diário de comandos do socket principal (mesma trava
+        # por gerador, mesma identidade física do IG4 e "sent" reservado antes da escrita):
+        # resultado indeterminado/expirado bloqueia novo START por qualquer caminho.
+        generator_id = str(generator["id"])
+        identity = bridge.command_identity(IG4_LAB_JOURNAL_EXECUTOR, generator, port, unit)
+        lock = bridge._generator_command_locks.setdefault(generator_id, asyncio.Lock())
+        if lock.locked():
+            raise PermissionError("comando já em andamento para este gerador")
+        base = {"device": int(req.get("device") or 0), "generator": generator.get("tag"),
+                "port": port, "unit": unit, "lab": True, "action": "start"}
+        async with lock:
+            block = await bridge.resolve_resend_block(
+                generator_id, identity, IG4_LAB_JOURNAL_EXECUTOR, generator, port_bridge, unit
+            )
+            if block is not None:
+                response = {**base, "ok": False, "accepted": False, "state": "rejected",
+                            "written": False, "resendBlocked": block["stateRead"] is None,
+                            "stateRead": block["stateRead"], "error": block["reason"]}
+                return
+            if not bridge._reserve_command_intent(generator_id, "start", identity):
+                raise PermissionError("intenção do comando não pôde ser persistida; nada foi enviado")
+            trace = {"written": False}
+            token = _ig4_lab_trace.set(trace)
+            try:
+                result = await port_bridge.ig4_lab_start(unit)
+            except Exception as exc:
+                written = bool(trace["written"])
+                state = "indeterminate" if written else "rejected"
+                blocked = bridge._record_command_outcome(generator_id, "start", state, written, identity)
+                response = {**base, "ok": False, "accepted": False, "state": state, "written": written,
+                            "resendBlocked": blocked,
+                            "error": (f"resultado indeterminado após a escrita ({exc}); não reenvie: "
+                                      "aguarde a leitura de estado") if written else str(exc)}
+                bridge.log(f"controle IG4 LAB START {state}: {exc}")
+                try:  # B3: falha ao gravar o evento não muda o desfecho
+                    await bridge.persist_priority(
+                        db.add_event, generator_id, "ERROR", f"Controle IG4 LAB START [{state}]: {exc}"
+                    )
+                except Exception as persist_exc:
+                    bridge.log(f"ALERTA: IG4 LAB {state} mantido; evento não gravado: {persist_exc}")
+                return
+            finally:
+                _ig4_lab_trace.reset(token)
+            written = bool(trace["written"])
+            if result.get("accepted") is True:
+                state = "confirmed" if result.get("running_confirmed") else "expired"
+            else:
+                state = "rejected"  # recusa explícita do controlador (retorno lido)
+            blocked = bridge._record_command_outcome(generator_id, "start", state, written, identity)
+        response = {**result, **base, "state": state, "written": written, "resendBlocked": blocked}
         level = "WARN" if result.get("accepted") else "ERROR"
-        await bridge.persist_priority(
-            db.add_event,
-            generator["id"],
-            level,
-            "Controle IG4 LAB START: "
-            f"{result.get('reason', '')}; retorno={result.get('return_value', '-')}; "
-            f"running_confirmed={result.get('running_confirmed', False)}",
-        )
+        try:  # B3 (rev.34): depois do envio, falha ao gravar o evento nunca troca o desfecho
+            await bridge.persist_priority(
+                db.add_event,
+                generator["id"],
+                level,
+                f"Controle IG4 LAB START [{state}]: "
+                f"{result.get('reason', '')}; retorno={result.get('return_value', '-')}; "
+                f"running_confirmed={result.get('running_confirmed', False)}",
+            )
+            response["eventPersisted"] = True
+        except Exception as persist_exc:
+            response["eventPersisted"] = False
+            bridge.log(f"ALERTA: IG4 LAB {state} mantido; evento não gravado: {persist_exc}")
         bridge.log(
             f"controle IG4 LAB START: gerador={generator.get('tag')} unit={unit} "
             f"aceito={result.get('accepted')} running={result.get('running_confirmed')}"
         )
     except Exception as exc:
-        response = {"ok": False, "accepted": False, "error": str(exc), "action": "start", "lab": True}
+        # Só falhas ANTES da reserva/escrita chegam aqui: nada foi escrito.
+        response = {"ok": False, "accepted": False, "error": str(exc), "action": "start", "lab": True,
+                    "state": "rejected", "written": False,
+                    "resendBlocked": isinstance(exc, bridge.CommandStateUnreadable)}
         if generator:
             try:
                 await bridge.persist_priority(

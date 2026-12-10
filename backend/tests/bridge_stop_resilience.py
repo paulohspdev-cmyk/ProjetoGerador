@@ -337,3 +337,12 @@ _i4c = _ka_subprocess.run(
 )
 assert _i4c.returncode == 0, _i4c.stdout
 print("Parada com comando em curso: indeterminate/notSent explícitos (Q01 rev.40): OK")
+
+# Q01 rev.41: IG4 LAB no mesmo diário de comandos (processo separado).
+_lab = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_ig4_lab_journal.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _lab.returncode == 0, _lab.stdout
+print("IG4 LAB no diário de comandos (Q01 rev.41): OK")
