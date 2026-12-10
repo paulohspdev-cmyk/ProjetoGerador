@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
+import { useActiveIndustrialAlarmsState } from "@/features/generators/use-active-alarms";
 import { readGeneratorTelemetry } from "@/features/generators/generator-health";
 import { generatorDisplayStatus, isGeneratorAlert, isGeneratorOnline } from "@/data/generators";
 import { industrialApi, type IndustrialAlarm, type MaintenancePlan } from "@/lib/industrial-api";
@@ -144,60 +145,106 @@ export function useOverviewDecisionModel() {
     refresh: refreshGenerators,
   } = useGenerators();
   const { workOrders, error: opsError, refresh: refreshOps } = useScadaOps();
+  const { alarms, error: alarmError } = useActiveIndustrialAlarmsState(15_000);
   const [diag, setDiag] = useState<ProductDiagnostics | null>(null);
-  const [alarms, setAlarms] = useState<IndustrialAlarm[]>([]);
   const [maintenance, setMaintenance] = useState<MaintenancePlan[]>([]);
   const [diagError, setDiagError] = useState<string | null>(null);
-  const [alarmError, setAlarmError] = useState<string | null>(null);
   const [maintenanceError, setMaintenanceError] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const consecutiveErrorsRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const refreshOperational = useCallback(async () => {
-    const [healthResult, alarmResult, maintenanceResult] = await Promise.allSettled([
-      rcApi.system.health(),
-      industrialApi.alarms.list(true),
-      industrialApi.maintenance.list(),
-    ]);
+    if (inFlightRef.current) return inFlightRef.current;
+    const task = (async () => {
+      const [healthResult, maintenanceResult] = await Promise.allSettled([
+        rcApi.system.health(),
+        industrialApi.maintenance.list(),
+      ]);
+      if (!mountedRef.current) return;
 
-    if (healthResult.status === "fulfilled") {
-      setDiag(healthResult.value as ProductDiagnostics);
-      setDiagError(null);
-    } else {
-      setDiagError(
-        healthResult.reason instanceof Error
-          ? healthResult.reason.message
-          : "Falha ao consultar comunicação.",
-      );
-    }
+      const anyFailed =
+        healthResult.status === "rejected" || maintenanceResult.status === "rejected";
+      const anySucceeded =
+        healthResult.status === "fulfilled" || maintenanceResult.status === "fulfilled";
+      consecutiveErrorsRef.current = anyFailed ? consecutiveErrorsRef.current + 1 : 0;
 
-    if (alarmResult.status === "fulfilled") {
-      setAlarms(alarmResult.value);
-      setAlarmError(null);
-    } else {
-      setAlarmError(
-        alarmResult.reason instanceof Error
-          ? alarmResult.reason.message
-          : "Falha ao consultar alarmes.",
-      );
-    }
+      if (healthResult.status === "fulfilled") {
+        setDiag(healthResult.value as ProductDiagnostics);
+        setDiagError(null);
+      } else {
+        setDiagError(
+          healthResult.reason instanceof Error
+            ? healthResult.reason.message
+            : "Falha ao consultar comunicação.",
+        );
+      }
 
-    if (maintenanceResult.status === "fulfilled") {
-      setMaintenance(maintenanceResult.value);
-      setMaintenanceError(null);
-    } else {
-      setMaintenanceError(
-        maintenanceResult.reason instanceof Error
-          ? maintenanceResult.reason.message
-          : "Falha ao consultar manutenção.",
-      );
-    }
-    setUpdatedAt(new Date());
+      if (maintenanceResult.status === "fulfilled") {
+        setMaintenance(maintenanceResult.value);
+        setMaintenanceError(null);
+      } else {
+        setMaintenanceError(
+          maintenanceResult.reason instanceof Error
+            ? maintenanceResult.reason.message
+            : "Falha ao consultar manutenção.",
+        );
+      }
+      if (anySucceeded) {
+        setUpdatedAt(new Date());
+      }
+    })();
+    inFlightRef.current = task.finally(() => {
+      inFlightRef.current = null;
+    });
+    return inFlightRef.current;
   }, []);
 
   useEffect(() => {
-    void refreshOperational();
-    const timer = window.setInterval(() => void refreshOperational(), 10000);
-    return () => window.clearInterval(timer);
+    mountedRef.current = true;
+    let stopped = false;
+    let timer: number | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const schedule = () => {
+      if (stopped || document.hidden) return;
+      clearTimer();
+      const delay = Math.min(30_000 * 2 ** Math.min(consecutiveErrorsRef.current, 1), 60_000);
+      timer = window.setTimeout(async () => {
+        timer = null;
+        if (stopped || document.hidden) return;
+        await refreshOperational();
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (stopped) return;
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void refreshOperational().finally(schedule);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) {
+      void refreshOperational().finally(schedule);
+    }
+    return () => {
+      stopped = true;
+      mountedRef.current = false;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [refreshOperational]);
 
   const fleet = generators;
