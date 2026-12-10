@@ -414,7 +414,7 @@ test("vertical preserva todo o conteúdo e rola a grade quando a altura é curta
   }
 });
 
-test("vertical não infere GCB pela carga e mantém erro de comando visível até fechamento", async ({
+test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback", async ({
   page,
 }) => {
   await login(page);
@@ -430,6 +430,7 @@ test("vertical não infere GCB pela carga e mantém erro de comando visível at�
   const response = await page.request.get("/api/generators");
   expect(response.ok()).toBe(true);
   const rows = await response.json();
+  let simulatedRpm = 0;
   await page.route("**/api/generators", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
     await route.fulfill({
@@ -440,40 +441,155 @@ test("vertical não infere GCB pela carga e mantém erro de comando visível at�
               status: "online",
               telemetryStale: false,
               powerTopology: "genset_only",
-              metrics: { rpm: 0, power_kw: 50, current_l1: 20, voltage_l1: 220 },
+              metrics: { rpm: simulatedRpm, power_kw: 50, current_l1: 20, voltage_l1: 220 },
               definedMetrics: ["rpm", "power_kw", "current_l1", "voltage_l1"],
-              capabilities: { start: true },
+              capabilities: { start: true, stop: true },
             }
           : gen,
       ),
     });
   });
-  // Fixture command is intercepted; no request reaches the industrial executor.
-  await page.route("**/api/generators/*/commands/start", (route) =>
-    route.fulfill({
+
+  // Fixture commands are intercepted; no request reaches the industrial executor.
+  const startResponses: Array<{ status?: number; json: Record<string, unknown> }> = [
+    {
+      json: {
+        ok: false,
+        accepted: false,
+        feedback_confirmed: false,
+        state: "rejected",
+        reason: "START rejeitado pela controladora",
+      },
+    },
+    {
+      json: {
+        ok: true,
+        accepted: true,
+        feedback_confirmed: false,
+        state: "accepted",
+        reason: "START sem confirmação física",
+      },
+    },
+    {
+      json: {
+        ok: true,
+        accepted: true,
+        feedback_confirmed: true,
+        state: "confirmed",
+        reason: "START confirmado pelo controlador",
+      },
+    },
+  ];
+  await page.route("**/api/generators/*/commands/start", (route) => {
+    const next = startResponses.shift() ?? {
+      status: 500,
+      json: { detail: "Erro HTTP START" },
+    };
+    if (next.json.ok === true && next.json.feedback_confirmed === true) {
+      simulatedRpm = 1800;
+    }
+    return route.fulfill({ status: next.status ?? 200, json: next.json });
+  });
+
+  const stopResponses: Array<{ status?: number; json: Record<string, unknown> }> = [
+    {
+      status: 500,
+      json: { detail: "Falha HTTP no STOP" },
+    },
+    {
       json: {
         ok: false,
         accepted: true,
         feedback_confirmed: false,
         state: "failed",
-        reason: "Feedback não confirmou no prazo",
+        reason: "STOP sem confirmação no prazo",
       },
-    }),
-  );
+    },
+    {
+      json: {
+        ok: true,
+        accepted: true,
+        feedback_confirmed: true,
+        state: "confirmed",
+        reason: "STOP confirmado pelo controlador",
+      },
+    },
+  ];
+  await page.route("**/api/generators/*/commands/stop", (route) => {
+    const next = stopResponses.shift() ?? {
+      status: 500,
+      json: { detail: "Erro HTTP STOP" },
+    };
+    if (next.json.ok === true && next.json.feedback_confirmed === true) {
+      simulatedRpm = 0;
+    }
+    return route.fulfill({ status: next.status ?? 200, json: next.json });
+  });
+
   await page.goto("/p/geradores");
   await openGeneratorTools(page);
   await page.locator('input[aria-label="Buscar gerador"]:visible').first().fill("VERTTRUTH");
   const card = page.locator('[data-controller-vendor="dse"]').filter({ hasText: "VERTTRUTH" });
   await expect(card).toHaveAttribute("data-gcb-state-source", "unknown");
   await page.clock.install();
+
+  const feedback = card.locator(".vref-command-message");
+
+  // 1. START rejeitado explícito (accepted: false, state: "rejected") -> erro persistente > 4000 ms
   page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "START", exact: true }).click();
-  const feedback = card.locator(".vref-command-message");
-  await expect(feedback).toContainText("Feedback não confirmou no prazo");
+  await expect(feedback).toContainText("START rejeitado pela controladora");
   await expect(feedback).toHaveAttribute("data-command-tone", "error");
-  await page.clock.fastForward(2100);
+  await page.clock.fastForward(4500);
   await expect(feedback).toHaveCount(1);
   await feedback.getByRole("button", { name: "Fechar aviso de comando" }).click();
   await expect(feedback).toHaveCount(0);
+
+  // 2. START aceito sem confirmação física (ok: true, feedback_confirmed: false) -> warning persistente > 4000 ms
+  page.once("dialog", (dialog) => dialog.accept());
+  await card.getByRole("button", { name: "START", exact: true }).click();
+  await expect(feedback).toContainText("START sem confirmação física");
+  await expect(feedback).toHaveAttribute("data-command-tone", "warning");
+  await page.clock.fastForward(4500);
+  await expect(feedback).toHaveCount(1);
+  await feedback.getByRole("button", { name: "Fechar aviso de comando" }).click();
+  await expect(feedback).toHaveCount(0);
+
+  // 3. START confirmado (ok: true, feedback_confirmed: true) -> success que expira após 4000 ms e liga o motor (rpm=1800)
+  page.once("dialog", (dialog) => dialog.accept());
+  await card.getByRole("button", { name: "START", exact: true }).click();
+  await expect(feedback).toContainText("START confirmado pelo controlador");
+  await expect(feedback).toHaveAttribute("data-command-tone", "success");
+  await page.clock.fastForward(4200);
+  await expect(feedback).toHaveCount(0);
+
+  // 4. STOP com erro HTTP 500 -> erro persistente > 4000 ms
+  page.once("dialog", (dialog) => dialog.accept());
+  await card.getByRole("button", { name: "STOP", exact: true }).click();
+  await expect(feedback).toContainText("Falha HTTP no STOP");
+  await expect(feedback).toHaveAttribute("data-command-tone", "error");
+  await page.clock.fastForward(4500);
+  await expect(feedback).toHaveCount(1);
+  await feedback.getByRole("button", { name: "Fechar aviso de comando" }).click();
+  await expect(feedback).toHaveCount(0);
+
+  // 5. STOP sem confirmação (ok: false, state: "failed") -> erro persistente > 4000 ms
+  page.once("dialog", (dialog) => dialog.accept());
+  await card.getByRole("button", { name: "STOP", exact: true }).click();
+  await expect(feedback).toContainText("STOP sem confirmação no prazo");
+  await expect(feedback).toHaveAttribute("data-command-tone", "error");
+  await page.clock.fastForward(4500);
+  await expect(feedback).toHaveCount(1);
+  await feedback.getByRole("button", { name: "Fechar aviso de comando" }).click();
+  await expect(feedback).toHaveCount(0);
+
+  // 6. STOP confirmado (ok: true, feedback_confirmed: true) -> success que expira após 4000 ms
+  page.once("dialog", (dialog) => dialog.accept());
+  await card.getByRole("button", { name: "STOP", exact: true }).click();
+  await expect(feedback).toContainText("STOP confirmado pelo controlador");
+  await expect(feedback).toHaveAttribute("data-command-tone", "success");
+  await page.clock.fastForward(4200);
+  await expect(feedback).toHaveCount(0);
+
   await page.unrouteAll({ behavior: "wait" });
 });

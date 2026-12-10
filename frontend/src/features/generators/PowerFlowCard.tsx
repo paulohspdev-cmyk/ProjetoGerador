@@ -138,10 +138,39 @@ function alarmsForGenerator(gen: Generator, all: IndustrialAlarm[]): GeneratorAl
   return rows;
 }
 
-type CardCommandFeedback = {
+export type CardCommandFeedback = {
   tone: "success" | "warning" | "error";
   text: string;
 };
+
+export function classifyCardCommandFeedback(
+  label: string,
+  result: {
+    ok?: boolean | undefined;
+    feedback_confirmed?: boolean | undefined;
+    state?: string | undefined;
+    reason?: string | null | undefined;
+  },
+): CardCommandFeedback {
+  const failed = result.ok === false || result.state === "failed" || result.state === "rejected";
+  const confirmed = !failed && result.ok === true && result.feedback_confirmed === true;
+  if (confirmed) {
+    return {
+      tone: "success",
+      text: result.reason || label + " confirmado pelo controlador",
+    };
+  }
+  if (failed) {
+    return {
+      tone: "error",
+      text: result.reason || label + " rejeitado ou sem confirmação física",
+    };
+  }
+  return {
+    tone: "warning",
+    text: result.reason || label + " sem confirmação física",
+  };
+}
 
 export function PowerFlowCard({ gen }: { gen: Generator }) {
   const { can } = useAuth();
@@ -335,26 +364,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
     setCommandMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
-      const confirmed =
-        result.ok === true && "feedback_confirmed" in result && result.feedback_confirmed === true;
-      const failed =
-        result.ok === false || result.state === "failed" || result.state === "rejected";
-      if (confirmed) {
-        setCommandMessage({
-          tone: "success",
-          text: result.reason || label + " confirmado pelo controlador",
-        });
-      } else if (failed) {
-        setCommandMessage({
-          tone: "error",
-          text: result.reason || label + " rejeitado ou sem confirmação física",
-        });
-      } else {
-        setCommandMessage({
-          tone: "warning",
-          text: result.reason || label + " sem confirmação física",
-        });
-      }
+      setCommandMessage(classifyCardCommandFeedback(label, result));
       await refresh();
     } catch (error) {
       setCommandMessage({
