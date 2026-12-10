@@ -55,6 +55,11 @@ def reverse_ports(db: Path) -> list[int]:
     return [int(r[0]) for r in rows]
 
 
+def quote_ident(name: str) -> str:
+    """Identificador SQL citado ("..." com aspas duplicadas); nunca repr() do Python."""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def schema_fingerprint(db: Path) -> dict:
     """Esquema exato: SQL BRUTO de cada objeto do sqlite_master (tabela, indice,
     view, trigger), colunas por PRAGMA table_xinfo (tipo, NOT NULL, DEFAULT, PK,
@@ -63,11 +68,14 @@ def schema_fingerprint(db: Path) -> dict:
     try:
         objects: dict[str, dict] = {}
         for kind, name, tbl, sql in con.execute(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+            # TODOS os objetos, sem filtro (Q01 rev. 09: LIKE 'sqlite_%' tem `_` coringa e
+            # escondia uma view valida 'sqliteX'). Internos (sqlite_sequence,
+            # sqlite_stat*, sqlite_autoindex_*) tambem sao comparados: na duvida, diferente.
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
         ):
             entry = {"type": kind, "table": tbl, "sql_raw": sql}
             if kind == "table":
-                entry["columns"] = [tuple(row) for row in con.execute(f"PRAGMA table_xinfo({name!r})").fetchall()]
+                entry["columns"] = [tuple(row) for row in con.execute(f"PRAGMA table_xinfo({quote_ident(name)})").fetchall()]
             objects[f"{kind}:{name}"] = entry
         version = con.execute("PRAGMA user_version").fetchone()[0]
         integrity = [r[0] for r in con.execute("PRAGMA quick_check")]

@@ -163,10 +163,12 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     # Caso que o lexico de d888389 dava IGUAL: o CHECK aponta para a coluna "NBSP+x"
     # (o SQLite le NBSP como parte do identificador), nao para x.
     def raw_db(name: str, ddl: str) -> Path:
-        path = base / f"{name}.db"
+        path = base / f"{abs(hash(name))}.db"
         con = sqlite3.connect(path)
-        con.executescript(ddl)
-        con.close()
+        try:
+            con.executescript(ddl)
+        finally:
+            con.close()
         return path
 
     ck1 = raw_db("ck1", 'CREATE TABLE t (x INTEGER, "\u00a0x" INTEGER, CHECK (x >= 0));')
@@ -184,6 +186,42 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     finally:
         con.close()
     assert mod.compare_schema(mod.schema_fingerprint(ck2), mod.schema_fingerprint(ck1))[0] == "INCOMPATIVEL"
+    # Q01 rev. 09 (caso reproduzido): view valida chamada sqliteX (o `_` do LIKE e
+    # coringa) devolvendo 6 e 4 tem de dar INCOMPATIVEL.
+    sx6 = raw_db("sx6", "CREATE VIEW sqliteX AS SELECT 6 AS v;")
+    sx4 = raw_db("sx4", "CREATE VIEW sqliteX AS SELECT 4 AS v;")
+    for path, expected in ((sx6, 6), (sx4, 4)):
+        con = sqlite3.connect(path)
+        assert con.execute("SELECT v FROM sqliteX").fetchone()[0] == expected
+        con.close()
+    assert mod.compare_schema(mod.schema_fingerprint(sx4), mod.schema_fingerprint(sx6))[0] == "INCOMPATIVEL"
+    r = subprocess.run([sys.executable, str(SCRIPT), "schema", "--snapshot", str(sx6), "--db", str(sx4)], capture_output=True, text=True)
+    assert r.returncode == 1 and "ESQUEMA INCOMPATIVEL" in r.stdout and "view:sqliteX" in r.stdout, r
+    # Outros nomes que um filtro por prefixo pegaria: todos comparados.
+    # (o SQLite reserva sqlite_* para si; estes nomes sao validos e casam com LIKE 'sqlite_%')
+    for name in ("sqlitex", "sqlite-x", "SQLITEz", "sqlite%y"):
+        a1 = raw_db(f"n1{name}", f'CREATE TABLE "{name}" (a INTEGER);')
+        a2 = raw_db(f"n2{name}", f'CREATE TABLE "{name}" (a TEXT);')
+        assert mod.compare_schema(mod.schema_fingerprint(a2), mod.schema_fingerprint(a1))[0] == "INCOMPATIVEL", name
+    # Objetos internos tambem entram (sqlite_sequence via AUTOINCREMENT; autoindex).
+    ai1 = raw_db("ai1", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, u TEXT UNIQUE);")
+    ai2 = raw_db("ai2", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, u TEXT UNIQUE);")
+    fp = mod.schema_fingerprint(ai1)
+    assert "table:sqlite_sequence" in fp["objects"] and any(k.startswith("index:sqlite_autoindex_") for k in fp["objects"]), fp["objects"].keys()
+    assert mod.compare_schema(mod.schema_fingerprint(ai2), fp)[0] == "IGUAL"
+    ai3 = raw_db("ai3", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, u TEXT);")
+    assert mod.compare_schema(mod.schema_fingerprint(ai3), fp)[0] == "INCOMPATIVEL"
+    # Nome com aspas e barra invertida: xinfo lido pelo nome SQL correto.
+    odd = 'a"b\\c\'d'
+    q1 = raw_db("q1", f'CREATE TABLE {mod.quote_ident(odd)} (a INTEGER, b TEXT);')
+    q2 = raw_db("q2", f'CREATE TABLE {mod.quote_ident(odd)} (a INTEGER, b TEXT);')
+    fq = mod.schema_fingerprint(q1)
+    assert len(fq["objects"][f"table:{odd}"]["columns"]) == 2, fq
+    assert mod.compare_schema(mod.schema_fingerprint(q2), fq)[0] == "IGUAL"
+    src = SCRIPT.read_text(encoding="utf-8")
+    import re as _re
+    assert not _re.search(r"FROM\s+sqlite_master\s+WHERE", src, _re.I), "consulta ao sqlite_master com filtro"
+    assert "!r})" not in src, "repr() do Python usado como citacao SQL"
     # Nada de normalizacao/lexico no comparador.
     for gone in ("sql_tokens", "same_sql", "norm_sql"):
         assert not hasattr(mod, gone), f"{gone} ainda existe: o esquema deve ser comparado pelo SQL bruto"
