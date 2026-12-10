@@ -28,13 +28,14 @@ export function IndustrialAlarmsScreen() {
   const [selectedKey, setSelectedKey] = useState("");
 
   const mountedRef = useRef(true);
-  const inFlightRef = useRef(false);
+  const inFlightTokenRef = useRef<symbol | null>(null);
   const requestSeqRef = useRef(0);
 
   const load = useCallback(async (force = false) => {
-    if (!force && inFlightRef.current) return;
+    if (!force && inFlightTokenRef.current !== null) return;
     const seq = ++requestSeqRef.current;
-    inFlightRef.current = true;
+    const token = Symbol("alarms-poll");
+    inFlightTokenRef.current = token;
     try {
       const next = await industrialApi.alarms.list(true);
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
@@ -44,8 +45,8 @@ export function IndustrialAlarmsScreen() {
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Falha ao consultar alarmes industriais.");
     } finally {
-      if (seq === requestSeqRef.current) {
-        inFlightRef.current = false;
+      if (inFlightTokenRef.current === token) {
+        inFlightTokenRef.current = null;
       }
     }
   }, []);
@@ -104,6 +105,7 @@ export function IndustrialAlarmsScreen() {
 
   const ack = async (alarm: IndustrialAlarm) => {
     requestSeqRef.current += 1;
+    inFlightTokenRef.current = null;
     try {
       await industrialApi.alarms.ack(alarm.alarm_key);
       await load(true);
