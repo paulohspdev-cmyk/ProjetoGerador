@@ -365,3 +365,15 @@ async def main():
 
 asyncio.run(main())
 print("RC Geradores sessão RTU no reverse TCP (A01/A02): OK")
+
+# RCG-07 B1: resposta MBAP presa à sessão e à forma da requisição (processo separado).
+import subprocess as _b1_subprocess  # noqa: E402
+import sys as _b1_sys  # noqa: E402
+
+_b1 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "bridge_mbap_session.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _b1.returncode == 0, _b1.stdout
+print("Resposta MBAP presa à sessão/forma (RCG-07 B1): OK")

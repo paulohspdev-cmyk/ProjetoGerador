@@ -180,6 +180,59 @@ def mbap(tid, unit, pdu):
     return struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
 
 
+class MbapSessionChanged(TimeoutError):
+    """RCG-07 B1: o par reader/writer (geração da sessão) mudou durante a transação.
+
+    Nada é entregue; não é timeout do Unit (sem backoff) nem erro da sessão nova.
+    """
+
+
+def expected_response_size(request_pdu: bytes) -> int | None:
+    """Tamanho exato do PDU de resposta normal para a requisição, quando a função o define."""
+    if not request_pdu:
+        return None
+    function = request_pdu[0]
+    if function in (1, 2) and len(request_pdu) == 5:
+        count = struct.unpack(">H", request_pdu[3:5])[0]
+        return 2 + (count + 7) // 8
+    if function in (3, 4) and len(request_pdu) == 5:
+        return 2 + 2 * struct.unpack(">H", request_pdu[3:5])[0]
+    if function in (5, 6) and len(request_pdu) == 5:
+        return 5
+    if function in (15, 16) and len(request_pdu) >= 6:
+        return 5
+    return None
+
+
+def validate_response_shape(request_pdu: bytes, response_pdu: bytes) -> None:
+    """RCG-07 B1: a resposta tem de ter a forma exata pedida (função, byte count, tamanho).
+
+    Exceção Modbus: exatamente 2 bytes (função|0x80, código). Qualquer desvio é ValueError
+    (enquadramento perdido: o chamador encerra a sessão).
+    """
+    if not request_pdu or not response_pdu:
+        raise ValueError("PDU de requisição/resposta vazio")
+    function = request_pdu[0]
+    head = response_pdu[0]
+    if head == (function | 0x80) & 0xFF:
+        if len(response_pdu) != 2:
+            raise ValueError(f"exceção FC{function:02d} com tamanho {len(response_pdu)} (esperado 2)")
+        return
+    if head != function:
+        raise ValueError(f"função remota inesperada {head}; esperada {function}")
+    size = expected_response_size(request_pdu)
+    if size is None:
+        return
+    if len(response_pdu) != size:
+        raise ValueError(
+            f"resposta FC{function:02d} com {len(response_pdu)} bytes; esperado {size} para a requisição"
+        )
+    if function in (1, 2, 3, 4) and response_pdu[1] != size - 2:
+        raise ValueError(f"byte count FC{function:02d}={response_pdu[1]}; esperado {size - 2}")
+    if function in (5, 6, 15, 16) and response_pdu[1:3] != request_pdu[1:3]:
+        raise ValueError(f"eco FC{function:02d} com endereço diferente do pedido")
+
+
 def exception_pdu(function, code):
     return bytes([(function | 0x80) & 0xFF, code & 0xFF])
 
@@ -572,6 +625,12 @@ async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int, time
 
 
 async def _ignt_tcp_request(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
+    response = await _ignt_tcp_request_raw(reader, writer, tid, unit, pdu)
+    validate_response_shape(pdu, response)  # RCG-07 B1: forma exata da resposta
+    return response
+
+
+async def _ignt_tcp_request_raw(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
     writer.write(mbap(tid, unit, pdu))
     await writer.drain()
     return await _ignt_tcp_response(reader, tid, unit)
@@ -785,6 +844,7 @@ class BridgePort:
         self.remote_lock = asyncio.Lock()
         self.command_locks = {}
         self.next_tid = 1
+        self.session_generation = 0  # RCG-07 B1: muda a cada sessão aceita ou encerrada
         self.connected_at = None
         self.last_rx_at = None
         self.last_tx_at = None
@@ -877,6 +937,7 @@ class BridgePort:
         self.remote_writer = None
         self.remote_peer = None
         self.connected_at = None
+        self.session_generation += 1
         if writer:
             await close_writer(writer)
 
@@ -889,6 +950,7 @@ class BridgePort:
         self.remote_reader = reader
         self.remote_writer = writer
         self.remote_peer = peer
+        self.session_generation += 1
         self.connected_at = int(time.time())
         self.connection_count += 1
         if old and old is not writer:
@@ -904,23 +966,38 @@ class BridgePort:
                 self.remote_writer = None
                 self.remote_peer = None
                 self.connected_at = None
+                self.session_generation += 1
                 log(f"porta {self.remote_port}: modem desconectado")
 
-    async def read_remote_response(self, expected_tid, expected_unit, expected_function):
+    def _require_session(self, reader, writer, generation) -> None:
+        if (
+            self.session_generation != generation
+            or self.remote_reader is not reader
+            or self.remote_writer is not writer
+        ):
+            raise MbapSessionChanged("sessão do modem mudou durante a transação; nada entregue")
+
+    async def read_remote_response(
+        self, expected_tid, expected_unit, expected_function, *,
+        reader=None, writer=None, generation=None, request_pdu=None,
+    ):
+        """Lê a resposta do PAR capturado no envio (RCG-07 B1); nunca relê o reader corrente."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TIMEOUT
+        if reader is None:  # compatibilidade: chamada direta sem par capturado
+            reader, writer, generation = self.remote_reader, self.remote_writer, self.session_generation
+            if reader is None:
+                raise ConnectionError("modem desconectado")
         while True:
+            self._require_session(reader, writer, generation)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
-            reader = self.remote_reader
-            if reader is None:
-                raise ConnectionError("modem desconectado")
             header = await asyncio.wait_for(reader.readexactly(7), remaining)
             self.bytes_rx += len(header)
             self.last_rx_at = int(time.time())
             tid, proto, length, unit = struct.unpack(">HHHB", header)
-            if proto != 0 or length < 2 or length > 260:
+            if proto != 0 or length < 2 or length > 254:
                 raise ValueError(f"MBAP remoto inválido: tid={tid} proto={proto} length={length} unit={unit}")
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -931,11 +1008,12 @@ class BridgePort:
             if tid != expected_tid or unit != expected_unit:
                 log(f"porta {self.remote_port}: descartado frame atrasado tid={tid} unit={unit}; esperado tid={expected_tid} unit={expected_unit}")
                 continue
-            if not pdu:
-                raise ValueError("PDU remoto vazio")
-            response_function = pdu[0]
-            if response_function not in (expected_function, expected_function | 0x80):
-                raise ValueError(f"função remota inesperada {response_function}; esperada {expected_function}")
+            if request_pdu is not None:
+                validate_response_shape(request_pdu, pdu)
+            else:
+                response_function = pdu[0]
+                if response_function not in (expected_function, expected_function | 0x80):
+                    raise ValueError(f"função remota inesperada {response_function}; esperada {expected_function}")
             return pdu
 
     async def request_locked(self, unit, pdu):
@@ -946,13 +1024,29 @@ class BridgePort:
         writer = self.remote_writer
         if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
+        # RCG-07 B1: envio e leitura presos ao MESMO par e geração da sessão, do início ao fim.
+        generation = self.session_generation
         remote_tid = self.alloc_tid()
         frame = mbap(remote_tid, unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-        return await self.read_remote_response(remote_tid, unit, function)
+        try:
+            writer.write(frame)
+            await writer.drain()
+            self.bytes_tx += len(frame)
+            self.last_tx_at = int(time.time())
+            self._require_session(reader, writer, generation)  # troca durante o drain
+            return await self.read_remote_response(
+                remote_tid, unit, function,
+                reader=reader, writer=writer, generation=generation, request_pdu=pdu,
+            )
+        except MbapSessionChanged:
+            raise
+        except Exception as exc:
+            if self.session_generation != generation:
+                # Erro de I/O do par ANTIGO: não pode fechar a sessão nova nem gerar backoff.
+                raise MbapSessionChanged(
+                    f"sessão mudou durante a transação ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
 
     async def transact(self, local_tid, unit, pdu):
         if not pdu:
@@ -964,6 +1058,9 @@ class BridgePort:
             writer = self.remote_writer
             try:
                 return await self.request_locked(unit, pdu)
+            except MbapSessionChanged as exc:
+                log(f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}")
+                return exception_pdu(function, 11)
             except asyncio.TimeoutError:
                 self.timeouts += 1
                 log(f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; mantendo conexão compartilhada")

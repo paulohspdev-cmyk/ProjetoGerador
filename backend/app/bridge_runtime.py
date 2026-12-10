@@ -399,7 +399,7 @@ class RtuSessionBarrier(ConnectionError):
     """RCG-06 A01: Unit voltou a responder após timeout; sessão TCP fechada sem entregar dados."""
 
 
-class RtuSessionChanged(TimeoutError):
+class RtuSessionChanged(bridge.MbapSessionChanged):
     """RCG-06 A01: o par reader/writer mudou durante a transação; nada entregue nem enviado."""
 
 
@@ -728,7 +728,7 @@ class HardenedBridgePort(bridge.BridgePort):
                 self._unit_backoff_until.pop(unit, None)
                 self._unit_last_response_at[unit] = int(time.time())
                 return response
-            except RtuSessionChanged as exc:
+            except bridge.MbapSessionChanged as exc:  # RTU (A01) e MBAP (RCG-07 B1)
                 bridge.log(
                     f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}; "
                     "nada entregue, próxima tentativa usa a sessão nova"
