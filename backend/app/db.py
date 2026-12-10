@@ -388,9 +388,13 @@ def get_session_user(token_hash, now=None):
 # ---------------------------------------------------------------------------
 
 
-def list_generators():
-    with connect() as conn:
+def list_generators(conn=None):
+    """Inventário de geradores; com ``conn``, lê dentro da transação do chamador."""
+    if conn is not None:
         rows = conn.execute("SELECT * FROM generators ORDER BY tag COLLATE NOCASE").fetchall()
+        return [_row(row) for row in rows]
+    with connect() as own:
+        rows = own.execute("SELECT * FROM generators ORDER BY tag COLLATE NOCASE").fetchall()
     return [_row(row) for row in rows]
 
 

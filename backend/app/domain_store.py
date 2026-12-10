@@ -198,10 +198,8 @@ def sync_legacy_generators(require_generator_id: str | None = None) -> int:
     manter o rollback; as demais linhas continuam tolerantes.
     """
     init_domain_db()
-    generators = db.list_generators()
-    now = _now()
     try:
-        count, skipped = _sync_round(generators, now)
+        count, skipped = _sync_round()
     except sqlite3.OperationalError as exc:
         # RCG-06 FAB-0078: BEGIN IMMEDIATE esperou o busy_timeout e o banco seguiu ocupado
         # (ex.: bridge escrevendo no startup). Uma nova rodada inteira, depois de uma pausa.
@@ -209,7 +207,7 @@ def sync_legacy_generators(require_generator_id: str | None = None) -> int:
             raise
         print(f"[domain-sync] banco ocupado ({exc}); repetindo a sincronização", flush=True)
         time.sleep(0.5)
-        count, skipped = _sync_round(generators, now)
+        count, skipped = _sync_round()  # inventário relido dentro da nova transação
     LAST_SYNC_SKIPPED[:] = skipped
     if require_generator_id is not None:
         for item in skipped:
@@ -218,7 +216,7 @@ def sync_legacy_generators(require_generator_id: str | None = None) -> int:
     return count
 
 
-def _sync_round(generators: list[dict], now: int) -> tuple[int, list[dict]]:
+def _sync_round() -> tuple[int, list[dict]]:
     """Uma rodada de espelhamento numa única transação BEGIN IMMEDIATE.
 
     RCG-06 FAB-0078: com a transação DEFERRED (o 1º SAVEPOINT), a sincronização lia e só
@@ -226,11 +224,16 @@ def _sync_round(generators: list[dict], now: int) -> tuple[int, list[dict]]:
     promoção para escrita falhava na hora com "database is locked" (SQLITE_BUSY_SNAPSHOT, sem
     busy_timeout). BEGIN IMMEDIATE pega o lock de escrita antes da 1ª leitura: o outro
     escritor espera (ou esta rodada espera o busy_timeout no BEGIN).
+
+    Q01 R5: o inventário de geradores e o ``now`` são lidos DENTRO da transação, depois do
+    BEGIN IMMEDIATE, a cada tentativa: um inventário velho nunca sobrescreve espelho mais novo.
     """
     count = 0
     skipped: list[dict] = []
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        generators = db.list_generators(conn)
+        now = _now()
         for generator in generators:
             conn.execute("SAVEPOINT sync_generator")
             try:

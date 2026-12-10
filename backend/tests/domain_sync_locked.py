@@ -78,21 +78,46 @@ assert other["error"] is None and other["committed_at"] is not None, other
 print(f"domain-sync com escritor concorrente: {count} de {len(generators)} espelhados, 0 'database "
       "is locked'; o outro escritor esperou e confirmou depois: OK")
 
-# Repetição: uma rodada inteira que falha por lock é refeita uma vez.
+# Repetição: uma rodada inteira que falha por lock é refeita uma vez, e o inventário é relido
+# DENTRO da nova transação (Q01 R5): entre as tentativas outro processo renomeia um gerador e
+# cria outro; o retry não pode gravar o inventário velho por cima do espelho mais novo.
 calls = {"n": 0}
 original_sync_round = domain_store._sync_round
+renamed_id = generators[1]["id"]
 
 
-def flaky_round(generators_list, now):
+def concurrent_inventory_change():
+    conn = sqlite3.connect(os.environ["RC_DB_FILE"], timeout=15)
+    conn.execute("UPDATE generators SET name='RENOMEADO' WHERE id=?", (renamed_id,))
+    conn.commit()
+    conn.close()
+
+
+def flaky_round(*args, **kwargs):
     calls["n"] += 1
     if calls["n"] == 1:
+        concurrent_inventory_change()
+        late = db.create_generator(
+            {"tag": "GEN099", "name": "G99", "customer": "", "site": "S", "controller_type": "COMAP",
+             "controller_model": "InteliGen 200", "transport": "reverse_tcp", "host": "",
+             "listen_port": 15099, "modbus_unit": 1, "rapid_device_num": 299, "enabled": True},
+            actor="test",
+        )
+        calls["late"] = late["id"]
         raise sqlite3.OperationalError("database is locked")
-    return original_sync_round(generators_list, now)
+    return original_sync_round(*args, **kwargs)
 
 
 domain_store._sync_round = flaky_round
 count = domain_store.sync_legacy_generators()
 domain_store._sync_round = original_sync_round
-assert calls["n"] == 2 and count == len(generators) and domain_store.LAST_SYNC_SKIPPED == []
-print("domain-sync: rodada com 'database is locked' é repetida uma vez e conclui: OK")
+assert calls["n"] == 2 and domain_store.LAST_SYNC_SKIPPED == [], (calls, domain_store.LAST_SYNC_SKIPPED[:2])
+assert count == len(generators) + 1, count
+with db.connect() as conn:
+    renamed = conn.execute("SELECT name FROM assets WHERE legacy_generator_id=?", (renamed_id,)).fetchone()
+    late_row = conn.execute("SELECT id FROM assets WHERE legacy_generator_id=?", (calls["late"],)).fetchone()
+assert renamed is not None and renamed["name"] == "RENOMEADO", dict(renamed) if renamed else None
+assert late_row is not None, "gerador criado entre as tentativas não foi espelhado"
+print("domain-sync: rodada com 'database is locked' é repetida uma vez com inventário relido na "
+      "transação (renomeação e gerador novo entre tentativas espelhados, sem sobrescrita): OK")
 print("RC Geradores domain-sync sem 'database is locked' no startup (FAB-0078): OK")
