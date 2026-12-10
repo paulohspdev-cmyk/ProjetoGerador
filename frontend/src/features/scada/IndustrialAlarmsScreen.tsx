@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, BellRing, CheckCircle2, Search, ShieldAlert } from "lucide-react";
 
 import { useAuth } from "@/features/auth/AuthProvider";
@@ -27,18 +27,46 @@ export function IndustrialAlarmsScreen() {
   const [status, setStatus] = useState("");
   const [selectedKey, setSelectedKey] = useState("");
 
-  const load = useCallback(async () => {
+  const mountedRef = useRef(true);
+  const inFlightTokenRef = useRef<symbol | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const load = useCallback(async (force = false) => {
+    if (!force && inFlightTokenRef.current !== null) return;
+    const seq = ++requestSeqRef.current;
+    const token = Symbol("alarms-poll");
+    inFlightTokenRef.current = token;
     try {
-      setRows(await industrialApi.alarms.list(true));
+      const next = await industrialApi.alarms.list(true);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      setRows(next);
       setError("");
     } catch (err) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Falha ao consultar alarmes industriais.");
+    } finally {
+      if (inFlightTokenRef.current === token) {
+        inFlightTokenRef.current = null;
+      }
     }
   }, []);
   useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(timer);
+    mountedRef.current = true;
+    void load(true);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void load();
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [load]);
 
   const tagById = useMemo(
@@ -76,11 +104,15 @@ export function IndustrialAlarmsScreen() {
   const selected = rows.find((row) => row.alarm_key === selectedKey) ?? filtered[0] ?? null;
 
   const ack = async (alarm: IndustrialAlarm) => {
+    requestSeqRef.current += 1;
+    inFlightTokenRef.current = null;
     try {
       await industrialApi.alarms.ack(alarm.alarm_key);
-      await load();
+      await load(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Falha no reconhecimento do alarme.");
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Falha no reconhecimento do alarme.");
+      }
     }
   };
 

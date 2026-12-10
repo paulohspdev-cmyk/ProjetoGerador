@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -568,3 +570,18 @@ else:
 
 print("RC Geradores domain v3 smoke: OK")
 tmp.cleanup()
+
+# RCG-06 B02/A08: sync de assets tolerante e tag de gerador x asset.
+# Processo próprio: o teste isola banco e ambiente no import.
+asset_sync = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "asset_sync_resilience.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=300,
+    check=False,
+)
+assert asset_sync.returncode == 0, asset_sync.stdout
+print("Sync de assets tolerante (RCG-06 B02/A08): OK")

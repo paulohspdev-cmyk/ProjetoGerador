@@ -98,7 +98,8 @@ export function OperationalMap({
   const fittedRef = useRef(false);
   const [ready, setReady] = useState(false);
   const [internalRows, setInternalRows] = useState<OpsSite[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [sitesError, setSitesError] = useState<string | null>(null);
+  const [mapError, setMapError] = useState<string | null>(null);
 
   useEffect(() => {
     if (suppliedRows) return;
@@ -108,11 +109,11 @@ export function OperationalMap({
       .then((rows) => {
         if (active) {
           setInternalRows(rows);
-          setError(null);
+          setSitesError(null);
         }
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Falha ao consultar sites.");
+        if (active) setSitesError(err instanceof Error ? err.message : "Falha ao consultar sites.");
       });
     return () => {
       active = false;
@@ -154,23 +155,33 @@ export function OperationalMap({
     const el = elRef.current;
     if (!el) return;
     let cancelled = false;
+    let resizeTimer: number | null = null;
 
-    void import("leaflet").then((mod) => {
-      if (cancelled || !elRef.current) return;
-      const L = (mod.default ?? mod) as typeof import("leaflet");
-      const map = L.map(elRef.current, { zoomControl: true }).setView(BRAZIL_CENTER, 4);
-      const markers = L.layerGroup().addTo(map);
-      ctxRef.current = { map, tiles: null, markers, L };
-      map.invalidateSize();
-      window.setTimeout(() => map.invalidateSize(), 120);
-      setReady(true);
-    });
+    void import("leaflet")
+      .then((mod) => {
+        if (cancelled || !elRef.current) return;
+        const L = (mod.default ?? mod) as typeof import("leaflet");
+        const map = L.map(elRef.current, { zoomControl: true }).setView(BRAZIL_CENTER, 4);
+        const markers = L.layerGroup().addTo(map);
+        ctxRef.current = { map, tiles: null, markers, L };
+        map.invalidateSize();
+        resizeTimer = window.setTimeout(() => {
+          if (!cancelled) ctxRef.current?.map.invalidateSize();
+        }, 120);
+        setReady(true);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setMapError(err instanceof Error ? err.message : "Falha ao carregar o módulo de mapa.");
+        }
+      });
 
     const onResize = () => ctxRef.current?.map.invalidateSize();
     window.addEventListener("resize", onResize);
 
     return () => {
       cancelled = true;
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       window.removeEventListener("resize", onResize);
       ctxRef.current?.map.remove();
       ctxRef.current = null;
@@ -234,13 +245,16 @@ export function OperationalMap({
   return (
     <div className="relative h-full min-h-0 w-full overflow-hidden rounded-xl bg-[#06131f]">
       {!ready && (
-        <div className="absolute inset-0 z-[500] grid place-items-center bg-panel text-sm text-muted-foreground">
-          Carregando mapa…
+        <div
+          role={mapError ? "alert" : "status"}
+          className="absolute inset-0 z-[500] grid place-items-center bg-panel px-4 text-center text-sm text-muted-foreground"
+        >
+          {mapError || "Carregando mapa…"}
         </div>
       )}
       {ready && sites.length === 0 && (
         <div className="pointer-events-none absolute left-1/2 top-4 z-[600] -translate-x-1/2 rounded-lg border border-border bg-card/95 px-3 py-2 text-xs text-muted-foreground shadow">
-          {error || "Nenhuma unidade filtrada possui latitude/longitude cadastradas."}
+          {sitesError || "Nenhuma unidade filtrada possui latitude/longitude cadastradas."}
         </div>
       )}
       <div ref={elRef} className="absolute inset-0" />
