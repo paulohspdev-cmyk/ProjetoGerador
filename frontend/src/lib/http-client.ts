@@ -12,11 +12,34 @@ export class HttpError extends Error {
   }
 }
 
+function formatValidationDetail(detail: unknown): string | null {
+  if (typeof detail === "string" && detail.trim()) return detail.trim();
+  if (!Array.isArray(detail)) return null;
+  const parts = detail
+    .map((item) => {
+      if (typeof item === "string" && item.trim()) return item.trim();
+      if (!item || typeof item !== "object") return null;
+      const entry = item as { loc?: unknown; msg?: unknown };
+      const msg = typeof entry.msg === "string" ? entry.msg.trim() : "";
+      if (!msg) return null;
+      const loc = Array.isArray(entry.loc)
+        ? entry.loc
+            .filter((segment) => segment !== "body" && segment !== "query" && segment !== "path")
+            .map((segment) => String(segment))
+            .join(".")
+        : "";
+      return loc ? `${loc}: ${msg}` : msg;
+    })
+    .filter((part): part is string => Boolean(part));
+  return parts.length ? parts.join("; ") : null;
+}
+
 async function errorMessage(response: Response) {
   let message = `HTTP ${response.status}`;
   try {
     const payload = (await response.json()) as { detail?: unknown };
-    if (typeof payload.detail === "string" && payload.detail.trim()) message = payload.detail;
+    const formatted = formatValidationDetail(payload.detail);
+    if (formatted) message = formatted;
   } catch {
     // Corpo não JSON: mantém status HTTP sem expor HTML/proxy body ao operador.
   }
@@ -107,5 +130,5 @@ export async function httpDownload(path: string, fallback: string, timeoutMs = 6
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(href);
+  globalThis.setTimeout(() => URL.revokeObjectURL(href), 10_000);
 }
