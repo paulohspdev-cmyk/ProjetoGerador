@@ -20,6 +20,10 @@ from . import db, ig4_prod, ibcom_web, ignt_basebox, il4_amf25, icnt
 from .production_guard import production_mode
 
 _cache = {"at": 0.0, "channels": {}, "error": "", "requested": set()}
+# Q01 R2 #293: amostra POR CANAL, cada uma com o próprio carimbo ("at" = epoch do fim do
+# reader que a produziu). Um lote novo só sobrescreve os canais que leu; erro não apaga
+# nada. Canal lido sem valor fica {"defined": False, "at": ...} (coberto, sem dado).
+_channel_store: dict[int, dict] = {}
 _cache_lock = threading.Lock()
 _collector_cache = {"at": 0.0, "error": ""}
 _collector_lock = threading.Lock()
@@ -228,6 +232,11 @@ def _cache_result(nums, channels, error="", sampled_at=None):
     _cache["channels"] = dict(channels)
     _cache["error"] = str(error or "")
     _cache["requested"] = set(nums)
+    if not error and sampled_at is not None:
+        for n in nums:
+            _channel_store[n] = channels.get(n) or {
+                "val": None, "stat": 0, "defined": False, "at": sampled_at,
+            }
 
 
 def _parse_reader_channels(payload):
@@ -245,7 +254,8 @@ def _parse_reader_channels(payload):
 
 
 def _cached_channels(nums):
-    return {n: _cache["channels"][n] for n in nums if n in _cache["channels"]}
+    """Amostras por canal já conhecidas, cada uma com o próprio carimbo (sem renovar)."""
+    return {n: dict(_channel_store[n]) for n in nums if n in _channel_store}
 
 
 def read_channels(channel_nums):
@@ -264,11 +274,14 @@ def read_channels(channel_nums):
     with _cache_lock:
         now = time.monotonic()
         if _cache_hit(nums, now):
-            return _cached_channels(nums), _cache["error"]
+            if _cache["error"]:
+                return {}, _cache["error"]
+            return _cached_channels(nums), ""
         if _reader_inflight.is_set():
-            if _cache["at"]:
-                return _cached_channels(nums), _cache["error"]
-            return {}, READER_BUSY_ERROR
+            known = _cached_channels(nums)
+            # Sem erro: canal fora do que já foi amostrado fica AUSENTE (não coberto), e o
+            # consumidor não pode tratar ausência como perda de comunicação.
+            return (known, "") if known else ({}, READER_BUSY_ERROR)
         _reader_inflight.set()
         _reader_launches += 1
 
@@ -959,12 +972,17 @@ def _overlay_generators(generators):
     for generator in generators:
         binding = binding_for(generator, bindings)
         matched.append(binding)
-        if binding:
-            for cfg in (binding.get("channels") or {}).values():
-                if "cnl" in cfg:
-                    all_channels.append(int(cfg["cnl"]))
+    # Q01 R2 #293: o reader lê sempre os canais de TODOS os bindings, mesmo numa consulta
+    # filtrada por gerador. Assim um líder filtrado nunca deixa o cache cobrindo só parte
+    # do parque para a consulta ampla seguinte.
+    for item in bindings:
+        for cfg in (item.get("channels") or {}).values():
+            if "cnl" in cfg:
+                all_channels.append(int(cfg["cnl"]))
 
     channel_data, read_error = read_channels(all_channels)
+    if read_error == READER_BUSY_ERROR:
+        read_error = ""  # sem amostra ainda: tratado por gerador como "pendente", não erro
     collection_error = _collector_error()
     result = []
 
@@ -1169,6 +1187,36 @@ def _overlay_generators(generators):
         if derived:
             configured = sorted(set([*configured, *derived]))
         defined = sorted(values.keys())
+
+        covered = any(
+            int(cfg["cnl"]) in channel_data
+            for cfg in (binding.get("channels") or {}).values()
+            if "cnl" in cfg
+        )
+        if (
+            not covered
+            and not (read_error or collection_error or device_error)
+            and health.get("transport") != "disconnected"
+        ):
+            # Nenhuma amostra dos canais deste gerador ainda (cold start ou binding novo).
+            # Não é perda de comunicação nem leitura sem dados: fica pendente, sem valores
+            # e sem renovar frescor (lastTelemetryAt = último snapshot comprovado, se houver).
+            health.update({"controller": "unknown", "telemetry": "pending"})
+            _stale_values, _stale_defined, stale_at = last_known()
+            row = _frontend_generator(
+                generator,
+                {},
+                "connected" if health.get("transport") == "connected" else "unknown",
+                "Aguardando primeira amostra do motor de telemetria",
+                defined=[],
+                configured_metrics=configured,
+                binding_present=True,
+                health=health,
+                telemetry_at=stale_at,
+            )
+            row["telemetryPending"] = True
+            result.append(row)
+            continue
 
         sample_at = _sample_at(binding, channel_data)
         sample_error = ""

@@ -141,7 +141,8 @@ assert row["telemetryStale"] is True and row["status"] != "online", (row["status
 assert "Amostra do motor de telemetria expirada" in row["lastError"], row["lastError"]
 rapid.read_channels = lambda _n: ({}, rapid.READER_BUSY_ERROR)
 row = rapid.overlay_generators([generator])[0]
-assert row["telemetryStale"] is True and row["status"] != "online"
+assert row["status"] != "online" and row["definedMetrics"] == []
+assert row["telemetryPending"] is True and row["telemetryStale"] is False, "sem amostra != stale"
 rapid.read_channels = real_read
 # Isola os próximos casos: espera o gravador drenar o que a overlay enfileirou.
 deadline = time.monotonic() + 5
@@ -151,7 +152,79 @@ time.sleep(0.2)
 assert rapid.snapshot_writer_stats()["pending"] == 0
 assert overlay_saves[0] == ("gen-fresh", {"updated_at": int(sample)}), overlay_saves
 db.save_telemetry_snapshot = original_save_db
-print("Overlay: amostra recente = online; amostra velha ou 'sem dado ainda' = stale marcado: OK")
+print("Overlay: amostra recente = online; amostra velha = stale; 'sem dado ainda' = pendente: OK")
+
+# 2c) Q01 R2: líder filtrado por gerador + consulta ampla não gera COMM_LOSS falso.
+#     O reader lê SEMPRE os canais de todos os bindings; amostra por canal com carimbo próprio;
+#     gerador ainda sem amostra fica "pendente" (não stale); frescor só pela idade da amostra.
+from app import industrial_store  # noqa: E402
+
+db.save_telemetry_snapshot = lambda gid, values, defined=None, **kw: None
+g1 = {**generator, "id": "gen-a", "tag": "GA", "listen_port": 15001}
+g2 = {**generator, "id": "gen-b", "tag": "GB", "listen_port": 15002}
+b1 = {**binding, "generator_id": "gen-a", "tag": "GA", "listen_port": 15001,
+      "channels": {"rpm": {"cnl": 1001, "scale": 1}, "frequency": {"cnl": 1002, "scale": 1}}}
+b2 = {**binding, "generator_id": "gen-b", "tag": "GB", "listen_port": 15002,
+      "channels": {"rpm": {"cnl": 2001, "scale": 1}, "frequency": {"cnl": 2002, "scale": 1}}}
+rapid.load_bindings = lambda: [b1, b2]
+rapid._load_bridge_status = lambda: {"updatedAt": 9999999999, "ports": [
+    {"remotePort": port, "connected": True, "lastRxAt": 9999999999, "lastTxAt": 9999999999,
+     "timeouts": 0, "errors": 0} for port in (15001, 15002)]}
+reader_cmds = []
+inner_run = rapid.subprocess.run
+
+
+def recording_run(cmd, *args, **kwargs):
+    if cmd and cmd[0] == "dotnet":
+        reader_cmds.append([int(n) for n in cmd[4:]])
+    return inner_run(cmd, *args, **kwargs)
+
+
+rapid.subprocess.run = recording_run
+with rapid._cache_lock:  # processo novo: nada amostrado ainda
+    rapid._channel_store.clear()
+    rapid._cache.update(at=0.0, channels={}, error="", requested=set())
+leader_rows = {}
+leader = threading.Thread(target=lambda: leader_rows.update(rows=rapid.overlay_generators([g1])))
+leader.start()
+time.sleep(0.3)  # líder filtrado (só gen-a) está no reader
+cold = {row["id"]: row for row in rapid.overlay_generators([g1, g2])}
+leader.join(10)
+assert reader_cmds[-1] == [1001, 1002, 2001, 2002], f"líder filtrado leu só parte: {reader_cmds[-1]}"
+for gid in ("gen-a", "gen-b"):
+    assert cold[gid].get("telemetryPending") is True, cold[gid]
+    assert cold[gid]["telemetryStale"] is False and cold[gid]["definedMetrics"] == []
+warm = {row["id"]: row for row in rapid.overlay_generators([g1, g2])}
+assert all(warm[g]["status"] == "online" and not warm[g]["telemetryStale"] for g in warm), warm
+# Cache vencido + novo líder filtrado em curso: a consulta ampla recebe as amostras por canal.
+rapid._cache["at"] = time.monotonic() - rapid.RAPID_CACHE_TTL - 1
+leader = threading.Thread(target=lambda: rapid.overlay_generators([g1]))
+leader.start()
+time.sleep(0.3)
+during = {row["id"]: row for row in rapid.overlay_generators([g1, g2])}
+leader.join(10)
+assert all(during[g]["status"] == "online" and not during[g]["telemetryStale"] for g in during), {
+    g: (during[g]["status"], during[g]["telemetryStale"], during[g]["lastError"]) for g in during}
+# Efeito no alarme (refresh_observed_alarms real): nenhum COMM_LOSS para gen-b.
+industrial_store.refresh_observed_alarms(list(during.values()))
+codes = {(a["generator_id"], a["code"]) for a in industrial_store.list_alarms(True)}
+assert not any(code == "COMM_LOSS" for _gid, code in codes), codes
+# Frescor por canal: só a amostra velha de gen-b fica stale; gen-a segue online.
+with rapid._cache_lock:
+    for n in (2001, 2002):
+        rapid._channel_store[n]["at"] -= rapid.RAPID_SAMPLE_MAX_AGE + 5
+    rapid._cache["at"] = time.monotonic()
+    rapid._cache["requested"] = {1001, 1002, 2001, 2002}
+aged = {row["id"]: row for row in rapid.overlay_generators([g1, g2])}
+assert aged["gen-a"]["status"] == "online" and not aged["gen-a"]["telemetryStale"]
+assert aged["gen-b"]["telemetryStale"] is True and "expirada" in aged["gen-b"]["lastError"]
+rapid.subprocess.run = inner_run
+time.sleep(0.2)
+with rapid._snapshot_cv:
+    rapid._snapshot_pending.clear()
+db.save_telemetry_snapshot = original_save_db
+print("Líder filtrado + consulta ampla: reader lê todos os bindings, sem amostra = pendente "
+      "(não stale), amostra por canal, sem COMM_LOSS falso no alarme; frescor pela idade: OK")
 
 # 3) _collector_error: systemctl lento não enfileira os GETs.
 rapid.production_mode = lambda: True
