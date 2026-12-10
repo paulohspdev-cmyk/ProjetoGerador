@@ -1,0 +1,88 @@
+[Unit]
+Description=RC Geradores Reverse TCP Bridge (grupo de portas %i)
+# RCG-07 FAB-0091 / Setor 6: uma instancia por grupo de portas remotas.
+# Contrato com o codigo (E01): RC_BRIDGE_INSTANCE, RC_BRIDGE_PORT_GROUP (faixas
+# '15001-15020,15030'), RC_BRIDGE_STATUS_FILE, RC_BRIDGE_CONTROL (control.sock e
+# admissao; so uma instancia deve ter 1). Ver docs/technical/BRIDGE_SERVICE.md.
+# NAO e o modo padrao: a unit unica rc-geradores-bridge.service continua sendo a
+# instalada e habilitada. Uma instancia derruba a unit unica (mesmas portas).
+Conflicts=rc-geradores-bridge.service
+# Falha fechada: sem o arquivo do grupo a instancia nao sobe (sem ele serviria
+# TODAS as portas e colidiria com as outras instancias). Assert nao reinicia em laco.
+AssertPathExists=/etc/rc-geradores/bridge-%i.env
+After=network-online.target
+Wants=network-online.target
+# RCG-07 FAB-0091 (b): a bridge sobe ANTES do Rapid Communicator. Ela e o servidor
+# das portas locais 250xx; o scadacomm6 e cliente TCP (ReconnectAfter=2 s) e so
+# depende de encontrar as portas abertas. Before= so ordena: sem Wants/Requires,
+# a bridge nunca liga nem derruba o Rapid. No desligamento a ordem se inverte
+# (Rapid para primeiro). Nao ha After= na outra ponta: sem dependencia circular.
+Before=scadacomm6.service
+# (c) Nunca desistir de vez: sem limite de partidas (o backoff fica no RestartSteps).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rcgeradores
+Group=rcgeradores
+WorkingDirectory=/opt/rc-geradores/backend
+EnvironmentFile=-/etc/rc-geradores.env
+EnvironmentFile=/etc/rc-geradores/bridge-%i.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=rc-geradores
+RuntimeDirectoryMode=0770
+RuntimeDirectoryPreserve=yes
+# Falha fechada enquanto o codigo nao suportar grupos de portas (Setor 6, E01):
+# sem isso cada instancia abriria todas as portas. ExecCondition pula a partida
+# (registrado no journal), sem estado de falha e sem laco de reinicio.
+ExecCondition=/usr/bin/grep -rqs RC_BRIDGE_PORT_GROUP /opt/rc-geradores/backend/app
+# Identidade e status da instancia fixados aqui: EnvironmentFile= sobrepoe
+# Environment=, entao um RC_BRIDGE_STATUS_FILE global faria as instancias
+# disputarem o mesmo arquivo. `env` executa o python (continua o processo main).
+ExecStart=/usr/bin/env RC_BRIDGE_INSTANCE=%i RC_BRIDGE_STATUS_FILE=/run/rc-geradores/bridge-%i-status.json /opt/rc-geradores/backend/.venv/bin/python -m app.bridge_runtime_port_override
+# (c) Reinicia em qualquer saida (inclusive codigo 0 inesperado e sinal), com
+# backoff progressivo de 2 s ate 60 s em 6 passos (systemd >= 254; a VM roda 255).
+# `systemctl stop` continua parando de verdade. Alerta: cada reinicio fica no
+# journal e em NRestarts (`systemctl show -p NRestarts rc-geradores-bridge@GRUPO`).
+Restart=always
+RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=60
+# Parada: a bridge tem RC_RAPID_BRIDGE_STOP_TIMEOUT=5 s por porta; 30 s evita
+# esperar os 90 s padrao antes do proximo inicio se o encerramento travar.
+TimeoutStopSec=30
+# (a) Descritores: por porta reverse = 1 listener publico + 1 listener local
+# 250xx + 1 socket do modem + 1..2 do Rapid (+1 transitorio na troca de peer),
+# ate ~5. Meta 500 modems: 500 x 5 = 2.500, mais as portas de admissao, SQLite,
+# journal e sockets de controle. Medido em producao (FAB-0086): 55 fds para 8
+# portas ativas + 24 de admissao, coerente com a conta. 16384 da ~6x de margem
+# sobre 500 modems e fica muito abaixo de fs.nr_open (1048576). O padrao do
+# systemd (soft 1024) estoura perto de 200-250 portas ativas.
+LimitNOFILE=16384
+# (d) Watchdog/readiness: ativar SO quando o codigo enviar sd_notify (E01):
+#   Type=notify
+#   NotifyAccess=main
+#   WatchdogSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+UMask=0027
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/rc-geradores /var/log/rc-geradores /run/rc-geradores
+
+[Install]
+WantedBy=multi-user.target

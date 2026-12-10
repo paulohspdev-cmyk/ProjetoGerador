@@ -68,3 +68,41 @@ O teste bloqueia `WatchdogSec` ou `Type=notify` sem `sd_notify` no codigo. Sem i
 - O `ops/deploy_release_v2.sh` ja instala as units do release e faz `daemon-reload`.
 - A mudanca da unit dispara o restart da bridge pela regra atual do deploy.
 - Rollback: o deploy guarda a unit anterior em `${BACKUP}/systemd`.
+
+## (e) Varias instancias: `rc-geradores-bridge@.service` (Setor 6, preparado, NAO ativo)
+
+- Uma instancia por grupo de portas remotas, para dividir 500 modems em processos independentes.
+- Nao muda a forma como os modems conectam: cada modem continua na mesma porta 150xx.
+- A unit unica `rc-geradores-bridge.service` continua sendo o padrao.
+  - O deploy instala o template em `/etc/systemd/system`, mas nao habilita nem inicia nenhuma instancia.
+
+### Contrato com o codigo (combinado com o E01)
+
+| Variavel | Origem | Significado |
+|---|---|---|
+| `RC_BRIDGE_INSTANCE` | `%i`, fixado no `ExecStart` | Nome do grupo |
+| `RC_BRIDGE_STATUS_FILE` | `/run/rc-geradores/bridge-%i-status.json`, fixado no `ExecStart` | Status por instancia |
+| `RC_BRIDGE_PORT_GROUP` | `/etc/rc-geradores/bridge-%i.env` | Faixas de portas remotas, ex. `15001-15020,15030`. Vazio = todas (comportamento atual). |
+| `RC_BRIDGE_CONTROL` | `/etc/rc-geradores/bridge-%i.env` | 1 = esta instancia abre `control.sock` e as portas de admissao. So uma instancia pode ter 1. Padrao: 1 se o grupo for vazio, 0 se nao for. |
+
+A identidade fica no `ExecStart` (via `env`) porque `EnvironmentFile=` sobrepoe `Environment=`. Um `RC_BRIDGE_STATUS_FILE` em `/etc/rc-geradores.env` faria todas as instancias escreverem no mesmo arquivo.
+
+### Falha fechada
+
+- Sem `/etc/rc-geradores/bridge-%i.env`: `AssertPathExists` recusa a partida. Nao entra em laco de reinicio.
+- Codigo sem suporte a `RC_BRIDGE_PORT_GROUP`: `ExecCondition` pula a partida. Sem isso, cada instancia abriria todas as portas.
+- `Conflicts=rc-geradores-bridge.service`: iniciar uma instancia para a unit unica. As duas nunca disputam as mesmas portas por iniciativa da instancia.
+  - O inverso nao e automatico: o systemd nao aceita `Conflicts=` com curinga. Iniciar a unit unica com instancias ativas faz as portas ja ocupadas falharem isoladamente. Por isso a migracao segue o roteiro abaixo.
+- O teste exige que o template tenha as mesmas diretivas de restart, limite, usuario e hardening da unit unica.
+
+### Migracao (quando autorizada, em janela)
+
+1. Criar `/etc/rc-geradores/bridge-<grupo>.env` para cada grupo:
+   - faixas sem sobreposicao, cobrindo todas as portas;
+   - exatamente um arquivo com `RC_BRIDGE_CONTROL=1`.
+2. Seguir a verificacao do runbook (`docs/technical/BRIDGE_RUNBOOK.md`) para cada grupo.
+3. `systemctl disable rc-geradores-bridge.service`
+4. `systemctl enable --now rc-geradores-bridge@<grupo>.service` para cada grupo. A primeira instancia para a unit unica.
+5. Rollback: `systemctl disable --now 'rc-geradores-bridge@*'` e `systemctl enable --now rc-geradores-bridge.service`.
+
+Pendente para a migracao: `ops/deploy_release_v2.sh` e `ops/vm-smoke.sh` ainda tratam so a unit unica (`SWAP_SERVICES`). Quando o codigo do Setor 6 existir, entram em PR proprio, junto com o restart das instancias ativas.
