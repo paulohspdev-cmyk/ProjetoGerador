@@ -225,6 +225,8 @@ def _valid_command_entry_checked(key, value) -> bool:
         return False
     if set(value) != {"state", "action", "at", "identity"}:
         return False
+    if not isinstance(value["state"], str) or not isinstance(value["action"], str):
+        return False  # tipo antes do enum (Q01 rev.18): lista/dict não chegam ao "in frozenset"
     if value["state"] not in UNRESOLVED_COMMAND_STATES or value["action"] not in COMMAND_STATE_ACTIONS:
         return False
     at = value["at"]
