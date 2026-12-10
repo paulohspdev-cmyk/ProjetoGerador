@@ -289,13 +289,11 @@ assert IG200["id"] not in bridge._command_outcomes
 print("Prazo vencido durante a espera do executor: expired no ponto da escrita, nada escrito: OK")
 
 # 12) Sem persistir a intenção, nada é despachado.
-real_file = bridge.COMMAND_STATE_FILE
-blocker = Path(tmp.name) / "arquivo-no-lugar-do-diretorio"
-blocker.write_text("x")
-bridge.COMMAND_STATE_FILE = blocker / "command-state.json"
+real_save = bridge._save_command_outcomes
+bridge._save_command_outcomes = lambda: False  # diário legível, mas a gravação falha
 calls.clear()
 r = call()
-bridge.COMMAND_STATE_FILE = real_file
+bridge._save_command_outcomes = real_save
 assert r["state"] == "rejected" and "não pôde ser persistida" in r["error"] and calls == [], r
 print("Falha ao persistir a intenção: rejected, executor não chamado: OK")
 
@@ -408,10 +406,61 @@ bridge.COMMAND_STATE_FILE = Path(tmp.name)  # diretório no lugar do arquivo: il
 r = call()
 bridge.COMMAND_STATE_FILE = real_file
 assert r["resendBlocked"] is True and "ilegível" in r["error"] and calls == [], r
-real_file.unlink()
+real_file.write_text("{}", encoding="utf-8")  # intervenção: diário restaurado
 bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
 r = call()
 assert r["state"] == "confirmed" and calls == ["start"], r
 print("Arquivo de pendências ilegível/corrompido: todos os geradores bloqueados, arquivo preservado; "
       "restaurado, volta a operar: OK")
+
+# 17) Revisão Q01 13 (contraprova 1): JSON válido com estado/campo fora do schema/enum depois de
+# uma pendência indeterminada = bloqueio de todos (falha fechada), arquivo preservado.
+identity = bridge.command_identity("ig200_privileged", IG200, 15001, 1)
+good = {"state": "indeterminate", "action": "start", "at": int(time.time()), "identity": identity}
+variants = {
+    "estado desconhecido": {**good, "state": "resolved"},
+    "estado confirmed": {**good, "state": "confirmed"},
+    "ação inválida": {**good, "action": "test"},
+    "carimbo NaN": {**good, "at": float("nan")},
+    "carimbo futuro": {**good, "at": time.time() + 86400},
+    "carimbo bool": {**good, "at": True},
+    "campo extra": {**good, "extra": 1},
+    "sem identidade": {k: v for k, v in good.items() if k != "identity"},
+    "identidade com unit texto": {**good, "identity": {**identity, "unit": "1"}},
+    "executor desconhecido": {**good, "identity": {**identity, "executor": "x"}},
+}
+for label, entry in variants.items():
+    content = json.dumps({IG200["id"]: entry}, allow_nan=True)
+    real_file.write_text(content, encoding="utf-8")
+    calls.clear()
+    r = call()
+    assert r["resendBlocked"] is True and "fora do schema/enum" in r["error"] and calls == [], (label, r)
+    assert real_file.read_text(encoding="utf-8") == content, label
+real_file.write_text(json.dumps({IG200["id"]: good}), encoding="utf-8")
+r = call()
+assert r["resendBlocked"] is True and "terminou indeterminate" in r["error"], r  # válido: bloqueio normal
+print(f"Schema/enum estritos ({len(variants)} desvios): todos bloqueiam com o arquivo preservado: OK")
+
+# 18) Revisão Q01 13 (contraprova 2): diário DESAPARECE depois de inicializado = perda -> bloqueio
+# de todos; só a 1ª instalação (sem marcador no banco nem sentinela) cria diário vazio.
+real_file.unlink()
+calls.clear()
+for resolver in ((IG200, 15001, 1), (OTHER, 15001, 3)):
+    bridge.resolve_ig200 = lambda device, resolver=resolver: resolver
+    r = call()
+    assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
+assert not real_file.exists()  # não recria vazio sozinho
+marker = bridge._command_state_marker()
+marker.unlink()
+r = call()  # sentinela sumiu também, mas o registro no banco continua: ainda é perda
+assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
+with db.connect() as conn:
+    conn.execute("DELETE FROM audit_log WHERE action=?", (bridge.COMMAND_STATE_INIT_AUDIT_ACTION,))
+bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
+r = call()  # nenhum marcador: 1ª instalação legítima -> diário vazio + marcadores
+assert r["state"] == "confirmed" and calls == ["start"], r
+assert json.loads(real_file.read_text(encoding="utf-8")) == {} and marker.exists()
+assert bridge._journal_initialized_in_db()
+print("Diário desaparecido com marcador (sentinela ou banco) = perda, todos bloqueados; só sem "
+      "nenhum marcador cria diário vazio: OK")
 print("RC Geradores estados explícitos do comando na bridge (FAB-0089 B3/N08): OK")

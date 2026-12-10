@@ -172,17 +172,101 @@ class CommandRequestExpired(PermissionError):
     """Prazo do pedido vencido antes da 1ª escrita: nada foi escrito."""
 
 
-def _load_command_outcomes() -> dict[str, dict]:
-    """Relê o arquivo de pendências (fonte da verdade) a cada consulta.
+COMMAND_STATE_ACTIONS = frozenset({"start", "stop"})
+COMMAND_IDENTITY_REQUIRED = {"executor": str, "model": str, "port": int, "unit": int}
+COMMAND_STATE_INIT_AUDIT_ACTION = "command_state_journal_initialized"
+COMMAND_STATE_FUTURE_TOLERANCE_SECONDS = 300
 
-    Ausente = nenhuma pendência. Ilegível, JSON inválido ou entrada malformada =
-    CommandStateUnreadable (revisão Q01 12): todos os comandos ficam bloqueados até intervenção,
-    e o arquivo NÃO é sobrescrito (evidência). Intervenção do operador: conferir o estado no local
-    e corrigir/remover a entrada (ou restaurar o arquivo); a bridge relê sem reiniciar.
+
+def _command_state_marker() -> Path:
+    return COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".initialized")
+
+
+def _journal_initialized_in_db() -> bool:
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM audit_log WHERE action=? LIMIT 1", (COMMAND_STATE_INIT_AUDIT_ACTION,)
+        ).fetchone() is not None
+
+
+def _valid_command_entry(key, value) -> bool:
+    """Schema estrito (revisão Q01 13): só pendências abertas, com enum fechado."""
+    if not isinstance(key, str) or not key or not isinstance(value, dict):
+        return False
+    if set(value) != {"state", "action", "at", "identity"}:
+        return False
+    if value["state"] not in UNRESOLVED_COMMAND_STATES or value["action"] not in COMMAND_STATE_ACTIONS:
+        return False
+    at = value["at"]
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        return False
+    if not 0 < at <= time.time() + COMMAND_STATE_FUTURE_TOLERANCE_SECONDS:
+        return False
+    identity = value["identity"]
+    if not isinstance(identity, dict):
+        return False
+    allowed = set(COMMAND_IDENTITY_REQUIRED) | {"host"}
+    if not set(COMMAND_IDENTITY_REQUIRED) <= set(identity) <= allowed:
+        return False
+    for field, kind in COMMAND_IDENTITY_REQUIRED.items():
+        if isinstance(identity[field], bool) or not isinstance(identity[field], kind):
+            return False
+    if "host" in identity and not isinstance(identity["host"], str):
+        return False
+    return identity["executor"] in (
+        "ig200_privileged", "comap_privileged", "icnt_privileged",
+        "ignt_basebox_privileged", "il4_amf25_privileged",
+    )
+
+
+def _initialize_command_journal() -> None:
+    """Só na 1ª instalação: marcadores (banco + sentinela) e diário vazio. Qualquer falha bloqueia."""
+    db.add_audit(
+        "bridge", COMMAND_STATE_INIT_AUDIT_ACTION, "bridge", str(COMMAND_STATE_FILE),
+        "diário de pendências de comando criado (1ª instalação)",
+    )
+    COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _command_state_marker().write_text(
+        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), encoding="utf-8"
+    )
+    tmp = COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".tmp")
+    tmp.write_text("{}", encoding="utf-8")
+    os.replace(tmp, COMMAND_STATE_FILE)
+    log(f"diário de pendências de comando inicializado em {COMMAND_STATE_FILE}")
+
+
+def _load_command_outcomes() -> dict[str, dict]:
+    """Relê o diário de pendências (fonte da verdade) a cada consulta. Falha FECHADA.
+
+    - diário presente: JSON + schema/enum estritos; qualquer desvio = CommandStateUnreadable;
+    - diário ausente sem nenhum marcador (banco e sentinela): 1ª instalação -> cria vazio;
+    - diário ausente com marcador presente: PERDA (revisão Q01 13) -> CommandStateUnreadable;
+    - marcador no banco não consultável: CommandStateUnreadable.
+    Em qualquer CommandStateUnreadable TODOS os comandos ficam bloqueados, com alerta, e o
+    diário não é sobrescrito. Intervenção do operador: conferir o estado no local e corrigir o
+    diário (ex.: gravar "{}" ou remover a entrada); vale sem reiniciar.
     """
     try:
         raw = COMMAND_STATE_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
+        try:
+            initialized = _command_state_marker().exists() or _journal_initialized_in_db()
+        except Exception as exc:
+            raise CommandStateUnreadable(
+                f"diário de pendências ausente e marcador de inicialização não verificável ({exc}); "
+                "todos os comandos bloqueados até intervenção"
+            ) from exc
+        if initialized:
+            raise CommandStateUnreadable(
+                f"diário de pendências DESAPARECEU ({COMMAND_STATE_FILE}) depois de inicializado; "
+                "todos os comandos bloqueados até intervenção"
+            )
+        try:
+            _initialize_command_journal()
+        except Exception as exc:
+            raise CommandStateUnreadable(
+                f"diário de pendências não pôde ser inicializado ({exc}); todos os comandos bloqueados"
+            ) from exc
         data = {}
     except Exception as exc:
         raise CommandStateUnreadable(
@@ -197,18 +281,15 @@ def _load_command_outcomes() -> dict[str, dict]:
                 f"estado de comandos corrompido ({COMMAND_STATE_FILE}); todos os comandos "
                 "bloqueados até intervenção"
             ) from exc
-        if not isinstance(data, dict) or any(
-            not isinstance(value, dict)
-            or not isinstance(value.get("state"), str)
-            or not isinstance(value.get("at"), (int, float))
-            for value in data.values()
+        if not isinstance(data, dict) or not all(
+            _valid_command_entry(key, value) for key, value in data.items()
         ):
             raise CommandStateUnreadable(
-                f"estado de comandos com estrutura inválida ({COMMAND_STATE_FILE}); todos os "
+                f"estado de comandos fora do schema/enum ({COMMAND_STATE_FILE}); todos os "
                 "comandos bloqueados até intervenção"
             )
     _command_outcomes.clear()
-    _command_outcomes.update({str(key): value for key, value in data.items()})
+    _command_outcomes.update(data)
     return _command_outcomes
 
 
