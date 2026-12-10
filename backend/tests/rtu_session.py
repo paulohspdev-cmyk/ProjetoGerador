@@ -103,27 +103,80 @@ async def a01_stale_buffer_discarded_before_send():
     print("A01 bytes residuais descartados antes do envio: OK")
 
 
-async def a01_late_response_after_timeout_not_delivered_to_next():
+async def expire(port, modem, unit=3, tid=90):
+    """Requisição sem resposta dentro do prazo (0,6 s); libera o backoff para o teste seguir."""
+    modem.script = [None]
+    result = await port.transact(tid, unit, READ_2)
+    assert result == bridge.exception_pdu(3, 11), result.hex()
+    port._unit_backoff_until.pop(unit, None)
+
+
+async def a01_late_response_after_new_send_not_delivered():
+    """Reprodução do Q01 (#285): A expira, B (mesmo Unit/FC/tamanho) é enviado e só DEPOIS
+    chega a resposta de A, seguida da de B. B tem de receber a sua."""
     port, _reader, modem = make_port()
-    # Requisição A: a resposta chega DEPOIS do timeout (0,6 s), dentro da janela de graça.
-    modem.script = [(0.65, fc03_response(3, 0x0A0A, 0x0A0A))]
-    timed_out = await port.transact(4, 3, READ_2)
-    assert timed_out == bridge.exception_pdu(3, 11), timed_out.hex()
-    port._unit_backoff_until.pop(3, None)  # o teste segue imediatamente para a próxima leitura
-    # Requisição B (mesmo Unit/FC/tamanho): tem de receber a SUA resposta, não a de A.
-    modem.script = [(0.2, fc03_response(3, 0x0B0B, 0x0B0B))]  # chega depois da atrasada de A
+    await expire(port, modem)
+    assert port.snapshot()["rtuPendingLateResponses"] == 1
+    await asyncio.sleep(1.2)  # além de qualquer janela de graça
+    modem.script = [(0.05, fc03_response(3, 0xAAAA, 0xAAAA) + fc03_response(3, 0xBBBB, 0xBBBB))]
     response = await port.transact(5, 3, READ_2)
-    assert response == bytes([3, 4, 0x0B, 0x0B, 0x0B, 0x0B]), (
+    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), (
         f"resposta atrasada de A entregue a B (A01): {response.hex()}"
     )
-    assert port.remote_writer is modem
-    print("A01 resposta atrasada após timeout não vira resposta da próxima leitura: OK")
+    assert port.remote_writer is modem and port.rtu_correlation_resets == 0
+    assert port.snapshot()["rtuPendingLateResponses"] == 0
+    print("A01 resposta de A chegando depois do envio de B: B recebe a sua: OK")
+
+
+async def a01_lost_late_response_resets_session_without_delivering():
+    """A expira e sua resposta nunca chega; B recebe um único frame: ambíguo (A ou B?).
+    Nada é entregue e a sessão é restabelecida; na nova sessão a leitura volta a funcionar."""
+    port, _reader, modem = make_port()
+    await expire(port, modem)
+    modem.script = [(0.05, fc03_response(3, 0xCCCC, 0xCCCC))]
+    response = await port.transact(6, 3, READ_2)
+    assert response == bridge.exception_pdu(3, 11), f"frame ambíguo entregue: {response.hex()}"
+    assert port.remote_writer is None, "sessão deveria ser restabelecida"
+    assert port.rtu_correlation_resets == 1
+    reader = asyncio.StreamReader()
+    fresh = FakeModem(reader)
+    port.remote_reader, port.remote_writer = reader, fresh
+    port._unit_backoff_until.clear()  # accept_remote() limpa o backoff na nova sessão
+    fresh.script = [(0.05, fc03_response(3, 0x0D0D, 0x0D0D))]
+    response = await port.transact(7, 3, READ_2)
+    assert response == bytes([3, 4, 0x0D, 0x0D, 0x0D, 0x0D]), response.hex()
+    print("A01 resposta antiga perdida: nada ambíguo entregue, sessão restabelecida: OK")
+
+
+async def a01_offline_unit_does_not_drop_port():
+    port, _reader, modem = make_port()
+    for tid in (10, 11, 12):
+        await expire(port, modem, tid=tid)
+    assert port.remote_writer is modem and port.rtu_correlation_resets == 0
+    assert port.snapshot()["rtuPendingLateResponses"] == 3
+    modem.script = [(0.05, fc03_response(4, 1, 2))]
+    assert await port.transact(13, 4, READ_2) == bytes([3, 4, 0, 1, 0, 2])
+    print("A01 Unit offline: timeouts acumulados sem derrubar a porta; outro Unit segue: OK")
+
+
+async def a01_late_response_consumed_while_reading_other_unit():
+    port, _reader, modem = make_port()
+    await expire(port, modem)
+    modem.script = [(0.05, fc03_response(3, 0xAAAA, 0xAAAA) + fc03_response(4, 5, 6))]
+    assert await port.transact(14, 4, READ_2) == bytes([3, 4, 0, 5, 0, 6])
+    assert port.snapshot()["rtuPendingLateResponses"] == 0, "resposta de A já foi contabilizada"
+    modem.script = [(0.05, fc03_response(3, 0x0E0E, 0x0E0E))]
+    assert await port.transact(15, 3, READ_2) == bytes([3, 4, 0x0E, 0x0E, 0x0E, 0x0E])
+    print("A01 resposta atrasada consumida durante leitura de outro Unit: OK")
 
 
 async def main():
     await a02_frame_from_other_unit_is_discarded()
     await a01_stale_buffer_discarded_before_send()
-    await a01_late_response_after_timeout_not_delivered_to_next()
+    await a01_late_response_after_new_send_not_delivered()
+    await a01_lost_late_response_resets_session_without_delivering()
+    await a01_offline_unit_does_not_drop_port()
+    await a01_late_response_consumed_while_reading_other_unit()
 
 
 asyncio.run(main())

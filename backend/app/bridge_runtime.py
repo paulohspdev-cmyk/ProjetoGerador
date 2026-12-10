@@ -391,6 +391,10 @@ def _rtu_frame(unit: int, pdu: bytes) -> bytes:
     return body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
 
 
+class RtuCorrelationLost(ConnectionError):
+    """RCG-06 A01: não há como provar qual resposta RTU pertence a qual requisição."""
+
+
 def _validate_rtu_crc(frame: bytes) -> None:
     if len(frame) < 4:
         raise ValueError("frame RTU curto")
@@ -777,23 +781,26 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             raise ValueError(
                 f"timeout RTU inválido na porta {int(remote_port)}: {self.rtu_timeout}"
             )
-        # RCG-06 A01: janela para engolir a resposta atrasada depois de um timeout.
-        self.rtu_late_grace = min(1.0, self.rtu_timeout / 2)
+        # RCG-06 A01: RTU não tem transaction id. Cada timeout deixa uma resposta possivelmente
+        # ainda em trânsito para (Unit, função); a próxima leitura igual descarta exatamente essas
+        # N respostas (o enlace TCP/serial é FIFO) e só entrega a N+1-ésima. Se a conta não fechar,
+        # a correlação é dada como perdida e a sessão é restabelecida: nunca se entrega frame
+        # ambíguo. Contadores valem por sessão (reader); nova sessão começa zerada.
+        self._rtu_pending: dict[tuple[int, int], int] = {}
+        self._rtu_pending_reader = None
         self.rtu_discarded_frames = 0
-        self.rtu_discarded_bytes = 0
+        self.rtu_correlation_resets = 0
 
-    async def _read_rtu_response(
-        self,
-        expected_unit: int,
-        expected_function: int,
-        expected_byte_count: int | None = None,
-    ) -> bytes:
+    def _rtu_pending_map(self) -> dict:
         reader = self.remote_reader
-        if reader is None:
-            raise ConnectionError("modem desconectado")
+        if self._rtu_pending_reader is not reader:
+            self._rtu_pending_reader = reader
+            self._rtu_pending = {}
+        return self._rtu_pending
 
+    async def _read_rtu_frame(self, reader, deadline: float):
+        """Lê um frame RTU completo com CRC válido: (unit, function, byte_count|None, frame)."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.rtu_timeout
 
         async def read_exactly(count: int) -> bytes:
             remaining = deadline - loop.time()
@@ -804,100 +811,111 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             self.last_rx_at = int(time.time())
             return data
 
-        try:
-            while True:
-                head = await read_exactly(2)
-                unit, function = head[0], head[1]
+        head = await read_exactly(2)
+        unit, function = head[0], head[1]
+        if function & 0x80:
+            frame = head + await read_exactly(3)
+            _validate_rtu_crc(frame)
+            return unit, function, None, frame
+        if function not in bridge.READ_FUNCTIONS:
+            # Sem tamanho conhecido não há como delimitar o frame: fluxo perdido.
+            raise ValueError(
+                f"função RTU {function} não delimitável no caminho somente leitura"
+            )
+        byte_count_raw = await read_exactly(1)
+        byte_count = byte_count_raw[0]
+        if byte_count <= 0 or byte_count > 250:
+            raise ValueError(f"byte count RTU inválido: {byte_count}")
+        frame = head + byte_count_raw + await read_exactly(byte_count + 2)
+        _validate_rtu_crc(frame)
+        return unit, function, byte_count, frame
 
-                if function & 0x80:
-                    tail = await read_exactly(3)
-                    frame = head + tail
-                    _validate_rtu_crc(frame)
-                    if unit == int(expected_unit) and function == (expected_function | 0x80):
-                        return frame[1:-2]
-                    self._log_discarded_rtu(unit, function, None, expected_unit, expected_function)
-                    continue
-
-                if function not in bridge.READ_FUNCTIONS:
-                    # Sem tamanho conhecido não há como delimitar o frame: fluxo perdido.
-                    raise ValueError(
-                        f"função RTU {function} não delimitável no caminho somente leitura; "
-                        f"esperada FC{expected_function:02d} Unit {int(expected_unit)}"
-                    )
-
-                byte_count_raw = await read_exactly(1)
-                byte_count = byte_count_raw[0]
-                if byte_count <= 0 or byte_count > 250:
-                    raise ValueError(f"byte count RTU inválido: {byte_count}")
-
-                tail = await read_exactly(byte_count + 2)
-                frame = head + byte_count_raw + tail
-                _validate_rtu_crc(frame)
-
-                # RCG-06 A02: frame íntegro de outro Unit/função é resposta atrasada de um
-                # escravo lento no RS485; descarta e segue, sem derrubar a porta inteira.
-                if (
-                    unit != int(expected_unit)
-                    or function != int(expected_function)
-                    or (expected_byte_count is not None and byte_count != int(expected_byte_count))
-                ):
-                    self._log_discarded_rtu(unit, function, byte_count, expected_unit, expected_function)
-                    continue
-
-                return frame[1:-2]
-        except asyncio.TimeoutError:
-            # RCG-06 A01: a resposta desta requisição pode chegar depois do prazo e ser
-            # entregue à próxima (mesmo Unit/FC/tamanho => valor errado sem erro). Engole o
-            # que chegar no período de graça antes de liberar o enlace.
-            await self._drain_late_rtu(self.rtu_late_grace)
-            raise
-
-    def _log_discarded_rtu(self, unit, function, byte_count, expected_unit, expected_function) -> None:
+    def _account_foreign_rtu(self, pending: dict, unit: int, function: int, byte_count) -> None:
+        """Frame íntegro que não é a resposta esperada (RCG-06 A02): descarta sem derrubar a porta."""
+        key = (int(unit), int(function) & 0x7F)
+        if pending.get(key, 0) > 0:
+            pending[key] -= 1
+            if not pending[key]:
+                pending.pop(key)
+            origin = "resposta atrasada de requisição anterior"
+        else:
+            origin = "frame não solicitado"
         self.rtu_discarded_frames += 1
         bridge.log(
-            f"porta {self.remote_port}: descartando resposta RTU atrasada/alheia "
-            f"Unit {unit} FC{function:02X}"
+            f"porta {self.remote_port}: descartando {origin} Unit {unit} FC{function:02X}"
             + (f" byte_count={byte_count}" if byte_count is not None else "")
-            + f"; esperado Unit {int(expected_unit)} FC{int(expected_function):02d}"
         )
 
-    async def _discard_buffered_rtu(self) -> int:
-        """Descarta bytes já recebidos e não pedidos antes de um novo envio (RCG-06 A01)."""
-        reader = self.remote_reader
-        pending = len(getattr(reader, "_buffer", b"") or b"") if reader is not None else 0
-        if pending <= 0:
-            return 0
-        data = await reader.read(pending)  # imediato: os bytes já estão no buffer
-        self.rtu_discarded_bytes += len(data)
-        bridge.log(
-            f"porta {self.remote_port}: descartados {len(data)} bytes RTU residuais antes do envio"
+    def _correlation_lost(self, reason: str) -> RtuCorrelationLost:
+        self.rtu_correlation_resets += 1
+        return RtuCorrelationLost(
+            f"porta {self.remote_port}: correlação RTU perdida ({reason}); sessão será restabelecida"
         )
-        return len(data)
 
-    async def _drain_late_rtu(self, seconds: float) -> int:
+    async def _read_rtu_response(
+        self,
+        expected_unit: int,
+        expected_function: int,
+        expected_byte_count: int | None = None,
+    ) -> bytes:
         reader = self.remote_reader
-        if reader is None or seconds <= 0:
+        if reader is None:
+            raise ConnectionError("modem desconectado")
+        pending = self._rtu_pending_map()
+        key = (int(expected_unit), int(expected_function))
+        skip = int(pending.get(key, 0))
+        seen = 0
+        deadline = asyncio.get_running_loop().time() + self.rtu_timeout
+        try:
+            while True:
+                unit, function, byte_count, frame = await self._read_rtu_frame(reader, deadline)
+                if (unit, function & 0x7F) != key:
+                    self._account_foreign_rtu(pending, unit, function, byte_count)
+                    continue
+                if seen < skip:
+                    # FIFO: as primeiras `skip` respostas deste (Unit, função) são das
+                    # requisições que expiraram antes desta (RCG-06 A01).
+                    seen += 1
+                    self.rtu_discarded_frames += 1
+                    bridge.log(
+                        f"porta {self.remote_port}: descartando resposta atrasada {seen}/{skip} "
+                        f"Unit {unit} FC{function:02X}"
+                    )
+                    continue
+                if function & 0x80 or expected_byte_count is None or byte_count == expected_byte_count:
+                    pending.pop(key, None)
+                    return frame[1:-2]
+                raise self._correlation_lost(
+                    f"Unit {unit} FC{function:02d} com byte_count={byte_count}, esperado {expected_byte_count}"
+                )
+        except asyncio.TimeoutError:
+            if seen:
+                # Chegaram respostas, mas não todas: alguma antiga se perdeu ou esta atrasou.
+                # Não dá para saber qual frame é desta requisição.
+                raise self._correlation_lost(
+                    f"Unit {int(expected_unit)} FC{int(expected_function):02d}: {seen} de {skip + 1} respostas"
+                ) from None
+            pending[key] = skip + 1
+            raise
+
+    async def _consume_buffered_rtu(self) -> int:
+        """Antes de enviar, contabiliza e descarta frames já recebidos (atrasados ou não pedidos)."""
+        reader = self.remote_reader
+        if reader is None:
             return 0
+        pending = self._rtu_pending_map()
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
-        drained = 0
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
+        consumed = 0
+        while len(getattr(reader, "_buffer", b"") or b""):
             try:
-                data = await asyncio.wait_for(reader.read(512), remaining)
-            except (asyncio.TimeoutError, ConnectionError):
-                break
-            if not data:
-                break
-            drained += len(data)
-        if drained:
-            self.rtu_discarded_bytes += drained
-            bridge.log(
-                f"porta {self.remote_port}: {drained} bytes RTU atrasados descartados após timeout"
-            )
-        return drained
+                unit, function, byte_count, _frame = await self._read_rtu_frame(
+                    reader, loop.time() + min(0.25, self.rtu_timeout)
+                )
+            except asyncio.TimeoutError:
+                raise self._correlation_lost("frame RTU incompleto no buffer antes do envio") from None
+            self._account_foreign_rtu(pending, unit, function, byte_count)
+            consumed += 1
+        return consumed
 
     async def request_locked(self, unit, pdu):
         if not pdu:
@@ -910,7 +928,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
 
-        await self._discard_buffered_rtu()  # RCG-06 A01: nada antigo vira resposta desta requisição
+        await self._consume_buffered_rtu()  # RCG-06 A01: nada antigo vira resposta desta requisição
         frame = _rtu_frame(unit, pdu)
         writer.write(frame)
         await writer.drain()
@@ -932,9 +950,9 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         return {
             **super().snapshot(),
             "rtuTimeoutSeconds": self.rtu_timeout,
-            "rtuLateGraceSeconds": self.rtu_late_grace,
             "rtuDiscardedFrames": self.rtu_discarded_frames,
-            "rtuDiscardedBytes": self.rtu_discarded_bytes,
+            "rtuPendingLateResponses": sum(self._rtu_pending.values()),
+            "rtuCorrelationResets": self.rtu_correlation_resets,
         }
 
     async def ig200_command(self, unit, action, password=None):
