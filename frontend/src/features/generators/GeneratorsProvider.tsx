@@ -16,7 +16,27 @@ import { httpRequest } from "@/lib/http-client";
 import { industrialApi } from "@/lib/industrial-api";
 
 // Atualização operacional do inventário/overlay; não altera a cadência de comunicação do controlador.
-const GENERATOR_REFRESH_MS = 5_000;
+export const DEFAULT_GENERATOR_REFRESH_MS = 15_000;
+export const MAX_GENERATOR_BACKOFF_MS = 60_000;
+
+export function resolveGeneratorRefreshMs(
+  raw: unknown = import.meta.env["VITE_RC_GENERATOR_REFRESH_MS"],
+): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 5_000) return DEFAULT_GENERATOR_REFRESH_MS;
+  return Math.min(Math.round(parsed), 120_000);
+}
+
+export function computePollDelayMs(
+  baseMs: number,
+  consecutiveErrors: number,
+  maxMs = MAX_GENERATOR_BACKOFF_MS,
+): number {
+  const factor = 2 ** Math.min(Math.max(0, consecutiveErrors), 2);
+  return Math.min(baseMs * factor, maxMs);
+}
+
+const GENERATOR_REFRESH_MS = resolveGeneratorRefreshMs();
 
 type CreateInput = {
   tag?: string | undefined;
@@ -59,6 +79,7 @@ export function GeneratorsProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const refreshInFlight = useRef<Promise<void> | null>(null);
   const refreshGeneration = useRef(0);
+  const consecutiveErrors = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!user) {
@@ -77,10 +98,12 @@ export function GeneratorsProvider({ children }: { children: ReactNode }) {
       try {
         const list = await rcApi.generators.list();
         if (generation !== refreshGeneration.current) return;
+        consecutiveErrors.current = 0;
         setGenerators(list);
         setError(null);
       } catch (err) {
         if (generation !== refreshGeneration.current) return;
+        consecutiveErrors.current += 1;
         if (err instanceof ApiError && err.status === 401) {
           setGenerators([]);
         } else {
@@ -138,21 +161,44 @@ export function GeneratorsProvider({ children }: { children: ReactNode }) {
     let stopped = false;
     let timer: number | null = null;
 
-    const schedule = () => {
-      if (stopped) return;
-      timer = window.setTimeout(async () => {
-        if (!document.hidden) {
-          await refresh();
-        }
-        schedule();
-      }, GENERATOR_REFRESH_MS);
+    const clearTimer = () => {
+      if (timer != null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
     };
 
-    void refresh().finally(schedule);
+    const schedule = () => {
+      if (stopped || document.hidden) return;
+      clearTimer();
+      const delay = computePollDelayMs(GENERATOR_REFRESH_MS, consecutiveErrors.current);
+      timer = window.setTimeout(async () => {
+        timer = null;
+        if (stopped || document.hidden) return;
+        await refresh();
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (stopped) return;
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void refresh().finally(schedule);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) {
+      void refresh().finally(schedule);
+    }
     return () => {
       stopped = true;
       refreshGeneration.current += 1;
-      if (timer != null) window.clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [authReady, refresh, user]);
 
