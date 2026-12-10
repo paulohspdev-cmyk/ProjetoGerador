@@ -23,6 +23,9 @@ os.environ["RC_TELEMETRY_SNAPSHOT_MIN_SECONDS"] = "1"
 
 from app import db, rapid  # noqa: E402
 
+db.init_db()
+original_save_db = db.save_telemetry_snapshot
+
 READER_SECONDS = 1.5
 launches = {"reader": 0, "systemctl": 0}
 original_run = subprocess.run
@@ -65,22 +68,90 @@ def concurrent(fn, n=30):
     return results, durations
 
 
-# 1) Cold start: 30 GETs simultâneos -> 1 único reader; todos recebem o mesmo dado.
+# 1) Cold start: 30 GETs simultâneos -> 1 único reader; sem cache, os seguidores NÃO esperam:
+#    recebem ({}, "sem dado ainda") na hora e não ocupam worker.
+before = time.time()
 results, durations = concurrent(lambda: rapid.read_channels([1001, 1002]))
 assert launches["reader"] == 1, launches
-assert all(r[0][1001]["val"] == 1 for r in results), results[:2]
-assert max(durations) < READER_SECONDS + 1.0, max(durations)
-print(f"Convoy cold start: 30 GETs, 1 reader, máx {max(durations):.2f}s: OK")
+leaders = [r for r in results if r[0]]
+busy = [r for r in results if not r[0]]
+assert len(leaders) == 1 and len(busy) == 29, (len(leaders), len(busy))
+assert all(r[1] == rapid.READER_BUSY_ERROR for r in busy), busy[:2]
+followers = sorted(durations)[:-1]
+assert max(followers) < 0.3, f"seguidores sem cache esperaram o reader: {max(followers):.2f}s"
+first_at = leaders[0][0][1001]["at"]
+assert before + READER_SECONDS - 0.2 <= first_at <= time.time(), "carimbo = fim real da amostra"
+print(f"Convoy cold start: 1 reader; 29 GETs sem cache respondem 'sem dado ainda' em "
+      f"{max(followers) * 1000:.0f} ms: OK")
 
-# 2) Cache expirado + reader lento: só o líder espera; os demais recebem o cache anterior já.
+# 2) Cache expirado + reader lento: só o líder espera; os demais recebem o cache anterior já,
+#    com o carimbo ORIGINAL da amostra (servir cache não renova o frescor).
 rapid._cache["at"] = time.monotonic() - rapid.RAPID_CACHE_TTL - 1
 results, durations = concurrent(lambda: rapid.read_channels([1001, 1002]))
 assert launches["reader"] == 2, launches
 followers = sorted(durations)[:-1]
 assert max(followers) < 0.3, f"seguidores esperaram o reader: {max(followers):.2f}s (convoy)"
-assert sum(1 for r in results if r[0][1001]["val"] == 1) == 29, "seguidores servem o cache anterior"
-assert rapid.read_channels([1001])[0][1001]["val"] == 2, "cache atualizado pelo líder"
-print(f"Convoy cache expirado: 29 de 30 GETs servidos do cache em {max(followers) * 1000:.0f} ms: OK")
+stale = [r for r in results if r[0][1001]["val"] == 1]
+assert len(stale) == 29, "seguidores servem o cache anterior"
+assert all(r[0][1001]["at"] == first_at for r in stale), "cache servido manteve o carimbo da amostra"
+fresh = rapid.read_channels([1001])[0][1001]
+assert fresh["val"] == 2 and fresh["at"] > first_at, "cache atualizado pelo líder"
+# Cache parcial: canal fora da consulta anterior não vira valor atual.
+rapid._cache["at"] = time.monotonic() - rapid.RAPID_CACHE_TTL - 1
+rapid._reader_inflight.set()
+try:
+    partial, _err = rapid.read_channels([1001, 1009])
+finally:
+    rapid._reader_inflight.clear()
+assert 1009 not in partial and partial[1001]["at"] == fresh["at"], partial
+print(f"Convoy cache expirado: 29 de 30 GETs servidos do cache em {max(followers) * 1000:.0f} ms, "
+      "carimbo original preservado, parcial sem inventar canal: OK")
+
+# 2b) Overlay: frescor calculado pelo carimbo real da amostra, nunca pelo instante do GET.
+generator = {
+    "id": "gen-fresh", "tag": "GENF", "name": "G", "customer": "", "site": "S",
+    "controller_type": "COMAP", "controller_model": "InteliGen 200", "transport": "reverse_tcp",
+    "host": "", "listen_port": 15001, "modbus_unit": 1, "rapid_device_num": 200,
+    "nominal_power_kw": 500.0, "fuel_capacity_l": 550.0, "enabled": True,
+}
+binding = {**{k: generator[k] for k in ("tag", "controller_type", "controller_model",
+                                         "transport", "listen_port", "modbus_unit",
+                                         "rapid_device_num")},
+           "generator_id": generator["id"],
+           "channels": {"rpm": {"cnl": 1001, "scale": 1}, "frequency": {"cnl": 1002, "scale": 1}}}
+rapid.load_bindings = lambda: [binding]
+rapid._load_bridge_status = lambda: {"updatedAt": 9999999999, "ports": [
+    {"remotePort": 15001, "connected": True, "lastRxAt": 9999999999, "lastTxAt": 9999999999,
+     "timeouts": 0, "errors": 0}]}
+real_read = rapid.read_channels
+overlay_saves = []
+db.save_telemetry_snapshot = lambda gid, values, defined=None, **kw: overlay_saves.append((gid, kw))
+sample = time.time() - 3
+rapid.read_channels = lambda _n: ({1001: {"val": 1500, "stat": 1, "defined": True, "at": sample},
+                                   1002: {"val": 60.0, "stat": 1, "defined": True, "at": sample}}, "")
+row = rapid.overlay_generators([generator])[0]
+assert row["telemetryStale"] is False and row["status"] == "online", row["status"]
+assert row["lastTelemetryAt"] == int(sample), (row["lastTelemetryAt"], int(sample))
+assert row["dataAgeSeconds"] >= 3, "idade vem da amostra, não do instante do GET"
+old = time.time() - rapid.RAPID_SAMPLE_MAX_AGE - 5
+rapid.read_channels = lambda _n: ({1001: {"val": 1500, "stat": 1, "defined": True, "at": old},
+                                   1002: {"val": 60.0, "stat": 1, "defined": True, "at": old}}, "")
+row = rapid.overlay_generators([generator])[0]
+assert row["telemetryStale"] is True and row["status"] != "online", (row["status"], row["telemetryStale"])
+assert "Amostra do motor de telemetria expirada" in row["lastError"], row["lastError"]
+rapid.read_channels = lambda _n: ({}, rapid.READER_BUSY_ERROR)
+row = rapid.overlay_generators([generator])[0]
+assert row["telemetryStale"] is True and row["status"] != "online"
+rapid.read_channels = real_read
+# Isola os próximos casos: espera o gravador drenar o que a overlay enfileirou.
+deadline = time.monotonic() + 5
+while (rapid.snapshot_writer_stats()["pending"] or not overlay_saves) and time.monotonic() < deadline:
+    time.sleep(0.05)
+time.sleep(0.2)
+assert rapid.snapshot_writer_stats()["pending"] == 0
+assert overlay_saves[0] == ("gen-fresh", {"updated_at": int(sample)}), overlay_saves
+db.save_telemetry_snapshot = original_save_db
+print("Overlay: amostra recente = online; amostra velha ou 'sem dado ainda' = stale marcado: OK")
 
 # 3) _collector_error: systemctl lento não enfileira os GETs.
 rapid.production_mode = lambda: True
@@ -139,9 +210,26 @@ while len(writes) < 2 and time.monotonic() < deadline:
     time.sleep(0.02)
 assert [w[1]["rpm"] for w in writes] == [1, 2], writes
 assert writes[1][2] - writes[0][2] >= 0.9, f"throttle por gerador: {writes[1][2] - writes[0][2]:.2f}s"
+# Retry: falha de escrita não perde o dado; o mesmo snapshot é regravado no próximo ciclo.
+attempts = []
+
+
+def flaky_save(generator_id, values, defined=None, **kwargs):
+    attempts.append((generator_id, dict(values)))
+    if len(attempts) == 1:
+        raise RuntimeError("database is locked (sintético)")
+
+
+db.save_telemetry_snapshot = flaky_save
+rapid.queue_telemetry_snapshot("gen-retry", {"rpm": 42}, ["rpm"])
+deadline = time.monotonic() + 6
+while len(attempts) < 2 and time.monotonic() < deadline:
+    time.sleep(0.05)
+assert attempts == [("gen-retry", {"rpm": 42}), ("gen-retry", {"rpm": 42})], attempts
+assert rapid.snapshot_writer_stats()["retries"] >= 1
 db.save_telemetry_snapshot = original_save
 print(f"GET não grava: 100 snapshots enfileirados em {elapsed * 1000:.0f} ms com banco lento; "
-      f"persistido = mais recente, escritas por gerador {per_gen}, throttle: OK")
+      f"persistido = mais recente, escritas por gerador {per_gen}, throttle, retry após falha: OK")
 
 # 5) Estático: a única chamada a db.save_telemetry_snapshot em rapid.py é o gravador de fundo.
 tree = ast.parse(Path(rapid.__file__).read_text(encoding="utf-8"))

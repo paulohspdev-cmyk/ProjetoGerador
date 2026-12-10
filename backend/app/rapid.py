@@ -27,8 +27,11 @@ _collector_inflight = False
 # Incidente FAB-0071 (convoy): nenhum lock é segurado durante subprocessos. Um único
 # líder consulta; quem chega durante a consulta recebe o último resultado conhecido.
 _reader_inflight = threading.Event()
-_reader_done = threading.Condition(_cache_lock)
 _reader_launches = 0
+# Idade máxima de uma amostra do reader para ainda valer como leitura atual. O carimbo é o
+# instante real da amostra (fim do reader), nunca o instante em que o cache foi servido.
+RAPID_SAMPLE_MAX_AGE = max(1.0, float(os.environ.get("RC_RAPID_SAMPLE_MAX_AGE_SECONDS", "15")))
+READER_BUSY_ERROR = "Motor de telemetria em consulta; sem dado ainda"
 
 
 def _collector_error():
@@ -219,8 +222,9 @@ def _cache_hit(nums, now):
     return set(nums).issubset(requested)
 
 
-def _cache_result(nums, channels, error=""):
+def _cache_result(nums, channels, error="", sampled_at=None):
     _cache["at"] = time.monotonic()
+    _cache["sampled_at"] = sampled_at
     _cache["channels"] = dict(channels)
     _cache["error"] = str(error or "")
     _cache["requested"] = set(nums)
@@ -248,8 +252,9 @@ def read_channels(channel_nums):
     """Lê canais em lote, com cache positivo e negativo contra stampede .NET.
 
     Incidente FAB-0071: o lock só protege o cache; o processo .NET roda FORA dele, com um
-    único líder por vez. Durante a consulta, quem chega recebe o cache anterior (stale) se
-    houver; sem cache algum, espera o líder no máximo RAPID_READER_TIMEOUT + 1 s.
+    único líder por vez. Quem chega durante a consulta NUNCA espera: recebe o cache anterior,
+    cujos canais carregam ``at`` (epoch real da amostra), ou, sem cache, ({}, READER_BUSY_ERROR).
+    Servir cache não renova ``at``: o frescor é calculado pelo consumidor a partir dele.
     """
     global _reader_launches
     nums = sorted({int(n) for n in channel_nums})
@@ -263,10 +268,7 @@ def read_channels(channel_nums):
         if _reader_inflight.is_set():
             if _cache["at"]:
                 return _cached_channels(nums), _cache["error"]
-            _reader_done.wait(timeout=RAPID_READER_TIMEOUT + 1.0)
-            if _cache["at"]:
-                return _cached_channels(nums), _cache["error"]
-            return {}, "Motor de telemetria em consulta; tente novamente"
+            return {}, READER_BUSY_ERROR
         _reader_inflight.set()
         _reader_launches += 1
 
@@ -303,11 +305,22 @@ def read_channels(channel_nums):
                     except Exception as exc:
                         error = f"Resposta inválida do motor de telemetria: {exc}"
     finally:
+        sampled_at = time.time()
+        channels = {cnl: {**item, "at": sampled_at} for cnl, item in channels.items()}
         with _cache_lock:
-            _cache_result(nums, channels, error)
+            _cache_result(nums, channels, error, sampled_at=sampled_at)
             _reader_inflight.clear()
-            _reader_done.notify_all()
     return dict(channels), error
+
+
+def _sample_at(binding, channel_data):
+    """Epoch da amostra mais antiga entre os canais do gerador (None se nenhum carimbo)."""
+    stamps = []
+    for cfg in (binding.get("channels") or {}).values():
+        item = channel_data.get(int(cfg["cnl"])) if "cnl" in cfg else None
+        if item and item.get("at") is not None:
+            stamps.append(float(item["at"]))
+    return min(stamps) if stamps else None
 
 
 # Incidente FAB-0071: o GET não grava no SQLite. Snapshots vão para um gravador de fundo
@@ -318,7 +331,7 @@ _snapshot_pending: dict[str, tuple] = {}
 _snapshot_last_write: dict[str, float] = {}
 _snapshot_cv = threading.Condition()
 _snapshot_thread = None
-_snapshot_stats = {"queued": 0, "written": 0, "throttled": 0, "errors": 0}
+_snapshot_stats = {"queued": 0, "written": 0, "throttled": 0, "errors": 0, "retries": 0}
 # Último snapshot por gerador em memória (mesmo formato de db.get_telemetry_snapshot): a
 # overlay seguinte enxerga o last-known imediatamente, antes de o gravador persistir.
 _snapshot_latest: dict[str, dict] = {}
@@ -378,13 +391,25 @@ def _snapshot_writer() -> None:
             for gid in due:
                 _snapshot_pending.pop(gid, None)
                 _snapshot_last_write[gid] = now
-        for gid, (values, defined, kwargs) in due.items():
+        for gid, item in due.items():
+            values, defined, kwargs = item
             try:
                 db.save_telemetry_snapshot(gid, values, defined or None, **kwargs)
-                _snapshot_stats["written"] += 1
+                with _snapshot_cv:
+                    _snapshot_stats["written"] += 1
             except Exception as exc:  # noqa: BLE001 - o gravador nunca morre
-                _snapshot_stats["errors"] += 1
-                print(f"[rapid] falha ao persistir snapshot de {gid}: {exc}", flush=True)
+                with _snapshot_cv:
+                    _snapshot_stats["errors"] += 1
+                    # Não perde o dado: se nada mais novo chegou, devolve o mesmo snapshot à
+                    # fila; ele é regravado no próximo ciclo (após o intervalo mínimo).
+                    if gid not in _snapshot_pending:
+                        _snapshot_pending[gid] = item
+                        _snapshot_stats["retries"] += 1
+                print(
+                    f"[rapid] falha ao persistir snapshot de {gid}: {type(exc).__name__}: {exc}; "
+                    f"nova tentativa em {SNAPSHOT_MIN_SECONDS:.0f}s",
+                    flush=True,
+                )
 
 
 def snapshot_writer_stats() -> dict:
@@ -1145,7 +1170,14 @@ def _overlay_generators(generators):
             configured = sorted(set([*configured, *derived]))
         defined = sorted(values.keys())
 
-        unavailable = read_error or collection_error or device_error
+        sample_at = _sample_at(binding, channel_data)
+        sample_error = ""
+        if sample_at is not None and time.time() - sample_at > RAPID_SAMPLE_MAX_AGE:
+            sample_error = (
+                f"Amostra do motor de telemetria expirada ({time.time() - sample_at:.0f}s); "
+                "valores em cache não comprovam leitura atual"
+            )
+        unavailable = read_error or collection_error or device_error or sample_error
         if health.get("transport") == "disconnected":
             unavailable = unavailable or "Transporte desconectado; cache Rapid não comprova telemetria atual"
         if unavailable:
@@ -1174,9 +1206,12 @@ def _overlay_generators(generators):
             # Não persiste lixo histórico que deixou de ser definido. Gravado em fundo.
             snapshot_values = dict(display_values)
             snapshot_defined = sorted(snapshot_values.keys())
-            snapshot_args = {"updated_at": acquisition_at} if acquisition_at is not None else {}
-            queue_telemetry_snapshot(generator["id"], snapshot_values, snapshot_defined, **snapshot_args)
-            telemetry_at = acquisition_at if acquisition_at is not None else int(time.time())
+            # Carimbo = instante real da amostra (o mais antigo entre sessão do device e reader).
+            stamps = [at for at in (acquisition_at, sample_at) if at is not None]
+            telemetry_at = int(min(stamps)) if stamps else int(time.time())
+            queue_telemetry_snapshot(
+                generator["id"], snapshot_values, snapshot_defined, updated_at=telemetry_at
+            )
             controller_ok = _has_controller_health(values, configured)
             health.update(
                 {
