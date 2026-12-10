@@ -414,7 +414,9 @@ test("vertical preserva todo o conteúdo e rola a grade quando a altura é curta
   }
 });
 
-test("vertical não infere GCB pela carga e feedback some em dois segundos", async ({ page }) => {
+test("vertical não infere GCB pela carga e mantém erro de comando visível até fechamento", async ({
+  page,
+}) => {
   await login(page);
   expect(201).toBe(
     await createGenerator(page, {
@@ -466,8 +468,12 @@ test("vertical não infere GCB pela carga e feedback some em dois segundos", asy
   await page.clock.install();
   page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "START", exact: true }).click();
-  await expect(card.locator(".vref-command-message")).toHaveText("Feedback não confirmou no prazo");
+  const feedback = card.locator(".vref-command-message");
+  await expect(feedback).toContainText("Feedback não confirmou no prazo");
+  await expect(feedback).toHaveAttribute("data-command-tone", "error");
   await page.clock.fastForward(2100);
-  await expect(card.locator(".vref-command-message")).toHaveCount(0);
+  await expect(feedback).toHaveCount(1);
+  await feedback.getByRole("button", { name: "Fechar aviso de comando" }).click();
+  await expect(feedback).toHaveCount(0);
   await page.unrouteAll({ behavior: "wait" });
 });
