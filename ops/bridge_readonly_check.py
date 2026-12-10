@@ -10,8 +10,9 @@ sessao temporaria, este script nao escreve nada:
 Modos:
   check  --expected-sha SHA    estado da bridge contra o release esperado
          [--require-rapid]     exige sessoes Rapid (omitir antes de subir o Rapid)
-  schema --snapshot ARQ        compara o esquema do banco vivo com um snapshot
-                               (IGUAL / ADITIVO / INCOMPATIVEL); usado no rollback
+  schema --snapshot ARQ        confere a integridade do snapshot e compara o esquema
+                               completo do banco vivo (IGUAL / ADITIVO / INCOMPATIVEL;
+                               diferenca nao reconhecida = INCOMPATIVEL); usado no rollback
 
 Saida 0 = ok/IGUAL, 1 = falha/ADITIVO ou INCOMPATIVEL (ver texto), 2 = erro de uso.
 """
@@ -53,43 +54,91 @@ def reverse_ports(db: Path) -> list[int]:
     return [int(r[0]) for r in rows]
 
 
-def schema_fingerprint(db: Path) -> dict[str, dict[str, str]]:
-    """{objeto: {coluna: tipo}} para tabelas; indices/views/triggers pelo SQL."""
+def norm_sql(sql: str | None) -> str:
+    return " ".join((sql or "").split())
+
+
+def schema_fingerprint(db: Path) -> dict:
+    """Esquema completo: SQL normalizado de cada objeto (tabela, indice, view,
+    trigger), colunas por PRAGMA table_xinfo (tipo, NOT NULL, DEFAULT, PK, oculta),
+    user_version e integridade (quick_check)."""
     con = connect_ro(db)
     try:
-        result: dict[str, dict[str, str]] = {}
-        for kind, name, sql in con.execute(
-            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        objects: dict[str, dict] = {}
+        for kind, name, tbl, sql in con.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
         ):
+            entry = {"type": kind, "table": tbl, "sql": norm_sql(sql)}
             if kind == "table":
-                cols = con.execute(f"PRAGMA table_info({name!r})").fetchall()
-                result[f"table:{name}"] = {c[1]: f"{c[2]}|notnull={c[3]}|pk={c[5]}" for c in cols}
-            else:
-                result[f"{kind}:{name}"] = {"sql": " ".join((sql or "").split())}
+                entry["columns"] = {
+                    row[1]: (row[2], row[3], row[4], row[5], row[6])
+                    for row in con.execute(f"PRAGMA table_xinfo({name!r})").fetchall()
+                }
+            if kind == "index":
+                entry["unique"] = bool(re.match(r"CREATE\s+UNIQUE\b", entry["sql"], re.I))
+            objects[f"{kind}:{name}"] = entry
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        integrity = [r[0] for r in con.execute("PRAGMA quick_check")]
     finally:
         con.close()
-    return result
+    return {"objects": objects, "user_version": version, "integrity": integrity}
+
+
+# Definicao de coluna acrescentada que ainda e compativel com o codigo anterior:
+# sem PK, sem UNIQUE/CHECK/REFERENCES/COLLATE/GENERATED; NOT NULL so com DEFAULT.
+_RISKY_COLUMN = re.compile(r"\b(PRIMARY|UNIQUE|CHECK|REFERENCES|COLLATE|GENERATED|AS)\b", re.I)
 
 
 def compare_schema(live: dict, snapshot: dict) -> tuple[str, list[str]]:
+    """IGUAL, ADITIVO (so tabelas/colunas/indices comuns novos, sem mudar nada
+    existente) ou INCOMPATIVEL. Diferenca nao reconhecida = INCOMPATIVEL."""
     notes: list[str] = []
     incompatible = False
-    for obj, cols in snapshot.items():
-        if obj not in live:
-            notes.append(f"removido no banco vivo: {obj}")
-            incompatible = True
+
+    def bad(msg: str) -> None:
+        nonlocal incompatible
+        incompatible = True
+        notes.append(f"INCOMPATIVEL: {msg}")
+
+    if live["user_version"] != snapshot["user_version"]:
+        bad(f"user_version {snapshot['user_version']} -> {live['user_version']}")
+    lo, so = live["objects"], snapshot["objects"]
+    for key, old in so.items():
+        new = lo.get(key)
+        if new is None:
+            bad(f"{key} removido")
             continue
-        for col, desc in cols.items():
-            if col not in live[obj]:
-                notes.append(f"{obj}: coluna/definicao removida ou alterada: {col}")
-                incompatible = True
-            elif live[obj][col] != desc:
-                notes.append(f"{obj}.{col}: {desc} -> {live[obj][col]}")
-                incompatible = True
-        for col in sorted(set(live[obj]) - set(cols)):
-            notes.append(f"{obj}: coluna nova {col}")
-    for obj in sorted(set(live) - set(snapshot)):
-        notes.append(f"objeto novo: {obj}")
+        if old["type"] != "table":
+            if new["sql"] != old["sql"]:
+                bad(f"{key} com definicao alterada")
+            continue
+        for col, desc in old["columns"].items():
+            if new["columns"].get(col) != desc:
+                bad(f"{key}.{col}: {desc} -> {new['columns'].get(col)}")
+        added = [c for c in new["columns"] if c not in old["columns"]]
+        if new["sql"] == old["sql"]:
+            continue
+        prefix = old["sql"][:-1] if old["sql"].endswith(")") else None
+        tail = new["sql"][len(prefix):] if prefix and new["sql"].startswith(prefix) and new["sql"].endswith(")") else None
+        if not added or tail is None or not tail.startswith(","):
+            bad(f"{key}: SQL da tabela alterado alem de colunas acrescentadas (DEFAULT/CHECK/constraint)")
+            continue
+        for col in added:
+            col_type, notnull, default, pk, hidden = new["columns"][col]
+            if pk or hidden or (notnull and default is None):
+                bad(f"{key}: coluna nova {col} exige valor ou e chave/gerada")
+        if _RISKY_COLUMN.search(tail[1:-1]):
+            bad(f"{key}: coluna nova com constraint ({tail[1:-1].strip()})")
+        elif not incompatible:
+            notes.append(f"ADITIVO: {key} colunas novas {added}")
+    for key in sorted(set(lo) - set(so)):
+        new = lo[key]
+        if new["type"] == "table":
+            notes.append(f"ADITIVO: {key} nova")
+        elif new["type"] == "index" and not new.get("unique"):
+            notes.append(f"ADITIVO: {key} novo (nao unico)")
+        else:
+            bad(f"{key} novo ({'indice unico' if new['type'] == 'index' else new['type']}) altera o comportamento de escrita")
     if incompatible:
         return "INCOMPATIVEL", notes
     return ("ADITIVO" if notes else "IGUAL"), notes
@@ -207,7 +256,13 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.mode == "check":
         return check(args)
-    verdict, notes = compare_schema(schema_fingerprint(Path(args.db)), schema_fingerprint(Path(args.snapshot)))
+    snap = schema_fingerprint(Path(args.snapshot))
+    live = schema_fingerprint(Path(args.db))
+    if snap["integrity"] != ["ok"]:
+        print(f"SNAPSHOT CORROMPIDO: {'; '.join(snap['integrity'][:5])}")
+        return 1
+    print("SNAPSHOT INTEGRO (quick_check ok)")
+    verdict, notes = compare_schema(live, snap)
     for note in notes:
         print(f"  {note}")
     print(f"ESQUEMA {verdict}")

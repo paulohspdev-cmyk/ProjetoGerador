@@ -119,51 +119,80 @@ Gatilhos:
 - status parado ha mais de 60 s;
 - leituras erradas no painel.
 
-Reinstalar o codigo anterior **nao** devolve o banco anterior. O esquema precisa ser conferido primeiro.
+Reinstalar o codigo anterior **nao** devolve o banco anterior. O esquema precisa ser conferido **antes** de qualquer partida do codigo anterior.
 
 1. Identificar o backup do deploy problematico, `B=/var/lib/rc-geradores/backups/deploy-AAAAMMDD-HHMMSS`, e o SHA anterior, `$B/deployed-commit-before`.
-2. Comparar o esquema do banco vivo com o snapshot pre-deploy (somente leitura):
+2. Conferir o snapshot e comparar o esquema completo (somente leitura):
 
    ```sh
    sudo /opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_readonly_check.py schema \
      --snapshot "$B/product-db-before.sqlite3"
    ```
 
-   | Resultado | Significado | Acao |
-   |---|---|---|
-   | `ESQUEMA IGUAL` | O deploy nao migrou | Seguir para o passo 3, so codigo |
-   | `ESQUEMA ADITIVO` | O deploy criou colunas ou tabelas e nao removeu nada | Seguir para o passo 3 e depois o passo 4 |
-   | `ESQUEMA INCOMPATIVEL` | O deploy mudou ou removeu coluna ou tabela | Seguir para o passo 3 e depois o passo 4. O passo 4 e obrigatorio. |
+   O `schema` confere a integridade do snapshot (`SNAPSHOT INTEGRO`). Depois compara, objeto a objeto:
+   - colunas: tipo, NOT NULL, DEFAULT, PK e oculta;
+   - SQL de tabelas, indices, views e triggers;
+   - `user_version`.
 
-3. Reinstalar o release anterior pelo caminho transacional. A unit tambem volta.
+   **Qualquer diferenca nao reconhecida e INCOMPATIVEL.**
+
+   | Resultado | Acao |
+   |---|---|
+   | `SNAPSHOT CORROMPIDO` | **Parar.** Nao fazer rollback de banco; levar ao M01. |
+   | `ESQUEMA IGUAL` | Rollback so de codigo: passo 3. |
+   | `ESQUEMA ADITIVO` ou `ESQUEMA INCOMPATIVEL` | Rollback coordenado: passo 4. O codigo anterior **nunca** sobe sobre o esquema novo. |
+
+3. **Esquema igual: so codigo.**
 
    ```sh
    sudo /opt/rc-geradores/ops/deploy_release.sh <SHA-anterior>
    ```
 
-4. **So se o esquema mudou:** restaurar o banco pre-deploy. Este passo ESCREVE e exige autorizacao do diretor para a restauracao. Os dados gravados desde o deploy saem do banco vivo, mas ficam preservados numa copia.
-   1. Parar na ordem do `ops/restore_backup.py`:
+   Depois, seguir para o passo 5.
+
+4. **Esquema mudou: rollback coordenado.** ESCREVE e exige autorizacao do diretor para a restauracao. Ordem obrigatoria: parar, preservar os dados recentes, restaurar o banco e so entao instalar e subir o codigo anterior.
+   1. Parar os servicos RC que leem ou escrevem o banco:
 
       ```sh
       systemctl stop rc-geradores-worker rc-geradores-api rc-geradores-frontend \
-        rc-geradores-bridge rc-geradores-provision scadacomm6 scadaserver6
+        rc-geradores-bridge rc-geradores-provision
       ```
 
-   2. Copiar o banco atual com a API de backup do SQLite para `$B/product-db-after-rollback.sqlite3`. A copia fica para uma reconciliacao posterior, que e uma tarefa separada.
+      Conferir que nenhum ficou ativo (`systemctl is-active ...`). O Rapid pode continuar: ele nao usa este banco e reconecta sozinho as 250xx depois.
+   2. Preservar os dados gravados desde o deploy:
+      - copiar com a API de backup do SQLite para `$B/product-db-after-rollback.sqlite3`;
+      - rodar `PRAGMA integrity_check` na copia (deve dar `ok`);
+      - registrar o `sha256sum`.
+
+      **Sem copia integra, nao seguir.** A reconciliacao desses dados e uma tarefa separada.
    3. Restaurar `$B/product-db-before.sqlite3` com a mesma rotina do `rollback()` do `ops/deploy_release_v2.sh`:
       - copia temporaria;
       - `quick_check` e `integrity_check`;
       - remover `-wal`/`-shm`;
       - `os.replace`;
       - `chown rcgeradores` e modo `0640`.
-   4. Subir na ordem inversa: `scadaserver6`, `rc-geradores-provision`, `rc-geradores-bridge`, validar os listeners com `check` sem `--require-rapid`, `scadacomm6`, `frontend`, `api`, `worker`.
-5. Rodar `check --expected-sha <SHA-anterior> --require-rapid` e repetir o `schema`, que deve dar `ESQUEMA IGUAL` se houve restauracao.
+   4. Repetir o `schema` do passo 2. Agora deve dar `ESQUEMA IGUAL`. Se nao der, **parar** e levar ao M01, sem subir codigo.
+   5. Instalar o codigo anterior, que sobe ja sobre o banco restaurado:
+
+      ```sh
+      sudo /opt/rc-geradores/ops/deploy_release.sh <SHA-anterior>
+      ```
+
+   6. Se o deploy **preservar** a bridge, ela continua parada desde o passo 4.1, porque o grafo nao mudou. Nesse caso:
+      - `systemctl start rc-geradores-bridge`;
+      - validar os listeners com `check --expected-sha <SHA-anterior>` (sem `--require-rapid`).
+   7. Se o deploy do passo 4.5 **falhar**, o rollback automatico dele volta o codigo novo sobre o banco restaurado, e o `init_db` novo migra outra vez.
+      - **Parar** e levar ao M01. Nao repetir tentativas.
+      - Os dados recentes estao na copia do passo 4.2.
+5. Rodar `check --expected-sha <SHA-anterior> --require-rapid`.
 6. Registrar no relatorio:
    - horario e gatilho;
    - SHA de/para;
-   - resultado do `schema`;
-   - se houve restauracao e onde esta a copia;
+   - resultado do `schema` antes e depois;
+   - se houve restauracao, a copia e o sha256;
    - resultado final.
+
+Nao medido: ensaio deste roteiro em systemd real. Ensaiar em ambiente isolado antes do uso em campo.
 
 ### 4.3 Emergencia: so a unit (o codigo esta ok, a unit nova nao)
 

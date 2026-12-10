@@ -77,9 +77,44 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     make_db(snap)
     assert mod.compare_schema(mod.schema_fingerprint(live), mod.schema_fingerprint(snap))[0] == "IGUAL"
     added = base / "added.db"
-    make_db(added, "ALTER TABLE generators ADD COLUMN note TEXT; CREATE TABLE audit (id INTEGER);")
+    make_db(added, "ALTER TABLE generators ADD COLUMN note TEXT; ALTER TABLE generators ADD COLUMN n INTEGER NOT NULL DEFAULT 0;"
+                   "CREATE TABLE audit (id INTEGER); CREATE INDEX ix_note ON generators(note);")
     verdict, notes = mod.compare_schema(mod.schema_fingerprint(added), mod.schema_fingerprint(snap))
-    assert verdict == "ADITIVO" and any("coluna nova note" in n for n in notes) and any("table:audit" in n for n in notes), notes
+    assert verdict == "ADITIVO" and any("['note', 'n']" in n for n in notes) and any("table:audit" in n for n in notes), notes
+
+    def variant(name: str, ddl: str, version: int = 0) -> Path:
+        path = base / f"{name}.db"
+        con = sqlite3.connect(path)
+        con.executescript(ddl + "CREATE INDEX ix_port ON generators(listen_port);" + f"PRAGMA user_version={version};")
+        con.close()
+        return path
+
+    STD = ("CREATE TABLE generators (id TEXT PRIMARY KEY, transport TEXT NOT NULL DEFAULT 'reverse_tcp',"
+           " listen_port INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1);")
+    assert mod.compare_schema(mod.schema_fingerprint(variant("std", STD)), mod.schema_fingerprint(snap))[0] == "IGUAL"
+    incompatible_cases = {
+        # Q01 rev. 04: mesma coluna, DEFAULT diferente / CHECK novo.
+        "default": STD.replace("DEFAULT 'reverse_tcp'", "DEFAULT 'modbus_tcp'"),
+        "check": STD.replace("enabled INTEGER NOT NULL DEFAULT 1", "enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))"),
+        "check de tabela": STD.replace("DEFAULT 1)", "DEFAULT 1, CHECK (listen_port >= 0))"),
+        "tipo": STD.replace("listen_port INTEGER", "listen_port TEXT"),
+        "coluna removida": STD.replace(", enabled INTEGER NOT NULL DEFAULT 1", ""),
+        "unique novo": STD.replace("listen_port INTEGER NOT NULL DEFAULT 0", "listen_port INTEGER NOT NULL DEFAULT 0 UNIQUE"),
+        "trigger novo": STD + "CREATE TRIGGER t AFTER INSERT ON generators BEGIN SELECT 1; END;",
+        "indice unico novo": STD + "CREATE UNIQUE INDEX ux ON generators(listen_port);",
+        "coluna nova com CHECK": STD.replace("DEFAULT 1)", "DEFAULT 1, x INTEGER CHECK (x > 0))"),
+        "coluna nova NOT NULL sem DEFAULT": STD.replace("DEFAULT 1)", "DEFAULT 1, x INTEGER NOT NULL)"),
+    }
+    for label, ddl in incompatible_cases.items():
+        verdict, notes = mod.compare_schema(mod.schema_fingerprint(variant(label.replace(" ", "_"), ddl)), mod.schema_fingerprint(snap))
+        assert verdict == "INCOMPATIVEL", (label, verdict, notes)
+    changed_index = variant("ix", STD)
+    con = sqlite3.connect(changed_index)
+    con.executescript("DROP INDEX ix_port; CREATE INDEX ix_port ON generators(listen_port, enabled);")
+    con.close()
+    assert mod.compare_schema(mod.schema_fingerprint(changed_index), mod.schema_fingerprint(snap))[0] == "INCOMPATIVEL"
+    versioned = variant("ver", STD, version=7)
+    assert mod.compare_schema(mod.schema_fingerprint(versioned), mod.schema_fingerprint(snap))[0] == "INCOMPATIVEL"
     changed = base / "changed.db"
     con = sqlite3.connect(changed)
     con.executescript("CREATE TABLE generators (id TEXT PRIMARY KEY, transport TEXT, listen_port TEXT, enabled INTEGER);")
@@ -90,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     cli = lambda db: subprocess.run([sys.executable, str(SCRIPT), "schema", "--snapshot", str(snap), "--db", str(db)],
                                     capture_output=True, text=True)
     r = cli(live)
-    assert r.returncode == 0 and "ESQUEMA IGUAL" in r.stdout, r
+    assert r.returncode == 0 and "ESQUEMA IGUAL" in r.stdout and "SNAPSHOT INTEGRO" in r.stdout, r
     r = cli(added)
     assert r.returncode == 1 and "ESQUEMA ADITIVO" in r.stdout, r
     r = cli(changed)
