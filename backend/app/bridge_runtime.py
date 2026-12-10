@@ -1423,7 +1423,6 @@ async def reconcile_once():
         bridge.log(f"falha ao publicar status da bridge: {exc}")
 
 
-
 async def main():
     validate_production_runtime()
     db.init_db()
