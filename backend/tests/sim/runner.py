@@ -343,6 +343,63 @@ def verify_wire_map_eviction_preserves_unresolved_epoch() -> None:
         assert "WIRE_MAP_EXHAUSTED_UNRESOLVED" in str(exc), str(exc)
 
 
+async def verify_stop_cancellation_does_not_inflate_requests_sent() -> None:
+    """Regressão H06: stop() entre ciclos e CancelledError em voo não podem inflar requests_sent."""
+    import struct
+
+    bus = ModbusBusSimulator(15994, [1], framing="modbus_tcp", base_latency_ms=80.0)
+
+    async def slow_echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while not reader.at_eof():
+                header = await reader.readexactly(7)
+                tid, _proto, length, unit = struct.unpack(">HHHB", header)
+                pdu = await reader.readexactly(length - 1)
+                holder: list[bytes] = []
+
+                def capture(frame: bytes) -> None:
+                    holder.append(frame[7:])
+
+                await bus.handle_request(tid, unit, pdu, capture)
+                writer.write(encode_mbap(tid, unit, holder[0]))
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(slow_echo, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = RapidClient("127.0.0.1", 15994, port, [1], poll_interval_s=0.05, request_timeout_s=2.0, bus=bus)
+    try:
+        # 1. Parada ordenada via stop() durante polling ativo -> requests_sent == responses_ok (100%)
+        await client.start()
+        await asyncio.sleep(0.3)
+        await client.stop()
+        assert client.stats.responses_ok >= 1, client.stats
+        assert client.stats.requests_sent == client.stats.responses_ok, (
+            f"stop() deixou pedido fantasma: sent={client.stats.requests_sent} ok={client.stats.responses_ok}"
+        )
+
+        # 2. Cancelamento forçado direto de read_once() em voo -> desconta requests_sent e registra cancelled_in_flight
+        before_sent = client.stats.requests_sent
+        task = asyncio.create_task(client.read_once(1, 3, 1000, 4))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert client.stats.requests_sent == before_sent, (
+            f"CancelledError inflou requests_sent: antes={before_sent} depois={client.stats.requests_sent}"
+        )
+        assert client.stats.cancelled_in_flight == 1, client.stats.cancelled_in_flight
+    finally:
+        await client.stop()
+        server.close()
+        await server.wait_closed()
+
+
 async def _run(args: argparse.Namespace) -> tuple[int, dict]:
     if args.mode == "compare":
         if not args.baseline or not args.candidate:
@@ -413,6 +470,7 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
     await verify_stale_a_after_0x0b_in_b_envelope_detected()
     await verify_dropped_a_after_0x0b_allows_b_and_c_clean()
     await verify_63999_wrap_never_reuses_unresolved_address()
+    await verify_stop_cancellation_does_not_inflate_requests_sent()
 
     # 1. Fixture Q01 R3: 500g, 475 req/s para alvo 500/s, sem fd_limit, sem admissão -> DEVE REPROVAR
     p_q01, f_q01, m_q01, st_q01 = evaluate_scale_thresholds(

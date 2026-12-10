@@ -26,6 +26,7 @@ class RapidPortStats:
     exceptions_other: int = 0
     client_timeouts: int = 0
     connection_errors: int = 0
+    cancelled_in_flight: int = 0
     integrity_violations: int = 0
     window_boundary_resets: int = 0
     violation_samples: list[str] = field(default_factory=list)
@@ -179,6 +180,13 @@ class RapidClient:
                 if proto != 0 or length < 2 or length > 260:
                     raise ValueError(f"MBAP local inválido: proto={proto} length={length}")
                 resp_pdu = await asyncio.wait_for(reader.readexactly(length - 1), self.request_timeout_s)
+            except asyncio.CancelledError:
+                # Parada/cancelamento do cliente em voo não é falha da bridge:
+                # desconta de requests_sent para não gerar falso negativo (ex.: 49/50 = 98% no H06).
+                self.stats.requests_sent = max(0, self.stats.requests_sent - 1)
+                self.stats.cancelled_in_flight += 1
+                await self._close()
+                raise
             except TimeoutError:
                 elapsed = (time.perf_counter() - started) * 1000.0
                 self.stats.client_timeouts += 1
@@ -267,13 +275,22 @@ class RapidClient:
 
     async def stop(self) -> None:
         self._running = False
-        if self._task is not None:
-            self._task.cancel()
+        task = self._task
+        self._task = None
+        if task is not None:
+            # Aguarda conclusão ordenada do ciclo atual para evitar cortar leitura em voo;
+            # só cancela se exceder o prazo de parada limpa.
+            grace = max(0.5, min(2.0, self.poll_interval_s + 0.5))
             try:
-                await self._task
+                await asyncio.wait_for(asyncio.shield(task), timeout=grace)
+            except TimeoutError:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
             except (asyncio.CancelledError, Exception):
                 pass
-            self._task = None
         await self._close()
 
     async def _poll_loop(self) -> None:
