@@ -17,6 +17,43 @@ COMMAND_ACTIONS = frozenset({
     "mcb_open", "mcb_close", "gcb_open", "gcb_close", "paralleling",
 })
 
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21): estados de validação em campo do comando que liberam a
+# escrita. "authorized_first_field_validation_pending" registra a autorização da 1ª validação
+# em campo (BaseBox, InteliLite 4 AMF25, InteliCompact NT); qualquer outro estado
+# ("pending", "lab_path_prepared_...", ausente) bloqueia.
+COMMAND_FIELD_STATES_ALLOWED = frozenset({
+    "field_validated",
+    "authorized_first_field_validation_pending",
+})
+
+
+def require_pack_command_homologation(pack: dict, action: str) -> None:
+    """Toda ação de comando exige, NO PRÓPRIO PACK: capability ligada, contrato em ``commands``
+    e validação em campo registrada (``homologationCandidates[ação].fieldState``).
+
+    Vale para todos os ramos (IG200, IG4 de produção, BaseBox, IL4, ICNT): allowlist e gate de
+    ambiente apenas restringem; nunca liberam um comando que o pack declara bloqueado.
+    """
+    action = str(action or "").strip().lower()
+    label = action.upper() or "-"
+    capabilities = dict((pack or {}).get("capabilities") or {})
+    if capabilities.get(action) is not True:
+        raise ValueError(
+            f"Controle bloqueado: capability de comando {label} desligada no Controller Pack"
+        )
+    commands = (pack or {}).get("commands") or {}
+    if not isinstance(commands, dict) or not isinstance(commands.get(action), dict):
+        raise ValueError(
+            f"Controle bloqueado: Controller Pack sem contrato de comando {label} (commands vazio)"
+        )
+    candidate = dict(((pack or {}).get("homologationCandidates") or {}).get(action) or {})
+    field_state = str(candidate.get("fieldState") or "").strip()
+    if field_state not in COMMAND_FIELD_STATES_ALLOWED:
+        raise ValueError(
+            f"Controle bloqueado: validação em campo de {label} não registrada no Controller Pack "
+            f"(fieldState={field_state or 'ausente'})"
+        )
+
 
 def _validated_binding(generator: dict) -> dict:
     generator_id = str(generator.get("id") or "")
@@ -212,6 +249,7 @@ def command_contract(generator: dict, action: str) -> tuple[dict, dict]:
     pack = pack_for_model(generator.get("controller_model") or "")
     if not pack or not pack_is_production_ready(pack):
         raise ValueError("Controle bloqueado: Controller Pack não está pronto para produção")
+    require_pack_command_homologation(pack, action)
     basebox_documented = bool(
         action in ignt_basebox.ACTIONS
         and ignt_basebox.is_target(generator)
