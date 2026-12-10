@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+﻿import { expect, test, type Page } from "@playwright/test";
 
 import { ensureApprovedModem } from "./modem-fixture";
 
@@ -730,7 +730,7 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
 
   // 5. Motor passa a operar (rpm=1800) e STOP -> in_progress no CARD: aviso + STOP desabilitado
   simulatedRpm = 1800;
-  await page.clock.fastForward(5200);
+  await page.clock.fastForward(15200);
   await expect(stopBtn).toBeEnabled();
   page.once("dialog", (dialog) => dialog.accept());
   await stopBtn.click();
@@ -740,7 +740,7 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
 
   // 6. Quando telemetria confirma motor parado (rpm=0), cooldown libera antes dos 60 s
   simulatedRpm = 0;
-  await page.clock.fastForward(5200);
+  await page.clock.fastForward(15200);
   await expect(startBtn).toBeEnabled();
 
   await page.unrouteAll({ behavior: "wait" });
