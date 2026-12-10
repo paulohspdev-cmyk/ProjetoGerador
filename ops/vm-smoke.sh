@@ -8,6 +8,7 @@ PROVISION_SOCKET="/run/rc-geradores/provision.sock"
 WEB_TLS_MODE="${RC_WEB_TLS_MODE:-managed}"
 REQUIRE_GENERATOR=0
 REQUIRE_HEALTHY_DEVICES=0
+REQUIRE_BRIDGE_METRICS=0
 FAILURES=0
 SMOKE_SESSION_HASH=""
 
@@ -19,13 +20,16 @@ while [[ $# -gt 0 ]]; do
     --require-healthy-devices)
       REQUIRE_HEALTHY_DEVICES=1
       ;;
+    --require-bridge-metrics)
+      REQUIRE_BRIDGE_METRICS=1
+      ;;
     --help|-h)
-      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices]"
+      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices] [--require-bridge-metrics]"
       exit 0
       ;;
     *)
       echo "Argumento desconhecido: $1" >&2
-      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices]" >&2
+      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices] [--require-bridge-metrics]" >&2
       exit 2
       ;;
   esac
@@ -186,7 +190,9 @@ elif [[ ! -f "$BASE/ops/bridge_metrics_check.py" ]]; then
   info "verificador de metricas da bridge ausente neste release"
 else
   METRICS_RC=0
-  METRICS_OUT="$(python3 "$BASE/ops/bridge_metrics_check.py" "${BRIDGE_STATUS_FILES[@]}" 2>&1)" || METRICS_RC=$?
+  METRICS_ARGS=()
+  (( REQUIRE_BRIDGE_METRICS == 1 )) && METRICS_ARGS+=(--require-v1)
+  METRICS_OUT="$(python3 "$BASE/ops/bridge_metrics_check.py" "${METRICS_ARGS[@]}" "${BRIDGE_STATUS_FILES[@]}" 2>&1)" || METRICS_RC=$?
   while IFS= read -r line; do
     case "$line" in
       ERRO\ *) fail "bridge metricas: ${line#ERRO }" ;;
@@ -196,7 +202,9 @@ else
       ?*) info "bridge metricas: $line" ;;
     esac
   done <<<"$METRICS_OUT"
-  if [[ $METRICS_RC -ne 0 && $METRICS_RC -ne 1 && $METRICS_RC -ne 3 ]]; then
+  # So 0 (contrato atendido) e 3 (bridge legada, sem --require-bridge-metrics) passam.
+  # Codigo 1 falha sempre, mesmo sem linha ERRO (ex.: traceback); qualquer outro tambem.
+  if [[ $METRICS_RC -ne 0 && $METRICS_RC -ne 3 ]]; then
     fail "verificador de metricas da bridge terminou com codigo $METRICS_RC"
   fi
 fi

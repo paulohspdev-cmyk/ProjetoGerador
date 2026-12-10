@@ -54,7 +54,7 @@ VALID = {
 }
 
 
-def run(*statuses: dict) -> tuple[int, str]:
+def run(*statuses) -> tuple[int, str]:
     with tempfile.TemporaryDirectory(prefix="rc-metrics-") as tmp:
         paths = []
         for index, status in enumerate(statuses):
@@ -94,9 +94,35 @@ cases = {
     "versao": (lambda s: s.update(metricsVersion=2), "metricsVersion"),
     "processo": (lambda s: s["process"].pop("fdLimit"), "campos ausentes"),
 }
+# Q01 adendo rev. 02: forma, presenca e limites obrigatorios.
+cases.update({
+    "sem ports": (lambda s: s.pop("ports"), "ports: ausente"),
+    "ports vazio": (lambda s: s.update(ports=[]), "ports: ausente, vazio"),
+    "ports [null]": (lambda s: s.update(ports=[None]), "item invalido"),
+    "remotePort invalido": (lambda s: s["ports"][0].update(remotePort="x"), "remotePort invalido"),
+    "fdLimit 0": (lambda s: s["process"].update(fdLimit=0), "fdLimit: deve ser > 0"),
+    "updatedAt futuro": (lambda s: s.update(updatedAt=NOW + 3600), "no futuro"),
+    "startedAt futuro": (lambda s: s["process"].update(startedAt=NOW + 3600), "startedAt"),
+    "startedAt zero": (lambda s: s["process"].update(startedAt=0), "startedAt"),
+    "units [null]": (lambda s: s["ports"][0].update(units=[None]), "item invalido"),
+    "generators [5]": (lambda s: s["ports"][0].update(generators=[5]), "item invalido"),
+    "process lista": (lambda s: s.update(process=[]), "process: ausente ou nao e objeto"),
+})
 for name, (fn, expected) in cases.items():
     rc, out = run(mutated(fn))
     assert rc == 1 and expected in out, f"{name}: rc={rc} {out}"
+
+# Status que nao e objeto, legado com --require-v1 e excecao interna: sempre 1 com ERRO.
+rc, out = run(None)
+assert rc == 1 and "nao e objeto" in out, out
+with tempfile.TemporaryDirectory(prefix="rc-metrics-") as tmp:
+    legacy_path = Path(tmp, "legacy.json")
+    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+    r = subprocess.run([sys.executable, str(CHECK), "--require-v1", "--now", str(NOW), str(legacy_path)], capture_output=True, text=True)
+    assert r.returncode == 1 and "ERRO" in r.stdout and "--require-v1" in r.stdout, r
+    r = subprocess.run([sys.executable, str(CHECK), "--now", "nao-e-numero", str(legacy_path)], capture_output=True, text=True)
+    assert r.returncode == 1 and r.stdout.startswith("ERRO verificador de metricas falhou"), r
+    assert "Traceback" not in r.stdout + r.stderr, r
 
 # Alertas (H08) nao falham o smoke.
 rc, out = run(mutated(lambda s: s["process"].update(loopLagMs={"p50": 5.0, "p95": 25.0, "max": 200.0})))
@@ -111,10 +137,44 @@ b2 = mutated(lambda s: (s.update(instance="b"), s["ports"][0].update(remotePort=
 rc, out = run(a, b2)
 assert rc == 0, out
 
+# Bloco do vm-smoke executado de verdade com verificadores falsos: codigo 1 sem
+# linha ERRO (traceback) tem de falhar; 3 (legado) nao; 0 passa.
+import shutil
+
+bash = shutil.which("bash")
+if bash:
+    block = SMOKE.read_text(encoding="utf-8")
+    block = block[block.index("# RCG-07 FAB-0091: metricas da bridge"):]
+    block = block[: block.index("\nfi\n") + 4]
+    for fake_rc, fake_out, expect_fail in ((1, "Traceback (most recent call last):\nKeyError: 'x'", True),
+                                           (3, "INFO status sem metricsVersion", False),
+                                           (0, "OK metricas v1 conferidas em 1 arquivo(s) de status", False),
+                                           (2, "uso", True)):
+        with tempfile.TemporaryDirectory(prefix="rc-smoke-") as tmp:
+            ops = Path(tmp, "ops")
+            ops.mkdir()
+            (ops / "bridge_metrics_check.py").write_text(
+                f"import sys\nprint({fake_out!r})\nsys.exit({fake_rc})\n", encoding="utf-8")
+            status = Path(tmp, "status.json")
+            status.write_text("{}", encoding="utf-8")
+            py = Path(sys.executable).as_posix()
+            script = (
+                "FAILURES=0\nREQUIRE_BRIDGE_METRICS=0\n"
+                "ok(){ echo \"OK   $*\"; }\ninfo(){ echo \"INFO $*\"; }\nfail(){ echo \"ERRO $*\"; FAILURES=$((FAILURES+1)); }\n"
+                f"BASE='{Path(tmp).as_posix()}'\nRC_BRIDGE_STATUS_FILE='{status.as_posix()}'\n"
+                + block.replace("python3 ", f"'{py}' ")
+                + "\necho FAILURES=$FAILURES\n"
+            )
+            result = subprocess.run([bash, "-c", script], capture_output=True, text=True)
+            failed = "FAILURES=0" not in result.stdout
+            assert failed == expect_fail, f"rc={fake_rc}: {result.stdout} {result.stderr}"
+
 # vm-smoke usa o verificador, mapeia os codigos e cobre as instancias.
 smoke = SMOKE.read_text(encoding="utf-8")
 assert "bridge_metrics_check.py" in smoke and "/run/rc-geradores/bridge-*-status.json" in smoke
 assert "METRICS_RC -ne 3" in smoke, "bridge legada (codigo 3) nao pode falhar o smoke"
+assert "METRICS_RC -ne 1" not in smoke, "codigo 1 (violacao/traceback) nunca pode ser ignorado"
+assert "--require-bridge-metrics" in smoke and "--require-v1" in smoke
 # O documento descreve cada campo validado.
 doc = DOC.read_text(encoding="utf-8")
 for field in ("metricsVersion", "loopLagMs", "fdLimit", "rejectedQueueFull", "framingError", "consecutiveFailures", "rapidClients", "closedIdle"):

@@ -99,9 +99,23 @@ Limites no smoke:
 
 1. Le o status da unit unica e de cada instancia (`/run/rc-geradores/bridge-*-status.json`).
 2. Status ausente: **ERRO**.
-3. Bridge anterior ao contrato (sem `metricsVersion`): **INFO**, sem falhar. Permite instalar o smoke antes do codigo.
-4. Contrato v1: valida tipos, campos, frescor, FDs, fila finita, coerencia dos contadores, cobertura por Unit, chaves proibidas e porta publicada por duas instancias. Violacao e **ERRO**.
+3. Bridge anterior ao contrato (sem `metricsVersion`): **INFO**.
+   - E compatibilidade operacional, e **nao** evidencia do contrato v1.
+   - Na homologacao, rodar com `--require-bridge-metrics`: o verificador recebe `--require-v1` e o status legado vira ERRO.
+4. Contrato v1, violacao e **ERRO**. O verificador confere:
+   - forma de cada objeto e lista (item `null` ou de outro tipo e ERRO, sem traceback);
+   - `ports` presente e nao vazio;
+   - `remotePort` valido;
+   - `fdLimit > 0`;
+   - `updatedAt` com ate 60 s de atraso e ate 5 s no futuro;
+   - `startedAt` valido;
+   - campos e tipos, FDs ate 75%, fila finita (<= 8), coerencia dos contadores e cobertura por Unit;
+   - chaves proibidas e porta publicada por duas instancias.
 5. Atraso do loop e reloads com erro: **ALERTA**.
+6. Codigos de saida:
+   - so 0 (ok) e 3 (legado) passam;
+   - o codigo 1 falha **sempre**, mesmo sem linha ERRO;
+   - qualquer excecao interna vira `ERRO verificador de metricas falhou` com codigo 1.
 
 ## 8. Nomes para exportacao futura (Prometheus, opcional)
 
