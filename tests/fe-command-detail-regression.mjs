@@ -72,12 +72,49 @@ for (const label of ["START", "STOP"]) {
     "error",
     `${label}: state=failed deve prevalecer sobre flags positivos`,
   );
+
+  // 6. state="in_progress" (ok=false, accepted=true) -> SEMPRE warning (nunca sucesso, nunca erro)
+  const inProgressDefault = classifyCommandBanner(label, {
+    ok: false,
+    feedback_confirmed: false,
+    state: "in_progress",
+  });
+  assert.equal(inProgressDefault.tone, "warning", `${label}: in_progress deve ser warning`);
+  assert.match(inProgressDefault.text, /em andamento.*não repita/i);
+
+  const inProgressWithReason = classifyCommandBanner(label, {
+    ok: false,
+    feedback_confirmed: false,
+    state: "in_progress",
+    reason: "Comando entregue; aguarde o motor responder antes de repetir.",
+  });
+  assert.equal(
+    inProgressWithReason.tone,
+    "warning",
+    `${label}: in_progress com reason deve ser warning`,
+  );
+  assert.match(inProgressWithReason.text, /aguarde o motor responder/i);
+
+  // 7. Contraditório: ok=true, feedback_confirmed=true com state="in_progress" -> ainda warning
+  const inProgressContradictory = classifyCommandBanner(label, {
+    ok: true,
+    feedback_confirmed: true,
+    state: "in_progress",
+  });
+  assert.equal(
+    inProgressContradictory.tone,
+    "warning",
+    `${label}: in_progress nunca pode virar success`,
+  );
 }
 
-// Verifica ausência de timer de auto-dismiss e guarda de concorrência na tela de detalhe
+// Verifica cooldown de 60 s em in_progress (bloqueia botões até expirar ou mudar estado)
 assert.ok(
-  !detailSrc.includes("setTimeout"),
-  "FE-02: banner de comando no detalhe não deve ter expiração automática",
+  detailSrc.includes("export const IN_PROGRESS_COOLDOWN_MS = 60_000;") &&
+    detailSrc.includes("if (inProgressCooldown !== null) return false;") &&
+    detailSrc.includes('=== "in_progress"') &&
+    detailSrc.includes("model.running === inProgressCooldown.expectedRunning"),
+  "FE-02/FAB-0063b: tela de detalhe deve aplicar cooldown de 60s ou até próximo estado em in_progress",
 );
 assert.ok(
   detailSrc.includes("if (commandBusy) return;") &&

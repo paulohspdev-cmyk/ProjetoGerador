@@ -18,6 +18,8 @@ export type CommandBanner = {
   text: string;
 };
 
+export const IN_PROGRESS_COOLDOWN_MS = 60_000;
+
 export function classifyCommandBanner(
   label: string,
   result: {
@@ -32,6 +34,13 @@ export function classifyCommandBanner(
     result.rpm_after != null
       ? ` · RPM após comando: ${Math.round(result.rpm_after)} · sincronizando telemetria`
       : " · aguardando sincronização da telemetria";
+  if (result.state === "in_progress") {
+    const base = result.reason || `Comando ${label} em andamento, aguarde — não repita o comando`;
+    return {
+      tone: "warning",
+      text: `${base}${rpmConfirmation}`,
+    };
+  }
   const failed = result.ok === false || result.state === "failed" || result.state === "rejected";
   const confirmed = !failed && result.ok === true && result.feedback_confirmed === true;
   if (confirmed) {
@@ -57,6 +66,10 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const { refresh } = useGenerators();
   const confirmCmd = useCommandGuard();
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
+  const [inProgressCooldown, setInProgressCooldown] = useState<{
+    action: IndustrialCommandAction;
+    expectedRunning: boolean | null;
+  } | null>(null);
   const [message, setMessage] = useState<CommandBanner | null>(null);
   const [plans, setPlans] = useState<MaintenancePlan[]>([]);
   const [maintenanceError, setMaintenanceError] = useState("");
@@ -88,9 +101,23 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     };
   }, [gen.id, gen.tag]);
 
+  useEffect(() => {
+    if (!inProgressCooldown) return;
+    const timer = window.setTimeout(() => setInProgressCooldown(null), IN_PROGRESS_COOLDOWN_MS);
+    return () => window.clearTimeout(timer);
+  }, [inProgressCooldown]);
+
+  useEffect(() => {
+    if (!inProgressCooldown || inProgressCooldown.expectedRunning === null) return;
+    if (model.runningKnown && model.running === inProgressCooldown.expectedRunning) {
+      setInProgressCooldown(null);
+    }
+  }, [inProgressCooldown, model.running, model.runningKnown]);
+
   const configured = gen.enabled !== false && gen.status !== "nao_configurado";
   const operationallyReachable = !gen.telemetryStale && gen.status !== "offline";
   const canAction = (action: IndustrialCommandAction) => {
+    if (inProgressCooldown !== null) return false;
     const base =
       can("operate") && configured && operationallyReachable && gen.capabilities?.[action] === true;
     if (!base) return false;
@@ -99,6 +126,7 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     return true;
   };
   const blockReason = (action: IndustrialCommandAction, label: string): string | null => {
+    if (inProgressCooldown !== null) return "Comando em andamento, aguarde — não repita o comando.";
     if (!can("operate")) return "Seu perfil não possui permissão para operar o gerador.";
     if (!configured) return "Gerador não está configurado ou está desativado.";
     if (!operationallyReachable) return "Gerador sem comunicação ou com telemetria desatualizada.";
@@ -128,6 +156,12 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     setMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
+      if ((result.state as string | undefined) === "in_progress") {
+        setInProgressCooldown({
+          action,
+          expectedRunning: action === "start" ? true : action === "stop" ? false : null,
+        });
+      }
       setMessage(classifyCommandBanner(label, result));
       await refresh();
     } catch (error) {
