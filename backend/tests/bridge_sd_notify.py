@@ -42,10 +42,12 @@ print("Endereço NOTIFY_SOCKET (caminho/@abstrato) e intervalo min(WATCHDOG_USEC
 
 # 2) Sequência do main: control.sock + IG4 LAB + 1ª reconciliação -> READY -> pings -> STOPPING.
 events = []
+messages = []
 
 
 def record(message):
     events.append(("notify", message.split("\n")[0], time.monotonic()))
+    messages.append(message)
     return True
 
 
@@ -70,6 +72,8 @@ async def fake_reconcile_once():
 runtime.sd_notify = record
 runtime.validate_production_runtime = lambda: None
 runtime.db.init_db = lambda: None
+generators = []  # configuração simulada (sem portas: parque vazio fica pronto)
+runtime.db.list_generators = lambda: list(generators)
 bridge.start_control_server = fake_control
 bridge.stop_control_server = fake_control_stop = (lambda: asyncio.sleep(0))
 runtime.start_ig4_lab_control_server = fake_lab
@@ -91,6 +95,87 @@ assert all(b - a < 0.6 for a, b in zip(pings, pings[1:])), pings
 assert len(reconciles) == 3 and reconciles[1] - reconciles[0] >= 0.55, reconciles  # sem 2ª passada imediata
 print(f"main: control.sock, IG4 LAB e 1ª reconciliação antes de READY=1; {len(pings)} WATCHDOG=1; "
       "STOPPING=1 no encerramento: OK")
+
+# 2b) Decisão M01 (Q01 rev.17): READY condicionado à 1ª reconciliação e aos listeners.
+def gen(port):
+    return {"id": f"g{port}", "enabled": 1, "transport": "reverse_tcp", "listen_port": port}
+
+
+def run_main(first_pass, later_pass=None, passes=3):
+    """Roda o main com uma 1ª passada simulada; encerra após ``passes`` reconciliações."""
+    events.clear()
+    messages.clear()
+    reconciles.clear()
+    bridge.bridges.clear()
+    runtime.sd_notify_stats.update(ready=False, readyBlocked=None, degradedPorts=[], degradedAlerts=0)
+
+    async def scripted():
+        reconciles.append(time.monotonic())
+        if len(reconciles) == 1:
+            first_pass()
+        elif later_pass is not None:
+            later_pass()
+        if len(reconciles) == passes:
+            raise asyncio.CancelledError()
+
+    runtime.reconcile_once = scripted
+    try:
+        asyncio.run(runtime.main())
+    except asyncio.CancelledError:
+        pass
+    bridge.bridges.clear()
+    return [m.split("\n")[0] for m in messages]
+
+
+class FakeListener:
+    async def stop(self):
+        return None
+
+
+def open_ports(*ports):
+    def action():
+        for port in ports:
+            bridge.bridges[port] = FakeListener()
+    return action
+
+
+def failing_pass():
+    raise RuntimeError("banco indisponível")
+
+
+bridge.RECONCILE_SECONDS = 0.3
+generators[:] = [gen(15001), gen(15002), gen(15003)]
+
+# (a) 1ª reconciliação falhou: sem READY e sem WATCHDOG, mesmo que a 2ª passada abra tudo.
+sent = run_main(failing_pass, open_ports(15001, 15002, 15003))
+assert "READY=1" not in sent and "WATCHDOG=1" not in sent, sent
+assert runtime.sd_notify_stats["readyBlocked"] == "reconciliação inicial falhou", runtime.sd_notify_stats
+assert any(m.startswith("STATUS=não pronta: reconciliação inicial falhou") for m in messages), messages
+assert sent[-1] == "STOPPING=1", sent
+print("(a) 1ª reconciliação falhou: sem READY e sem WATCHDOG (systemd reinicia por TimeoutStartSec): OK")
+
+# (b) 3 portas configuradas e 0 listeners: sem READY.
+sent = run_main(open_ports())
+assert "READY=1" not in sent and "WATCHDOG=1" not in sent, sent
+assert "0 listeners ativos" in runtime.sd_notify_stats["readyBlocked"], runtime.sd_notify_stats
+print("(b) portas configuradas > 0 e 0 listeners ativos: sem READY e sem WATCHDOG: OK")
+
+# (c) 15002 falhou no bind e as outras abriram: READY + STATUS=degraded:15002 + alerta/métrica;
+# quando a porta volta, o STATUS é atualizado.
+sent = run_main(open_ports(15001, 15003), open_ports(15002))
+ready_msg = next(m for m in messages if m.startswith("READY=1"))
+assert ready_msg == "READY=1\nSTATUS=degraded:15002", ready_msg
+assert "WATCHDOG=1" in sent, sent
+assert runtime.sd_notify_stats["degradedAlerts"] == 1, runtime.sd_notify_stats
+assert "STATUS=bridge pronta: 3 porta(s)" in messages, messages  # recuperou na passada seguinte
+assert runtime.sd_notify_stats["degradedPorts"] == [], runtime.sd_notify_stats
+print("(c) parte das portas sem listener: READY + STATUS=degraded:15002 + alerta/métrica; "
+      "STATUS atualizado quando a porta volta: OK")
+
+# Todas abertas: READY sem degradação.
+sent = run_main(open_ports(15001, 15002, 15003))
+assert "READY=1\nSTATUS=bridge pronta: 3 porta(s)" in messages and runtime.sd_notify_stats["degradedAlerts"] == 0
+print("Todas as portas com listener: READY=1 limpo: OK")
 
 # 3) Os pings vêm do event loop: loop bloqueado = nenhum ping no período.
 events.clear()
