@@ -932,10 +932,14 @@ class BridgePort:
         await close_server(remote_server, (), label)
         await close_server(local_server, local_writers, f"porta local {self.local_port}")
 
+    def _forget_session(self, reader) -> None:
+        """Gancho: a sessão deste reader acabou; subclasses soltam referências a ele (Q01 rev.25)."""
+
     async def clear_remote(self, only_writer=None):
         writer = self.remote_writer
         if only_writer is not None and writer is not only_writer:
             return
+        self._forget_session(self.remote_reader)
         self.remote_reader = None
         self.remote_writer = None
         self.remote_peer = None
@@ -950,6 +954,8 @@ class BridgePort:
             return
         peer = writer.get_extra_info("peername")
         old = self.remote_writer
+        if self.remote_reader is not None and self.remote_reader is not reader:
+            self._forget_session(self.remote_reader)
         self.remote_reader = reader
         self.remote_writer = writer
         self.remote_peer = peer
@@ -965,6 +971,7 @@ class BridgePort:
             pass
         finally:
             if self.remote_writer is writer:
+                self._forget_session(reader)
                 self.remote_reader = None
                 self.remote_writer = None
                 self.remote_peer = None

@@ -829,6 +829,16 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self._rtu_pending_write_reader = None
         self.rtu_pending_write_closes = 0
 
+    def _forget_session(self, reader) -> None:
+        # Q01 rev.25: soltar referências ao reader da sessão encerrada (estado/eco pendente).
+        if reader is None:
+            return
+        if self._rtu_state_reader is reader:
+            self._rtu_state_reader = None
+            self._rtu_stale = {}
+        if self._rtu_pending_write_reader is reader:
+            self._rtu_pending_write_reader = None
+
     def _rtu_session_state(self) -> None:
         reader = self.remote_reader
         if self._rtu_state_reader is not reader:
