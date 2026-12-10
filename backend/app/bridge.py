@@ -13,6 +13,8 @@ homologados para InteliGen 200, com intertravamento e auditoria.
 """
 
 import asyncio
+import contextlib
+import contextvars
 import json
 import os
 import struct
@@ -115,14 +117,24 @@ ICNT_STOP_RETURN = 0x000002FE
 # RCG-07 FAB-0089 (Q01 B5 / E01 N21, H05): a bridge revalida, no socket, a homologação de comando
 # declarada no próprio pack. O socket é 0660: um processo do grupo pode chamá-lo sem passar pela
 # API. Regra única em controller_library.command_homologation_decision (mesma da API): operação
-# normal só com field_validated; 1ª validação só no modo de validação em campo do gerador, e cada
-# uso é auditado ANTES da escrita (sem registro, nada é escrito).
-def require_pack_command_homologation(pack, action, generator=None) -> dict:
+# normal só com field_validated; 1ª validação só no modo de validação em campo do gerador.
+#
+# Revisão Q01 05: a decisão do início do handler é só uma recusa antecipada. A decisão que vale é
+# reavaliada por authorize_command_write(), chamada por cada executor DENTRO da sua exclusão e
+# imediatamente antes da 1ª escrita de efeito (FC16 do argumento de comando). Uma janela de
+# validação que vencer durante a espera bloqueia a escrita; o uso efetivo da janela é auditado
+# nesse ponto e, sem auditoria, nada é escrito. Escrita sem escopo de autorização é recusada.
+_command_authorization: contextvars.ContextVar = contextvars.ContextVar(
+    "rc_command_authorization", default=None
+)
+
+
+def require_pack_command_homologation(pack, action, generator=None, *, audit: bool = True) -> dict:
     generator = generator or {}
     decision = command_homologation_decision(pack, action, generator.get("id"))
     if not decision["allowed"]:
         raise PermissionError(f"controle bloqueado: {decision['reason']}")
-    if decision["mode"] == "field_validation":
+    if audit and decision["mode"] == "field_validation":
         expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(decision["expiresAt"])))
         try:
             db.add_audit(
@@ -137,6 +149,28 @@ def require_pack_command_homologation(pack, action, generator=None) -> dict:
                 "controle bloqueado: uso do modo de validação em campo não registrado na auditoria"
             ) from exc
     return decision
+
+
+@contextlib.contextmanager
+def command_authorization_scope(pack, action, generator):
+    """Escopo da intenção autorizada pelo socket; os executores só escrevem dentro dele."""
+    token = _command_authorization.set(
+        {"pack": pack, "action": str(action or "").lower(), "generator": dict(generator or {})}
+    )
+    try:
+        yield
+    finally:
+        _command_authorization.reset(token)
+
+
+def authorize_command_write() -> dict:
+    """Chamado pelo executor, dentro da exclusão, IMEDIATAMENTE antes da 1ª escrita de efeito."""
+    scope = _command_authorization.get()
+    if scope is None:
+        raise PermissionError(
+            "controle bloqueado: escrita de comando fora de uma intenção autorizada pelo socket"
+        )
+    return require_pack_command_homologation(scope["pack"], scope["action"], scope["generator"])
 
 
 def log(message):
@@ -464,6 +498,7 @@ async def il4_amf25_command(generator: dict, action: str) -> dict:
                 f"STOP InteliLite 4 recusado: RPM caiu antes do comando ({rpm_immediate})"
             )
 
+        authorize_command_write()
         tid += 1
         arg_resp = await _ignt_tcp_request(
             reader, writer, tid, unit,
@@ -687,6 +722,7 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
                 f"{action.upper()} BaseBox recusado: estado crítico mudou entre validações"
             )
 
+        authorize_command_write()
         tid += 1
         arg_resp = await _ignt_tcp_request(
             reader, writer, tid, unit,
@@ -1069,6 +1105,7 @@ class BridgePort:
                     f"{action.upper()} InteliCompact NT recusado: RPM mudou antes do comando"
                 )
 
+            authorize_command_write()
             arg_resp = await self._icnt_request_locked(
                 unit,
                 write_multiple_u32_pdu(ICNT_COMMAND_ARGUMENT_ADDRESS, argument),
@@ -1187,6 +1224,7 @@ class BridgePort:
                     raise ValueError("senha Modbus deve caber em uint16")
                 pw_resp = await self.request_locked(unit, write_single_pdu(IG200_PASSWORD_ADDRESS, pw))
                 ensure_write_ok(pw_resp, 6)
+            authorize_command_write()
             arg_resp = await self.request_locked(unit, write_multiple_u32_pdu(IG200_COMMAND_ARGUMENT_ADDRESS, argument))
             ensure_write_ok(arg_resp, 16)
             cmd_resp = await self.request_locked(unit, write_single_pdu(IG200_COMMAND_CODE_ADDRESS, IG200_COMMAND_CODE))
@@ -1314,6 +1352,7 @@ class BridgePort:
                     f"{action.upper()} IG4 recusado: estado crítico mudou entre validações"
                 )
 
+            authorize_command_write()
             arg_resp = await self.request_locked(
                 unit,
                 write_multiple_u32_pdu(IG4_COMMAND_ARGUMENT_ADDRESS, argument),
@@ -1489,9 +1528,8 @@ async def handle_control(reader, writer):
         else:
             raise PermissionError(f"executor não permitido no socket: {executor or 'N/D'}")
 
-        require_pack_command_homologation(
-            pack_for_model(generator.get("controller_model") or ""), action, generator
-        )
+        pack = pack_for_model(generator.get("controller_model") or "")
+        require_pack_command_homologation(pack, action, generator, audit=False)
 
         port_bridge = None
         if executor not in {"ignt_basebox_privileged", "il4_amf25_privileged"}:
@@ -1501,23 +1539,24 @@ async def handle_control(reader, writer):
             if port_bridge.remote_writer is None:
                 raise ConnectionError(f"modem da porta {port} está desconectado")
 
-        if executor == "ig200_privileged":
-            result = await port_bridge.execute_privileged_command(
-                executor, unit, action, password=req.get("password")
-            )
-            controller_label = "IG200"
-        elif executor == "comap_privileged":
-            result = await port_bridge.execute_privileged_command(executor, unit, action)
-            controller_label = "IG4"
-        elif executor == "ignt_basebox_privileged":
-            result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
-            controller_label = "IG-NT BaseBox"
-        elif executor == "il4_amf25_privileged":
-            result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
-            controller_label = "InteliLite 4 AMF25"
-        else:
-            result = await port_bridge.execute_privileged_command(executor, unit, action)
-            controller_label = "InteliCompact NT"
+        with command_authorization_scope(pack, action, generator):
+            if executor == "ig200_privileged":
+                result = await port_bridge.execute_privileged_command(
+                    executor, unit, action, password=req.get("password")
+                )
+                controller_label = "IG200"
+            elif executor == "comap_privileged":
+                result = await port_bridge.execute_privileged_command(executor, unit, action)
+                controller_label = "IG4"
+            elif executor == "ignt_basebox_privileged":
+                result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
+                controller_label = "IG-NT BaseBox"
+            elif executor == "il4_amf25_privileged":
+                result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
+                controller_label = "InteliLite 4 AMF25"
+            else:
+                result = await port_bridge.execute_privileged_command(executor, unit, action)
+                controller_label = "InteliCompact NT"
 
         response = {
             **result,

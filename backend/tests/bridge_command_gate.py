@@ -45,6 +45,7 @@ class FakePort:
     remote_writer = object()
 
     async def execute_privileged_command(self, executor, unit, action, password=None):
+        bridge.authorize_command_write()  # como os executores reais, antes da 1ª escrita
         executed.append((executor, unit, action))
         return {"ok": True, "accepted": True, "feedback_confirmed": True, "reason": "fake", "return_value": "0x1"}
 
@@ -122,9 +123,12 @@ BASEBOX = {"id": "gen-basebox", "tag": "G-BB", "controller_model": "InteliGen NT
 bridge.ENABLE_IGNT_BASEBOX_CONTROL = True
 bridge.resolve_ignt_basebox_control = lambda generator_id, device: BASEBOX
 direct = []
+executor_delay = {"seconds": 0.0}
 
 
 async def fake_direct(generator, command, action):
+    await asyncio.sleep(executor_delay["seconds"])  # espera pela exclusão / intertravamentos
+    bridge.authorize_command_write()  # como os executores reais, antes da 1ª escrita de efeito
     direct.append((generator["id"], action))
     return {"ok": True, "accepted": True, "feedback_confirmed": True, "reason": "fake"}
 
@@ -157,6 +161,49 @@ assert response["ok"] is False and "auditoria" in response["error"] and len(dire
 os.environ.pop("RC_FIELD_VALIDATION_WINDOWS")
 print("Socket da bridge: BaseBox pendente só executa com janela do próprio gerador; uso auditado "
       "antes da escrita; falha de auditoria = nada executado: OK")
+
+# Revisão Q01 05: janela que vence ENQUANTO o executor espera não pode permitir a escrita.
+bridge.db.add_audit = lambda *args: audits.append(args)
+audits.clear()
+short = datetime.fromtimestamp(int(time.time()) + 1, timezone.utc)
+os.environ["RC_FIELD_VALIDATION_WINDOWS"] = f"gen-basebox@{short.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+executor_delay["seconds"] = max(0.0, short.timestamp() - time.time()) + 0.3
+before = list(direct)
+response = asyncio.run(call(request))
+assert response["ok"] is False and "modo de validação em campo" in response["error"], response
+assert direct == before and audits == [], (direct, audits)
+executor_delay["seconds"] = 0.0
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS")
+print("Janela que vence durante a espera do executor: escrita recusada no ponto da escrita, sem "
+      "efeito e sem auditoria de uso: OK")
+
+# Escrita fora de uma intenção autorizada pelo socket é recusada (fail-closed).
+try:
+    bridge.authorize_command_write()
+    raise AssertionError("escrita sem escopo deveria ser recusada")
+except PermissionError as exc:
+    assert "intenção autorizada" in str(exc), exc
+print("Escrita de comando sem escopo de autorização do socket: recusada: OK")
+
+# Cada executor real chama o checkpoint antes da escrita do argumento de comando (1ª de efeito).
+import inspect  # noqa: E402
+
+for function, marker in (
+    (bridge.BridgePort.ig200_command, "IG200_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.BridgePort.ig4_command, "IG4_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.BridgePort.icnt_command, "ICNT_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.il4_amf25_command, "IL4_AMF25_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.ignt_basebox_command, "IGNT_BB_COMMAND_ARGUMENT_ADDRESS"),
+):
+    source = inspect.getsource(function)
+    write_at = source.index(f"write_multiple_u32_pdu({marker}")
+    check_at = source.rfind("authorize_command_write()", 0, write_at)
+    assert check_at != -1, function.__name__
+    between = source[check_at:write_at]
+    assert "await" not in between.replace("await _ignt_tcp_request(", "").replace(
+        "await self.request_locked(", "").replace("await self._icnt_request_locked(", ""), (
+        function.__name__, between)
+print("Os 5 executores chamam authorize_command_write imediatamente antes da escrita do argumento: OK")
 
 base = {
     "capabilities": {"start": True},
