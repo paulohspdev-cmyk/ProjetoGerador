@@ -1,8 +1,9 @@
 """RCG-07 FAB-0089 (Q01 B3 / E01 N08): rotas de comando nunca transformam pós-envio em "falhou".
 
-Antes: (1) falha ao gravar a auditoria DEPOIS do comando confirmado -> exceção -> HTTP 500 e o
-operador repetia; (2) commandState "indeterminate" (bridge nova, accepted=false) -> 409
-"Controlador recusou" e o operador repetia.
+Antes: (1) falha ao gravar a auditoria DEPOIS do comando -> exceção -> HTTP 500; (2) commandState
+"indeterminate" (accepted=false) -> 409 "Controlador recusou"; (3) revisão Q01 05: erro de
+leitura depois do despacho (linha de resposta acima do limite) -> 409 + auditoria "failed".
+Em todos o operador repetia um comando que pode ter sido executado.
 """
 
 import asyncio
@@ -16,7 +17,7 @@ os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "routes.db")
 
 from fastapi import HTTPException  # noqa: E402
 
-from app import command_outcome, db, extra_routes, main  # noqa: E402
+from app import command_outcome, control, db, extra_routes, main  # noqa: E402
 from app.schemas import CommandRequest  # noqa: E402
 
 db.init_db()
@@ -31,6 +32,7 @@ extra_routes._token_allows_generator = lambda tok, gen: True
 extra_routes.scope = lambda tok, required: None
 replies = {"result": None, "error": None}
 sends = []
+real_send = control.send_homologated_command
 
 
 async def fake_send(gen, action):
@@ -40,8 +42,6 @@ async def fake_send(gen, action):
     return dict(replies["result"])
 
 
-main.send_homologated_command = fake_send
-extra_routes.send_homologated_command = fake_send
 audits = []
 audit_ok = {"value": True}
 
@@ -55,6 +55,14 @@ def fake_add_audit(*args):
 db.add_audit = fake_add_audit
 
 
+def use_send(function):
+    main.send_homologated_command = function
+    extra_routes.send_homologated_command = function
+
+
+use_send(fake_send)
+
+
 def ui(result=None, error=None):
     replies.update(result=result, error=error)
     return asyncio.run(main.generator_command(generator["id"], "start", CommandRequest(confirmation="START"), user))
@@ -63,6 +71,15 @@ def ui(result=None, error=None):
 def external(result=None, error=None):
     replies.update(result=result, error=error)
     return asyncio.run(extra_routes.external_command(generator["id"], "start", "START", token))
+
+
+def expect_409(call):
+    try:
+        call()
+    except HTTPException as exc:
+        assert exc.status_code == 409, exc
+        return
+    raise AssertionError("esperado 409")
 
 
 confirmed = {"ok": True, "accepted": True, "feedback_confirmed": True, "commandState": "confirmed",
@@ -75,46 +92,89 @@ rejected = {"ok": False, "accepted": False, "commandState": "rejected", "state":
             "error": "reenvio bloqueado"}
 
 for route_name, route in (("UI", ui), ("token", external)):
-    # 1) Confirmado + auditoria quebrada: 200, estado mantido, auditPersisted=false.
+    # 1) Confirmado com auditoria gravada: sucesso.
+    r = route(confirmed)
+    assert r["commandState"] == "confirmed" and r["auditPersisted"] is True, r
+
+    # 2) Auditoria pós-envio quebrada: indeterminado + alerta, estado original preservado, 200.
     audit_ok["value"] = False
     r = route(confirmed)
-    assert r["commandState"] == "confirmed" and r["auditPersisted"] is False, r
+    assert r["commandState"] == "indeterminate" and r["bridgeCommandState"] == "confirmed", r
+    assert r["state"] == "in_progress" and r["auditPersisted"] is False and "ALERTA" in r["reason"], r
     audit_ok["value"] = True
 
-    # 2) Indeterminado e expirado: 200 com "não repita" (state in_progress), auditados.
+    # 3) Indeterminado e expirado: 200 com "não repita", auditados com o commandState.
     for reply in (indeterminate, expired):
         audits.clear()
         r = route(reply)
         assert r["commandState"] == reply["commandState"] and r["state"] == "in_progress", r
-        assert r["auditPersisted"] is True and len(audits) == 1
-        assert f"commandState={reply['commandState']}" in audits[0][4], audits
+        assert len(audits) == 1 and f"commandState={reply['commandState']}" in audits[0][4], audits
 
-    # 3) Rejeitado: 409, auditado; com auditoria quebrada continua 409 (não 500).
+    # 4) Rejeitado pela bridge: 409, com ou sem auditoria (nada escrito).
     for broken in (False, True):
         audit_ok["value"] = not broken
-        try:
-            route(rejected)
-            raise AssertionError("rejected deve responder 409")
-        except HTTPException as exc:
-            assert exc.status_code == 409, exc
+        expect_409(lambda: route(rejected))
     audit_ok["value"] = True
 
-    # 4) Recusa antes do envio com auditoria quebrada: 409, não 500.
-    audit_ok["value"] = False
-    try:
-        route(error=ValueError("Controle bloqueado: capability"))
-        raise AssertionError("ValueError deve responder 409")
-    except HTTPException as exc:
-        assert exc.status_code == 409, exc
+    # 5) Recusa pré-envio (gate ou nenhum byte saiu): 409, mesmo com auditoria quebrada.
+    for error in (ValueError("Controle bloqueado: capability"),
+                  control.CommandNotSentError("Socket ausente; comando não enviado")):
+        for broken in (False, True):
+            audit_ok["value"] = not broken
+            expect_409(lambda: route(error=error))
     audit_ok["value"] = True
-    print(f"Rota {route_name}: confirmado com auditoria quebrada=200; indeterminate/expired=200 "
-          "'não repita'; só rejected=409; auditoria nunca vira 500: OK")
 
-# 5) Resposta antiga sem commandState: aceito sem feedback não é recusa.
-assert command_outcome.command_state_of({"accepted": True, "feedback_confirmed": False}) == "expired"
-assert command_outcome.command_state_of({"state": "in_progress", "accepted": True}) == "sent"
-assert command_outcome.command_state_of({"accepted": False}) == "rejected"
-# 6) Uma chamada = um envio (sem repetição automática).
-assert len(sends) == 2 * (1 + 2 + 2 + 1), len(sends)
-print("Resposta sem commandState classificada; 1 envio por chamada: OK")
+    # 6) Qualquer outra exceção do despacho: indeterminado (200), nunca 409/502.
+    for error in (RuntimeError("falha inesperada"), ConnectionResetError("reset"), TimeoutError()):
+        audits.clear()
+        r = route(error=error)
+        assert r["commandState"] == "indeterminate" and r["state"] == "in_progress", (error, r)
+        assert audits and audits[0][1] == "command_start_indeterminate", audits
+    print(f"Rota {route_name}: auditoria pós-envio quebrada = indeterminate + alerta (200); só "
+          "rejected/pré-envio = 409; exceção do despacho = indeterminate: OK")
+
+# 7) Contraprova Q01 05 com o transporte REAL da API: linha de resposta acima do limite depois do
+# envio -> as duas rotas respondem 200 "não repita", nenhuma auditoria "failed".
+control._validated_binding = lambda gen: {"status": "field_validated"}
+control._validated_controller_firmware = lambda gen, pack: "fw"
+socket_file = Path(tmp.name) / "control.sock"
+socket_file.write_text("")
+control.CONTROL_SOCKET = str(socket_file)
+written = []
+
+
+class Writer:
+    def write(self, data):
+        written.append(data)
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+async def long_line_bridge(path):
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"x" * 70000 + b"\n")
+    reader.feed_eof()
+    return reader, Writer()
+
+
+control.asyncio.open_unix_connection = long_line_bridge
+use_send(real_send)
+for route in (ui, external):
+    audits.clear()
+    r = route()
+    assert r["commandState"] == "sent" and r["state"] == "in_progress", r
+    assert not any(a[1].endswith("_failed") for a in audits), audits
+assert len(written) == 2
+print("Transporte real, linha longa após o envio: 200 'não repita' nas duas rotas, sem 'failed': OK")
+
+# 8) Uma chamada = um envio (sem repetição automática).
+assert len(sends) == 2 * (2 + 2 + 2 + 4 + 3), len(sends)
+print("1 envio por chamada (sem repetição automática): OK")
 print("RC Geradores rotas de comando sem 'falhou' pós-envio (FAB-0089 B3/N08): OK")
