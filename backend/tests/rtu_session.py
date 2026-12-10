@@ -253,6 +253,44 @@ async def a01_session_change_during_probe_does_not_close_new_modem():
     print("A01 sessão trocada durante a sonda: resultado descartado, modem novo preservado: OK")
 
 
+async def a01_q01_r5_session_change_during_drain():
+    """Cenário exato do Q01 R5: sessão troca durante a drenagem e o reader novo já tem um
+    frame compatível. Nada é escrito em nenhum writer, nada é entregue; a sessão nova faz a
+    própria drenagem na próxima transação."""
+    port, _reader, modem = make_port()  # sessão nova: 1º envio drena até silêncio
+    task = asyncio.create_task(port.transact(30, 3, READ_2))
+    await asyncio.sleep(0.05)  # dentro da drenagem
+    fresh = new_session(port)
+    fresh.reader.feed_data(A)  # frame compatível com B no reader novo
+    response = await task
+    assert response == bridge.exception_pdu(3, 11), f"frame da sessão nova entregue: {response.hex()}"
+    assert modem.sent == [] and fresh.sent == [], (modem.sent, fresh.sent)
+    assert port._unit_backoff_until.get(3) is None, "troca de sessão não aplica backoff"
+    fresh.script = [(0.05, B)]
+    response = await port.transact(31, 3, READ_2)
+    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), response.hex()
+    assert len(fresh.sent) == 1 and port.rtu_drained_bytes >= len(A), "sessão nova drena A antes de enviar"
+    print("A01 Q01 R5: troca durante a drenagem -> nada escrito nem entregue; sessão nova drena: OK")
+
+
+async def a01_session_change_during_normal_read():
+    port, _reader, modem = make_port()
+    modem.script = [(0.05, fc03_response(3, 1, 2))]
+    assert await port.transact(32, 3, READ_2) == bytes([3, 4, 0, 1, 0, 2])  # sessão limpa
+    modem.script = [None]
+    task = asyncio.create_task(port.transact(33, 3, READ_2))
+    await asyncio.sleep(0.2)  # B enviado no par antigo, aguardando resposta
+    fresh = new_session(port)
+    fresh.reader.feed_data(A)  # frame compatível na sessão nova
+    modem.reader.feed_data(B)  # resposta de B chega no reader antigo depois da troca
+    response = await task
+    assert response == bridge.exception_pdu(3, 11), f"entregue após troca: {response.hex()}"
+    assert fresh.sent == [] and port.remote_writer is fresh
+    fresh.script = [(0.05, fc03_response(3, 0x0E0E, 0x0E0E))]
+    assert await port.transact(34, 3, READ_2) == bytes([3, 4, 0x0E, 0x0E, 0x0E, 0x0E])
+    print("A01 troca durante a leitura normal -> nada entregue; sessão nova drena e responde: OK")
+
+
 async def a01_other_unit_not_blocked():
     port, _reader, modem = make_port()
     await expire(port, modem)
@@ -293,6 +331,8 @@ async def main():
     await a01_ambiguous_class_fails_closed()
     await a01_mute_unit_no_reopen_then_single_reopen()
     await a01_session_change_during_probe_does_not_close_new_modem()
+    await a01_q01_r5_session_change_during_drain()
+    await a01_session_change_during_normal_read()
     await a01_other_unit_not_blocked()
     await a01_link_never_quiet_resets_session()
 
