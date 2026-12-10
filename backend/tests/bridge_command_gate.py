@@ -21,7 +21,7 @@ os.environ["RC_ENABLE_IG200_CONTROL"] = "1"
 os.environ.pop("RC_FIELD_VALIDATION_WINDOWS", None)
 
 from app import bridge, db  # noqa: E402
-from app.controller_library import list_controller_packs  # noqa: E402
+from app.controller_library import list_controller_packs, pack_for_model  # noqa: E402
 
 bridge.ENABLE_IG4_PROD_CONTROL = True
 bridge.ENABLE_IG200_CONTROL = True
@@ -185,25 +185,76 @@ except PermissionError as exc:
     assert "intenção autorizada" in str(exc), exc
 print("Escrita de comando sem escopo de autorização do socket: recusada: OK")
 
-# Cada executor real chama o checkpoint antes da escrita do argumento de comando (1ª de efeito).
+# Cada executor real chama o checkpoint antes da 1ª escrita (IG200: senha FC06 opcional; demais:
+# FC16 do argumento de comando), sem await entre o checkpoint e essa escrita.
 import inspect  # noqa: E402
 
-for function, marker in (
-    (bridge.BridgePort.ig200_command, "IG200_COMMAND_ARGUMENT_ADDRESS"),
-    (bridge.BridgePort.ig4_command, "IG4_COMMAND_ARGUMENT_ADDRESS"),
-    (bridge.BridgePort.icnt_command, "ICNT_COMMAND_ARGUMENT_ADDRESS"),
-    (bridge.il4_amf25_command, "IL4_AMF25_COMMAND_ARGUMENT_ADDRESS"),
-    (bridge.ignt_basebox_command, "IGNT_BB_COMMAND_ARGUMENT_ADDRESS"),
+for function, first_write in (
+    (bridge.BridgePort.ig200_command, "write_single_pdu(IG200_PASSWORD_ADDRESS"),
+    (bridge.BridgePort.ig4_command, "write_multiple_u32_pdu(IG4_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.BridgePort.icnt_command, "write_multiple_u32_pdu(ICNT_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.il4_amf25_command, "write_multiple_u32_pdu(IL4_AMF25_COMMAND_ARGUMENT_ADDRESS"),
+    (bridge.ignt_basebox_command, "write_multiple_u32_pdu(IGNT_BB_COMMAND_ARGUMENT_ADDRESS"),
 ):
     source = inspect.getsource(function)
-    write_at = source.index(f"write_multiple_u32_pdu({marker}")
+    write_at = source.index(first_write)
+    first_any_write = min(i for i in (source.find("write_single_pdu("), source.find("write_multiple_u32_pdu("))
+                          if i != -1)
+    if function is not bridge.ignt_basebox_command:  # BaseBox: AccessCode é autenticação (_ignt_access_pdu)
+        assert first_any_write == write_at, (function.__name__, "há escrita antes do checkpoint")
     check_at = source.rfind("authorize_command_write()", 0, write_at)
     assert check_at != -1, function.__name__
     between = source[check_at:write_at]
     assert "await" not in between.replace("await _ignt_tcp_request(", "").replace(
         "await self.request_locked(", "").replace("await self._icnt_request_locked(", ""), (
         function.__name__, between)
-print("Os 5 executores chamam authorize_command_write imediatamente antes da escrita do argumento: OK")
+print("Os 5 executores chamam authorize_command_write imediatamente antes da 1ª escrita: OK")
+
+# Revisão Q01 09 (contraprova): auditoria mais lenta que a janela restante -> nada autorizado.
+import time as _time  # noqa: E402
+
+expiry_epoch = int(_time.time()) + 1
+os.environ["RC_FIELD_VALIDATION_WINDOWS"] = (
+    f"gen-basebox@{datetime.fromtimestamp(expiry_epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+)
+slow_audits = []
+
+
+def slow_audit(*args):
+    _time.sleep(max(0.0, expiry_epoch - _time.time()) + 0.1)  # grava DEPOIS de a janela vencer
+    slow_audits.append(args)
+
+
+bridge.db.add_audit = slow_audit
+with bridge.command_authorization_scope(pack_for_model("InteliGen NT BaseBox"), "start", BASEBOX):
+    try:
+        bridge.authorize_command_write()
+        raise AssertionError("janela vencida durante a auditoria não pode autorizar")
+    except PermissionError as exc:
+        assert "venceu durante a autorização" in str(exc), exc
+assert len(slow_audits) == 1
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS")
+print("Janela que vence durante a auditoria: reavaliada depois dela, nada autorizado: OK")
+
+# Revisão Q01 09: IG200 com senha — nenhuma escrita (nem a senha FC06) sem autorização.
+from types import SimpleNamespace  # noqa: E402
+
+pdus = []
+
+
+async def record_request(unit, pdu):
+    pdus.append(bytes(pdu))
+    return bytes([3, 2, 0, 0])  # leitura de RPM = 0
+
+
+fake_ig200 = SimpleNamespace(remote_lock=asyncio.Lock(), request_locked=record_request)
+try:
+    asyncio.run(bridge.BridgePort.ig200_command(fake_ig200, 1, "start", password=1234))
+    raise AssertionError("IG200 sem escopo não pode escrever")
+except PermissionError:
+    pass
+assert [pdu[0] for pdu in pdus] == [3], pdus  # só a leitura de RPM; nenhuma FC06/FC16
+print("IG200 com senha: checkpoint antes da senha FC06; sem autorização nada é escrito: OK")
 
 base = {
     "capabilities": {"start": True},

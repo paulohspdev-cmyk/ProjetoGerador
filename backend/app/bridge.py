@@ -170,7 +170,20 @@ def authorize_command_write() -> dict:
         raise PermissionError(
             "controle bloqueado: escrita de comando fora de uma intenção autorizada pelo socket"
         )
-    return require_pack_command_homologation(scope["pack"], scope["action"], scope["generator"])
+    # Revisão Q01 09: instante da decisão capturado UMA vez (UTC + monotônico); a janela é
+    # reavaliada DEPOIS da auditoria gravada e imediatamente antes da escrita.
+    decided_utc = time.time()
+    decided_mono = time.monotonic()
+    decision = require_pack_command_homologation(scope["pack"], scope["action"], scope["generator"])
+    if decision["mode"] == "field_validation":
+        expires_at = float(decision["expiresAt"])
+        elapsed = time.monotonic() - decided_mono
+        if decided_utc + elapsed >= expires_at or time.time() >= expires_at:
+            raise PermissionError(
+                "controle bloqueado: janela de validação em campo venceu durante a autorização; "
+                "nada escrito"
+            )
+    return decision
 
 
 def log(message):
@@ -1218,13 +1231,14 @@ class BridgePort:
             rpm_before = parse_registers(rpm_pdu, 1)[0]
             if action == "start" and rpm_before > IG200_MAX_START_RPM:
                 return {"ok": False, "accepted": False, "reason": f"partida bloqueada: motor já apresenta {rpm_before} rpm", "rpm_before": rpm_before}
+            # Revisão Q01 09: a senha FC06 é a 1ª escrita do IG200; o checkpoint vem antes dela.
+            authorize_command_write()
             if password is not None:
                 pw = int(password)
                 if pw < 0 or pw > 65535:
                     raise ValueError("senha Modbus deve caber em uint16")
                 pw_resp = await self.request_locked(unit, write_single_pdu(IG200_PASSWORD_ADDRESS, pw))
                 ensure_write_ok(pw_resp, 6)
-            authorize_command_write()
             arg_resp = await self.request_locked(unit, write_multiple_u32_pdu(IG200_COMMAND_ARGUMENT_ADDRESS, argument))
             ensure_write_ok(arg_resp, 16)
             cmd_resp = await self.request_locked(unit, write_single_pdu(IG200_COMMAND_CODE_ADDRESS, IG200_COMMAND_CODE))
