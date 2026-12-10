@@ -17,6 +17,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import socket
 import struct
 import time
 from collections import defaultdict, deque
@@ -1576,13 +1577,74 @@ async def _stop_isolated(item, label: str) -> None:
         bridge.log(f"{label}: falha ao encerrar; seguindo: {type(exc).__name__}: {exc}")
 
 
-async def reconcile_reverse_tcp():
+async def reconcile_reverse_tcp(*, first_pass_done: bool = False):
     while True:
-        try:
-            await reconcile_once()
-        except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
-            bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
+        if first_pass_done:
+            first_pass_done = False
+        else:
+            try:
+                await reconcile_once()
+            except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
+                bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
         await asyncio.sleep(bridge.RECONCILE_SECONDS)
+
+
+# RCG-07 FAB-0091(d) (contrato com E02, unit Type=notify, NotifyAccess=main, WatchdogSec=30):
+# protocolo sd_notify por datagrama AF_UNIX em $NOTIFY_SOCKET (caminho ou @abstrato), sem
+# dependência nova. READY=1 depois de abertos o socket de controle, o socket IG4 LAB e os listeners
+# da 1ª reconciliação; WATCHDOG=1 enviado por uma task DO PRÓPRIO event loop (loop congelado =
+# sem pings = systemd reinicia); STOPPING=1 no encerramento. Sem NOTIFY_SOCKET: nada é enviado.
+SD_WATCHDOG_MAX_INTERVAL_SECONDS = 10.0
+sd_notify_stats = {"sent": 0, "errors": 0, "watchdogPings": 0, "ready": False}
+
+
+def _sd_notify_address(raw: str | None):
+    raw = str(raw or "")
+    if raw.startswith("@"):
+        return "\0" + raw[1:]
+    if raw.startswith("/"):
+        return raw
+    return None
+
+
+def sd_notify(message: str) -> bool:
+    address = _sd_notify_address(os.environ.get("NOTIFY_SOCKET"))
+    if address is None or not hasattr(socket, "AF_UNIX"):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)  # nunca bloqueia o event loop
+            sock.connect(address)
+            sock.send(message.encode("utf-8"))
+        sd_notify_stats["sent"] += 1
+        return True
+    except OSError as exc:
+        sd_notify_stats["errors"] += 1
+        bridge.log(f"sd_notify falhou ({message.split('=')[0]}): {type(exc).__name__}: {exc}")
+        return False
+
+
+def sd_watchdog_interval() -> float | None:
+    """Intervalo dos pings: min(WATCHDOG_USEC/3, 10 s). None se o watchdog não é deste processo."""
+    if _sd_notify_address(os.environ.get("NOTIFY_SOCKET")) is None:
+        return None
+    pid = os.environ.get("WATCHDOG_PID")
+    if pid and pid.strip() != str(os.getpid()):
+        return None
+    try:
+        usec = int(os.environ.get("WATCHDOG_USEC") or 0)
+    except ValueError:
+        usec = 0
+    if usec <= 0:
+        return SD_WATCHDOG_MAX_INTERVAL_SECONDS
+    return max(0.5, min(usec / 3_000_000, SD_WATCHDOG_MAX_INTERVAL_SECONDS))
+
+
+async def sd_watchdog_loop(interval: float) -> None:
+    while True:
+        if sd_notify("WATCHDOG=1"):
+            sd_notify_stats["watchdogPings"] += 1
+        await asyncio.sleep(interval)
 
 
 async def reconcile_once():
@@ -1698,9 +1760,23 @@ async def main():
     )
     await bridge.start_control_server()
     await start_ig4_lab_control_server()
+    watchdog_task = None
     try:
-        await reconcile_reverse_tcp()
+        try:
+            await reconcile_once()  # 1ª passada: abre os listeners remotos/locais
+        except Exception as exc:  # RCG-06 A06: segue; as próximas passadas tentam de novo
+            bridge.log(f"reconciliação inicial falhou; seguindo: {type(exc).__name__}: {exc}")
+        sd_notify_stats["ready"] = sd_notify(
+            f"READY=1\nSTATUS=bridge pronta: {len(bridge.bridges)} portas reverse TCP"
+        )
+        interval = sd_watchdog_interval()
+        if interval is not None:
+            watchdog_task = asyncio.create_task(sd_watchdog_loop(interval), name="sd-watchdog")
+        await reconcile_reverse_tcp(first_pass_done=True)
     finally:
+        sd_notify("STOPPING=1")
+        if watchdog_task is not None:
+            watchdog_task.cancel()
         await stop_ig4_lab_control_server()
         await bridge.stop_control_server()
         await asyncio.gather(
