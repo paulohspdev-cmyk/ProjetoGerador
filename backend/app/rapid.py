@@ -1,7 +1,6 @@
 import json
 import math
 import os
-import sqlite3
 import subprocess
 import threading
 import time
@@ -24,26 +23,40 @@ _cache = {"at": 0.0, "channels": {}, "error": "", "requested": set()}
 _cache_lock = threading.Lock()
 _collector_cache = {"at": 0.0, "error": ""}
 _collector_lock = threading.Lock()
+_collector_inflight = False
+# Incidente FAB-0071 (convoy): nenhum lock é segurado durante subprocessos. Um único
+# líder consulta; quem chega durante a consulta recebe o último resultado conhecido.
+_reader_inflight = threading.Event()
+_reader_done = threading.Condition(_cache_lock)
+_reader_launches = 0
 
 
 def _collector_error():
     """Fail closed in production: Server cache alone cannot prove collection."""
+    global _collector_inflight
     if not production_mode():
         return ""
     with _collector_lock:
         now = time.monotonic()
-        if now - _collector_cache["at"] < 1.0 and _collector_cache["at"]:
+        if _collector_cache["at"] and (now - _collector_cache["at"] < 1.0 or _collector_inflight):
             return _collector_cache["error"]
-        try:
-            proc = subprocess.run(
-                ["systemctl", "is-active", "scadacomm6.service"],
-                capture_output=True, text=True, timeout=1.0, check=False,
-            )
-            error = "" if proc.returncode == 0 and proc.stdout.strip() == "active" else "Coletor Rapid indisponível; cache do Server não comprova telemetria atual"
-        except (OSError, subprocess.TimeoutExpired):
-            error = "Não foi possível verificar o coletor Rapid; frescor não comprovado"
+        if _collector_inflight:  # 1ª consulta ainda em curso: não espera o systemctl
+            return "Verificação do coletor Rapid em andamento; frescor não comprovado"
+        _collector_inflight = True
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", "scadacomm6.service"],
+            capture_output=True, text=True, timeout=1.0, check=False,
+        )
+        error = "" if proc.returncode == 0 and proc.stdout.strip() == "active" else "Coletor Rapid indisponível; cache do Server não comprova telemetria atual"
+    except (OSError, subprocess.TimeoutExpired):
+        error = "Não foi possível verificar o coletor Rapid; frescor não comprovado"
+    finally:
+        with _collector_lock:
+            _collector_inflight = False
+    with _collector_lock:
         _collector_cache.update(at=time.monotonic(), error=error)
-        return error
+    return error
 
 
 def _device_collection_at(generator):
@@ -227,62 +240,156 @@ def _parse_reader_channels(payload):
     return channels
 
 
+def _cached_channels(nums):
+    return {n: _cache["channels"][n] for n in nums if n in _cache["channels"]}
+
+
 def read_channels(channel_nums):
-    """Lê canais em lote, com cache positivo e negativo contra stampede .NET."""
+    """Lê canais em lote, com cache positivo e negativo contra stampede .NET.
+
+    Incidente FAB-0071: o lock só protege o cache; o processo .NET roda FORA dele, com um
+    único líder por vez. Durante a consulta, quem chega recebe o cache anterior (stale) se
+    houver; sem cache algum, espera o líder no máximo RAPID_READER_TIMEOUT + 1 s.
+    """
+    global _reader_launches
     nums = sorted({int(n) for n in channel_nums})
     if not nums:
         return {}, ""
 
-    now = time.monotonic()
-    if _cache_hit(nums, now):
-        return {n: _cache["channels"][n] for n in nums if n in _cache["channels"]}, _cache["error"]
-
     with _cache_lock:
         now = time.monotonic()
         if _cache_hit(nums, now):
-            return {n: _cache["channels"][n] for n in nums if n in _cache["channels"]}, _cache["error"]
+            return _cached_channels(nums), _cache["error"]
+        if _reader_inflight.is_set():
+            if _cache["at"]:
+                return _cached_channels(nums), _cache["error"]
+            _reader_done.wait(timeout=RAPID_READER_TIMEOUT + 1.0)
+            if _cache["at"]:
+                return _cached_channels(nums), _cache["error"]
+            return {}, "Motor de telemetria em consulta; tente novamente"
+        _reader_inflight.set()
+        _reader_launches += 1
 
+    channels, error = {}, ""
+    try:
         ready_error = _reader_ready()
         if ready_error:
-            _cache_result(nums, {}, ready_error)
-            return {}, ready_error
+            error = ready_error
+        else:
+            cmd = [
+                "dotnet",
+                str(RAPID_READER_DLL),
+                str(RAPID_COMM_CONFIG),
+                "current",
+                *[str(n) for n in nums],
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=RAPID_READER_TIMEOUT,
+                    check=False,
+                )
+            except Exception as exc:
+                error = f"Falha ao consultar motor de telemetria: {exc}"
+            else:
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "erro desconhecido").strip()
+                    error = f"Motor de telemetria: {detail[:300]}"
+                else:
+                    try:
+                        channels = _parse_reader_channels(json.loads(proc.stdout))
+                    except Exception as exc:
+                        error = f"Resposta inválida do motor de telemetria: {exc}"
+    finally:
+        with _cache_lock:
+            _cache_result(nums, channels, error)
+            _reader_inflight.clear()
+            _reader_done.notify_all()
+    return dict(channels), error
 
-        cmd = [
-            "dotnet",
-            str(RAPID_READER_DLL),
-            str(RAPID_COMM_CONFIG),
-            "current",
-            *[str(n) for n in nums],
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=RAPID_READER_TIMEOUT,
-                check=False,
+
+# Incidente FAB-0071: o GET não grava no SQLite. Snapshots vão para um gravador de fundo
+# que guarda só o mais recente por gerador e grava no máximo 1 vez a cada
+# RC_TELEMETRY_SNAPSHOT_MIN_SECONDS por gerador.
+SNAPSHOT_MIN_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_MIN_SECONDS", "30")))
+_snapshot_pending: dict[str, tuple] = {}
+_snapshot_last_write: dict[str, float] = {}
+_snapshot_cv = threading.Condition()
+_snapshot_thread = None
+_snapshot_stats = {"queued": 0, "written": 0, "throttled": 0, "errors": 0}
+# Último snapshot por gerador em memória (mesmo formato de db.get_telemetry_snapshot): a
+# overlay seguinte enxerga o last-known imediatamente, antes de o gravador persistir.
+_snapshot_latest: dict[str, dict] = {}
+
+
+def latest_telemetry_snapshot(generator_id):
+    with _snapshot_cv:
+        cached = _snapshot_latest.get(str(generator_id))
+    if cached is not None:
+        return {"values": dict(cached["values"]), "defined": list(cached["defined"]), "updated_at": cached["updated_at"]}
+    return db.get_telemetry_snapshot(generator_id)
+
+
+def queue_telemetry_snapshot(generator_id, values, defined=None, **kwargs) -> None:
+    """Não bloqueia: registra o snapshot mais recente do gerador para o gravador de fundo."""
+    global _snapshot_thread
+    safe_values = {
+        str(key): value
+        for key, value in dict(values or {}).items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    if not safe_values:
+        return  # db.save_telemetry_snapshot também ignora snapshot sem valor numérico
+    with _snapshot_cv:
+        _snapshot_latest[str(generator_id)] = {
+            "values": safe_values,
+            "defined": sorted(set(defined or safe_values.keys())),
+            "updated_at": int(kwargs.get("updated_at") or time.time()),
+        }
+        _snapshot_pending[str(generator_id)] = (dict(values or {}), list(defined or []), dict(kwargs))
+        _snapshot_stats["queued"] += 1
+        if _snapshot_thread is None or not _snapshot_thread.is_alive():
+            _snapshot_thread = threading.Thread(
+                target=_snapshot_writer, name="rc-telemetry-snapshot", daemon=True
             )
-        except Exception as exc:
-            error = f"Falha ao consultar motor de telemetria: {exc}"
-            _cache_result(nums, {}, error)
-            return {}, error
+            _snapshot_thread.start()
+        _snapshot_cv.notify()
 
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "erro desconhecido").strip()
-            error = f"Motor de telemetria: {detail[:300]}"
-            _cache_result(nums, {}, error)
-            return {}, error
 
-        try:
-            payload = json.loads(proc.stdout)
-            channels = _parse_reader_channels(payload)
-        except Exception as exc:
-            error = f"Resposta inválida do motor de telemetria: {exc}"
-            _cache_result(nums, {}, error)
-            return {}, error
+def _snapshot_writer() -> None:
+    while True:
+        with _snapshot_cv:
+            while not _snapshot_pending:
+                _snapshot_cv.wait()
+            now = time.monotonic()
+            due = {
+                gid: item for gid, item in _snapshot_pending.items()
+                if now - _snapshot_last_write.get(gid, -1e9) >= SNAPSHOT_MIN_SECONDS
+            }
+            if not due:
+                wait = min(
+                    SNAPSHOT_MIN_SECONDS - (now - _snapshot_last_write.get(gid, -1e9))
+                    for gid in _snapshot_pending
+                )
+                _snapshot_cv.wait(timeout=max(0.05, wait))
+                continue
+            for gid in due:
+                _snapshot_pending.pop(gid, None)
+                _snapshot_last_write[gid] = now
+        for gid, (values, defined, kwargs) in due.items():
+            try:
+                db.save_telemetry_snapshot(gid, values, defined or None, **kwargs)
+                _snapshot_stats["written"] += 1
+            except Exception as exc:  # noqa: BLE001 - o gravador nunca morre
+                _snapshot_stats["errors"] += 1
+                print(f"[rapid] falha ao persistir snapshot de {gid}: {exc}", flush=True)
 
-        _cache_result(nums, channels, "")
-        return channels, ""
+
+def snapshot_writer_stats() -> dict:
+    with _snapshot_cv:
+        return {**_snapshot_stats, "pending": len(_snapshot_pending)}
 
 
 def _load_bridge_status():
@@ -840,7 +947,7 @@ def _overlay_generators(generators):
         configured = sorted((binding.get("channels") or {}).keys()) if binding else []
         health = _transport_health(generator, bridge_status)
         acquisition_at, device_error = _device_collection_at(generator)
-        snapshot = db.get_telemetry_snapshot(generator["id"])
+        snapshot = latest_telemetry_snapshot(generator["id"])
 
         def last_known():
             if not snapshot:
@@ -974,13 +1081,7 @@ def _overlay_generators(generators):
                     else "partial",
                 }
             )
-            try:
-                db.save_telemetry_snapshot(generator["id"], values, defined, updated_at=web_at)
-            except sqlite3.Error as exc:
-                print(
-                    f"[ibcom-web] falha ao persistir snapshot de {generator['id']}: {exc}",
-                    flush=True,
-                )
+            queue_telemetry_snapshot(generator["id"], values, defined, updated_at=web_at)
             detail_parts = []
             if web_error:
                 detail_parts.append(web_error)
@@ -1069,15 +1170,12 @@ def _overlay_generators(generators):
             previous_values, _previous_defined, _previous_at = last_known()
             display_values = {**previous_values, **values}
             stale_metrics = sorted(set(display_values) - set(defined))
-            try:
-                # Snapshot do card = leitura atual + somente last-known válidos.
-                # Não persiste lixo histórico que deixou de ser definido.
-                snapshot_values = dict(display_values)
-                snapshot_defined = sorted(snapshot_values.keys())
-                snapshot_args = {"updated_at": acquisition_at} if acquisition_at is not None else {}
-                db.save_telemetry_snapshot(generator["id"], snapshot_values, snapshot_defined, **snapshot_args)
-            except sqlite3.Error as exc:
-                print(f"[rapid] falha ao persistir snapshot de {generator['id']}: {exc}", flush=True)
+            # Snapshot do card = leitura atual + somente last-known válidos.
+            # Não persiste lixo histórico que deixou de ser definido. Gravado em fundo.
+            snapshot_values = dict(display_values)
+            snapshot_defined = sorted(snapshot_values.keys())
+            snapshot_args = {"updated_at": acquisition_at} if acquisition_at is not None else {}
+            queue_telemetry_snapshot(generator["id"], snapshot_values, snapshot_defined, **snapshot_args)
             telemetry_at = acquisition_at if acquisition_at is not None else int(time.time())
             controller_ok = _has_controller_health(values, configured)
             health.update(
