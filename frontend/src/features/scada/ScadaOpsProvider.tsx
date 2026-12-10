@@ -118,20 +118,26 @@ function stateFromPayload(payload: Awaited<ReturnType<typeof rcApi.ops.bootstrap
   };
 }
 
+const OPS_BOOTSTRAP_REFRESH_MS = 30_000;
+const OPS_BOOTSTRAP_MAX_BACKOFF_MS = 60_000;
+
 export function ScadaOpsProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<OpsState>(empty);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
   const refreshInFlight = useRef<Promise<void> | null>(null);
+  const consecutiveErrors = useRef(0);
 
   const refresh = useCallback(() => {
     if (refreshInFlight.current) return refreshInFlight.current;
     const task = (async () => {
       try {
         const payload = await rcApi.ops.bootstrap();
+        consecutiveErrors.current = 0;
         setState(stateFromPayload(payload));
         setError("");
       } catch (err) {
+        consecutiveErrors.current += 1;
         setError(message(err, "Falha ao carregar dados operacionais."));
       } finally {
         setReady(true);
@@ -144,16 +150,46 @@ export function ScadaOpsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, 15_000);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") void refresh();
+    let stopped = false;
+    let timer: number | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
     };
+
+    const schedule = () => {
+      if (stopped || document.hidden) return;
+      clearTimer();
+      const factor = 2 ** Math.min(consecutiveErrors.current, 1);
+      const delay = Math.min(OPS_BOOTSTRAP_REFRESH_MS * factor, OPS_BOOTSTRAP_MAX_BACKOFF_MS);
+      timer = window.setTimeout(async () => {
+        timer = null;
+        if (stopped || document.hidden) return;
+        await refresh();
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (stopped) return;
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void refresh().finally(schedule);
+      }
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) {
+      void refresh().finally(schedule);
+    }
     return () => {
-      window.clearInterval(timer);
+      stopped = true;
+      clearTimer();
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [refresh]);
