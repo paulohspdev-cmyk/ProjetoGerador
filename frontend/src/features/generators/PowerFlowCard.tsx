@@ -138,16 +138,21 @@ function alarmsForGenerator(gen: Generator, all: IndustrialAlarm[]): GeneratorAl
   return rows;
 }
 
+type CardCommandFeedback = {
+  tone: "success" | "warning" | "error";
+  text: string;
+};
+
 export function PowerFlowCard({ gen }: { gen: Generator }) {
   const { can } = useAuth();
   const { refresh } = useGenerators();
   const confirmCmd = useCommandGuard();
   const industrialAlarms = useActiveIndustrialAlarms();
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
-  const [commandMessage, setCommandMessage] = useState<string | null>(null);
+  const [commandMessage, setCommandMessage] = useState<CardCommandFeedback | null>(null);
   useEffect(() => {
-    if (!commandMessage) return;
-    const timer = window.setTimeout(() => setCommandMessage(null), 2000);
+    if (!commandMessage || commandMessage.tone !== "success") return;
+    const timer = window.setTimeout(() => setCommandMessage(null), 4000);
     return () => window.clearTimeout(timer);
   }, [commandMessage]);
 
@@ -330,15 +335,32 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
     setCommandMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
-      setCommandMessage(
-        result.reason ||
-          ("feedback_confirmed" in result && result.feedback_confirmed === true
-            ? label + " confirmado pelo controlador"
-            : label + " sem confirmação física"),
-      );
+      const confirmed =
+        result.ok === true && "feedback_confirmed" in result && result.feedback_confirmed === true;
+      const failed =
+        result.ok === false || result.state === "failed" || result.state === "rejected";
+      if (confirmed) {
+        setCommandMessage({
+          tone: "success",
+          text: result.reason || label + " confirmado pelo controlador",
+        });
+      } else if (failed) {
+        setCommandMessage({
+          tone: "error",
+          text: result.reason || label + " rejeitado ou sem confirmação física",
+        });
+      } else {
+        setCommandMessage({
+          tone: "warning",
+          text: result.reason || label + " sem confirmação física",
+        });
+      }
       await refresh();
     } catch (error) {
-      setCommandMessage(error instanceof Error ? error.message : "Falha no comando " + label);
+      setCommandMessage({
+        tone: "error",
+        text: error instanceof Error ? error.message : "Falha no comando " + label,
+      });
     } finally {
       setCommandBusy(null);
     }
@@ -447,7 +469,32 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         busy={commandBusy}
         onCommand={(action) => void runCommand(action)}
       />
-      {commandMessage && <p className="vref-command-message">{commandMessage}</p>}
+      {commandMessage && (
+        <p
+          role={commandMessage.tone === "error" ? "alert" : "status"}
+          data-command-tone={commandMessage.tone}
+          className={cn(
+            "vref-command-message flex items-center justify-between gap-2",
+            commandMessage.tone === "error"
+              ? "text-offline"
+              : commandMessage.tone === "warning"
+                ? "text-alert"
+                : "text-online",
+          )}
+        >
+          <span>{commandMessage.text}</span>
+          {commandMessage.tone !== "success" && (
+            <button
+              type="button"
+              onClick={() => setCommandMessage(null)}
+              aria-label="Fechar aviso de comando"
+              className="shrink-0 rounded px-1 text-xs hover:bg-white/10"
+            >
+              ×
+            </button>
+          )}
+        </p>
+      )}
 
       <VerticalEngine
         oil={oil}
