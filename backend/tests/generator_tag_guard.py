@@ -20,8 +20,9 @@ os.environ["RC_RAPID_LOCAL_OFFSET"] = "10000"
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import db, domain_store, platform_store  # noqa: E402
-from app.main import app, generator_update  # noqa: E402
-from app.schemas import GeneratorUpdate  # noqa: E402
+from app.main import app, generator_create, generator_update  # noqa: E402
+from app.schemas import GeneratorCreate, GeneratorUpdate  # noqa: E402
+import threading  # noqa: E402
 
 db.init_db()
 domain_store.init_domain_db()
@@ -69,8 +70,78 @@ same = generator_update(good["id"], GeneratorUpdate(tag="gmg-03"), user=admin)  
 assert same["tag"] == "GMG-03"
 print("B02 renomear gerador para tag de asset avulso: 409 sem gravar: OK")
 
+# POST com a tag de um asset avulso: 409 e nada gravado (checado na transação do INSERT).
+modem = platform_store.create_field_device(
+    {"kind": "modem", "name": "MDM-TAG", "status": "unknown",
+     "metadata": {"admissionPort": 15005, "admissionIp": "10.0.0.5"}},
+    actor="test",
+)
+platform_store.update_field_device(modem["id"], {"status": "approved_unlinked"}, actor="test")
+before = len(db.list_generators())
+try:
+    generator_create(
+        GeneratorCreate(tag="gmg-01", site="Ensaio", controller="InteliGen NT", controllerType="COMAP",
+                        transport="reverse_tcp", listenPort=15005, modemId=modem["id"]),
+        user=admin,
+    )
+    raise AssertionError("POST com tag de asset avulso deveria dar 409")
+except HTTPException as exc:
+    assert exc.status_code == 409, (exc.status_code, exc.detail)
+    assert "GMG-01" in str(exc.detail)
+assert len(db.list_generators()) == before, "POST recusado não pode ter gravado gerador"
+print("B02 POST de gerador com tag de asset avulso: 409 sem gravar: OK")
+
+# Corrida pela rota: asset sendo criado (dentro da transação) quando chega o PATCH.
+inside, release = threading.Event(), threading.Event()
+original_check = domain_store._ensure_asset_tag_free_of_generators
+
+
+def paused_check(*args, **kwargs):
+    original_check(*args, **kwargs)
+    inside.set()
+    assert release.wait(10)
+
+
+domain_store._ensure_asset_tag_free_of_generators = paused_check
+asset_result = {}
+asset_thread = threading.Thread(
+    target=lambda: asset_result.setdefault(
+        "asset", domain_store.create_asset({"tag": "RACE-R", "kind": "other"}, actor="test")
+    )
+)
+asset_thread.start()
+assert inside.wait(10)
+domain_store._ensure_asset_tag_free_of_generators = original_check
+patch_result = {}
+
+
+def do_patch():
+    try:
+        patch_result["ok"] = generator_update(good["id"], GeneratorUpdate(tag="race-r"), user=admin)
+    except HTTPException as exc:
+        patch_result["err"] = exc
+
+
+patch_thread = threading.Thread(target=do_patch)
+patch_thread.start()
+patch_thread.join(0.5)
+assert patch_thread.is_alive(), "PATCH deveria esperar a transação do asset"
+release.set()
+asset_thread.join(10)
+patch_thread.join(20)
+assert asset_result["asset"]["tag"] == "RACE-R"
+assert "err" in patch_result and patch_result["err"].status_code == 409, patch_result
+assert db.get_generator(good["id"])["tag"] == "GMG-03", "PATCH perdedor não pode ter gravado"
+assert mirrored(good["id"])["tag"] == "GMG-03"
+print("B02 corrida pela rota (asset x PATCH): 409, sem sucesso com espelho ausente: OK")
+
 # Conflito já gravado no banco (fora da API ou antes da correção): a API sobe e lista.
-make_generator("GMG-01", 15002)
+_original = db._validate_generator_tag_against_assets
+db._validate_generator_tag_against_assets = lambda _conn, _record: None
+try:
+    make_generator("GMG-01", 15002)
+finally:
+    db._validate_generator_tag_against_assets = _original
 with TestClient(app) as client:
     assert client.get("/api/health").status_code == 200
 assert domain_store.LAST_SYNC_SKIPPED, "conflito deveria constar como linha pulada"
