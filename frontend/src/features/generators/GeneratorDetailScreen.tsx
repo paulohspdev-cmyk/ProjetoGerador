@@ -13,10 +13,44 @@ import { GeneratorDetailProfessionalTop } from "./detail/GeneratorDetailProfessi
 import { useGeneratorDetailData } from "./detail/useGeneratorDetailData";
 import "./generator-detail.css";
 
-type CommandBanner = {
+export type CommandBanner = {
   tone: "success" | "warning" | "error";
   text: string;
 };
+
+export function classifyCommandBanner(
+  label: string,
+  result: {
+    ok?: boolean | undefined;
+    feedback_confirmed?: boolean | undefined;
+    state?: string | undefined;
+    reason?: string | null | undefined;
+    rpm_after?: number | null | undefined;
+  },
+): CommandBanner {
+  const rpmConfirmation =
+    result.rpm_after != null
+      ? ` · RPM após comando: ${Math.round(result.rpm_after)} · sincronizando telemetria`
+      : " · aguardando sincronização da telemetria";
+  const failed = result.ok === false || result.state === "failed" || result.state === "rejected";
+  const confirmed = !failed && result.ok === true && result.feedback_confirmed === true;
+  if (confirmed) {
+    return {
+      tone: "success",
+      text: `${result.reason || `Comando ${label} confirmado pelo controlador`}${rpmConfirmation}`,
+    };
+  }
+  if (failed) {
+    return {
+      tone: "error",
+      text: `${result.reason || `Comando ${label} rejeitado ou sem confirmação física`}${rpmConfirmation}`,
+    };
+  }
+  return {
+    tone: "warning",
+    text: `${result.reason || `Comando ${label} enviado sem confirmação física`}${rpmConfirmation}`,
+  };
+}
 
 export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const { can } = useAuth();
@@ -94,29 +128,7 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     setMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
-      const rpmConfirmation =
-        result.rpm_after != null
-          ? ` · RPM após comando: ${Math.round(result.rpm_after)} · sincronizando telemetria`
-          : " · aguardando sincronização da telemetria";
-      const confirmed = result.ok === true && result.feedback_confirmed === true;
-      const failed =
-        result.ok === false || result.state === "failed" || result.state === "rejected";
-      if (confirmed) {
-        setMessage({
-          tone: "success",
-          text: `${result.reason || `Comando ${label} confirmado pelo controlador`}${rpmConfirmation}`,
-        });
-      } else if (failed) {
-        setMessage({
-          tone: "error",
-          text: `${result.reason || `Comando ${label} rejeitado ou sem confirmação física`}${rpmConfirmation}`,
-        });
-      } else {
-        setMessage({
-          tone: "warning",
-          text: `${result.reason || `Comando ${label} enviado sem confirmação física`}${rpmConfirmation}`,
-        });
-      }
+      setMessage(classifyCommandBanner(label, result));
       await refresh();
     } catch (error) {
       setMessage({
