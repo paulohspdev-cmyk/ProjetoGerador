@@ -364,3 +364,12 @@ _rk05 = _ka_subprocess.run(
 )
 assert _rk05.returncode == 0, _rk05.stdout
 print("Admissão com >= 1000 portas (RCG-07 Setor 4.9 / RK05): OK")
+
+# RCG-07 Setor 4 (10): métricas do contrato v1 no status (processo separado).
+_mv1 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_metrics_v1.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _mv1.returncode == 0, _mv1.stdout
+print("Métricas do contrato v1 no status (RCG-07 Setor 4.10): OK")

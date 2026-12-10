@@ -166,6 +166,11 @@ async def main():
     assert rt.admission_waiting_total == 3
     print("Orçamento de FDs esgotado com listeners abrindo: teto 0 reavaliado a cada listener, 1 "
           "alerta de sobrecarga, 3 sessões admitidas mantidas, nova admissão recusada: OK")
+    # Q01 rev.43: modem saindo (sem mudança de listener) reavalia o estado de sobrecarga.
+    modems[1].writer.close()
+    assert await wait_until(lambda: rt.admission_overload["waiting"] == 2), rt.admission_overload
+    assert rt.admission_overload["active"]  # teto 0 continua: segue em sobrecarga, com estado atual
+    print("Modem saindo em sobrecarga: estado reavaliado (waiting 3 -> 2) sem mudança de listener: OK")
     rt.FD_SOFT_LIMIT = None
     rt.reevaluate_admission_cap("teste")
     assert not rt.admission_overload["active"]
