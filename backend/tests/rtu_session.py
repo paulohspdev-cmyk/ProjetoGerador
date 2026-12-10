@@ -1,9 +1,10 @@
 """Regressão RCG-06 A01/A02: sessão Modbus RTU transparente no reverse TCP.
 
 A01: resposta RTU atrasada (após timeout) era entregue à próxima leitura do mesmo
-Unit/FC/tamanho -> valor errado no SCADA sem erro. Desenho: após timeout do Unit, drenagem
-até silêncio antes do envio + leitura de SINCRONIZAÇÃO com byte count distinto; frames com o
-byte count antigo são descartados e só depois da sonda casar o Unit volta a receber dados.
+Unit/FC/tamanho -> valor errado no SCADA sem erro. Desenho R5 (validado pelo Q01): após
+timeout o Unit fica BLOQUEADO (nada entregue); uma sonda de vida com classe distinguível só
+decide quando reabrir; concluída, a sessão TCP é fechada sem entregar dados e a sessão nova
+começa zerada com drenagem até silêncio. Sonda sem resposta: Unit segue bloqueado sem reabrir.
 A02: frame de outro Unit (escravo lento no RS485) virava ValueError -> clear_remote()
 e backoff de 30 s para TODOS os Units da porta.
 Teste isolado: modem simulado com streams em memória, sem rede.
@@ -108,19 +109,32 @@ async def a01_stale_buffer_discarded_before_send():
     print("A01 bytes residuais descartados antes do envio: OK")
 
 
-def probe_answer(delay=0.05, prefix=b"", value=0x5050):
-    """Responde à sonda com a quantidade que ela pediu (e opcionalmente algo antes)."""
+def request_of(frame: bytes):
+    return frame[0], frame[1], struct.unpack(">H", frame[4:6])[0]
+
+
+def answer_probe(delay=0.05, prefix=b"", exception=False):
+    """Responde à sonda conforme a função/quantidade que ela pediu (opcionalmente algo antes)."""
 
     def step(request: bytes):
-        unit, quantity = request[0], struct.unpack(">H", request[4:6])[0]
-        assert request[1] == 3 and quantity != 2, f"sonda deveria ter quantidade != 2: {request.hex()}"
-        return delay, prefix + fc03_response(unit, *([value] * quantity))
+        unit, function, quantity = request_of(request)
+        if exception:
+            body = rtu(unit, bytes([function | 0x80, 0x02]))
+        else:
+            data = b"".join(struct.pack(">H", 0x5050) for _ in range(quantity))
+            body = rtu(unit, bytes([function, len(data)]) + data)
+        return delay, prefix + body
 
     return step
 
 
-def sent_quantities(modem):
-    return [struct.unpack(">H", frame[4:6])[0] for frame in modem.sent]
+def new_session(port):
+    """Simula accept_remote(): reader/writer novos e backoff limpo."""
+    reader = asyncio.StreamReader()
+    modem = FakeModem(reader)
+    port.remote_reader, port.remote_writer = reader, modem
+    port._unit_backoff_until.clear()
+    return modem
 
 
 async def expire(port, modem, unit=3, tid=90):
@@ -133,89 +147,119 @@ async def expire(port, modem, unit=3, tid=90):
 
 A = fc03_response(3, 0xAAAA, 0xAAAA)  # resposta antiga da leitura A (endereço 100, 2 registradores)
 B = fc03_response(3, 0xBBBB, 0xBBBB)  # resposta da leitura B (mesmo Unit/FC/quantidade)
+OLD_EXC = rtu(3, bytes([0x83, 0x0B]))  # exceção antiga da FC03 de A
 
 
-async def a01_q01_r3_old_a_alone_in_window_is_discarded():
-    """Cenário exato do Q01 R3: depois do silêncio, só A antiga chega na janela -> descartada."""
+async def a01_r3_old_a_alone_in_window_not_delivered():
+    """Q01 R3: só A antiga chega depois do timeout -> nada entregue, Unit bloqueado, evento."""
     port, _reader, modem = make_port()
     await expire(port, modem)
     modem.sent.clear()
-    modem.script = [(0.05, A)]  # na janela da sonda chega APENAS A antiga
+    modem.script = [(0.05, A)]
     response = await port.transact(5, 3, READ_2)
     assert response == bridge.exception_pdu(3, 11), f"resposta antiga entregue: {response.hex()}"
-    assert sent_quantities(modem) == [1], f"B não pode ser enviado antes da sonda casar: {modem.sent}"
+    assert [request_of(f)[1:] for f in modem.sent] == [(4, 1)], "só a sonda FC04 qtd 1; B não enviado"
     snap = port.snapshot()
-    assert snap["rtuStaleFrames"] == 1 and snap["rtuUnsyncedUnits"] == [3], snap
-    assert port.remote_writer is modem
-    port._unit_backoff_until.pop(3, None)
-    # Recuperação: sonda respondida (quantidade nova), depois B normal.
+    assert snap["rtuBlockedUnits"] == [3] and snap["rtuProbeExpired"] == 1, snap
+    assert snap["rtuLastProbeExpired"]["function"] == 4, snap
+    assert port.remote_writer is modem and snap["rtuSessionReopens"] == 0
+    print("A01 Q01 R3: A antiga sozinha não entregue; sonda expirada registrada; sessão mantida: OK")
+
+
+async def a01_r4_late_a_after_probe_never_delivered():
+    """Q01 R4.1: sonda respondida -> sessão fechada sem entregar; A tardia fica na sessão velha."""
+    port, reader, modem = make_port()
+    await expire(port, modem)
     modem.sent.clear()
-    modem.script = [probe_answer(), (0.05, B)]
+    modem.script = [answer_probe(prefix=A)]  # A durante a sonda + resposta da sonda
     response = await port.transact(6, 3, READ_2)
-    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), response.hex()
-    assert port.snapshot()["rtuUnsyncedUnits"] == []
-    print("A01 Q01 R3: A antiga única na janela descartada; B só depois da sonda: OK")
-
-
-async def a01_order_late_a_then_probe_then_b():
-    port, _reader, modem = make_port()
-    await expire(port, modem)
-    modem.script = [probe_answer(prefix=A), (0.05, B)]
+    assert response == bridge.exception_pdu(3, 11), response.hex()
+    assert len(modem.sent) == 1, "B não pode ser enviado na sessão velha"
+    assert port.remote_writer is None and port.rtu_session_reopens == 1
+    reader.feed_data(A)  # A tardia chega na conexão velha depois da barreira
+    fresh = new_session(port)
+    fresh.script = [(0.05, B)]
     response = await port.transact(7, 3, READ_2)
-    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), f"A entregue: {response.hex()}"
-    assert port.rtu_stale_frames == 1
-    print("A01 ordem A antiga -> sonda -> B: A descartada, B entregue: OK")
+    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), f"B errado: {response.hex()}"
+    assert port.snapshot()["rtuBlockedUnits"] == []
+    print("A01 Q01 R4.1: sonda concluída fecha a sessão; B só na sessão nova com seu valor: OK")
 
 
-async def a01_order_b_then_late_a():
-    """A antiga chegando depois de B (após a sonda) fica no buffer e é drenada antes do envio seguinte."""
+async def a01_r4_old_exception_does_not_conclude_probe():
+    """Q01 R4.2: exceção antiga 0x83 sozinha não conclui a sonda FC04."""
     port, _reader, modem = make_port()
     await expire(port, modem)
-    loop = asyncio.get_running_loop()
-    modem.script = [probe_answer(), lambda _req: (0.05, B)]
-    original_write = modem.write
-
-    def write_then_late_a(data):
-        original_write(data)
-        if len(modem.sent) == 3:  # A expirada, sonda, B
-            loop.call_later(0.3, modem.reader.feed_data, A)
-
-    modem.write = write_then_late_a
+    modem.script = [(0.05, OLD_EXC)]
     response = await port.transact(8, 3, READ_2)
-    assert response == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB]), response.hex()
-    await asyncio.sleep(0.4)
-    modem.write = original_write
-    modem.script = [(0.05, fc03_response(3, 0x0C0C, 0x0C0C))]
+    assert response == bridge.exception_pdu(3, 11)
+    assert port.remote_writer is modem and port.rtu_session_reopens == 0
+    assert port.snapshot()["rtuBlockedUnits"] == [3]
+    print("A01 Q01 R4.2: exceção antiga 0x83 não conclui a sonda: OK")
+
+
+async def a01_ambiguous_class_fails_closed():
+    """Ambas as FCs contaminadas: exceção da FC da sonda é ambígua e não conclui."""
+    port, _reader, modem = make_port()
+    await expire(port, modem)  # (3, 4) antiga
+    await expire(port, modem, tid=91)  # sonda FC04 qtd 1 expira -> (4, 2) antiga
+    modem.sent.clear()
+    modem.script = [answer_probe(exception=True)]
     response = await port.transact(9, 3, READ_2)
-    assert response == bytes([3, 4, 0x0C, 0x0C, 0x0C, 0x0C]), f"A entregue a C: {response.hex()}"
-    assert port.rtu_drained_bytes >= len(A)
-    print("A01 ordem B -> A antiga: B entregue; A drenada antes da leitura seguinte: OK")
+    assert response == bridge.exception_pdu(3, 11)
+    assert [request_of(f)[1:] for f in modem.sent] == [(4, 2)], modem.sent
+    assert port.rtu_session_reopens == 0 and port.remote_writer is modem
+    # Sem classe distinguível: nada enviado, nada entregue.
+    port._unit_backoff_until.pop(3, None)
+    port._rtu_stale[3] = {(f, 2 * q) for f in (3, 4) for q in range(1, 126)}
+    modem.sent.clear()
+    response = await port.transact(10, 3, READ_2)
+    assert response == bridge.exception_pdu(3, 11) and modem.sent == []
+    assert port.snapshot()["rtuBlockedWithoutProbe"] == 1
+    print("A01 classe ambígua: exceção não conclui; sem sonda distinguível nada é enviado: OK")
 
 
-async def a01_mute_unit_then_valid_response():
-    """Unit mudo: sondas falham sem derrubar a porta; quando volta, sonda casa e o dado é entregue."""
+async def a01_mute_unit_no_reopen_then_single_reopen():
     port, _reader, modem = make_port()
     for tid in (10, 11, 12, 13, 14):
         await expire(port, modem, tid=tid)
     snap = port.snapshot()
-    assert snap["rtuUnsyncedUnits"] == [3] and snap["rtuSyncFailures"] == 4, snap
-    stale = port._rtu_stale_byte_counts[3]
-    assert len(stale) == 5, stale  # 1 por timeout; sonda nunca repete byte count antigo
-    modem.script = [probe_answer(), (0.05, fc03_response(3, 0x0D0D, 0x0D0D))]
-    response = await port.transact(15, 3, READ_2)
-    assert response == bytes([3, 4, 0x0D, 0x0D, 0x0D, 0x0D]), response.hex()
-    assert port.remote_writer is modem and port.rtu_correlation_resets == 0
-    assert port.snapshot()["rtuUnsyncedUnits"] == []
-    print("A01 Unit mudo (5 timeouts) e depois resposta válida: sonda casa e dado entregue: OK")
+    assert snap["rtuProbeExpired"] == 4 and snap["rtuSessionReopens"] == 0, snap
+    assert port.remote_writer is modem, "Unit mudo não reabre a sessão"
+    modem.script = [answer_probe()]
+    assert await port.transact(15, 3, READ_2) == bridge.exception_pdu(3, 11)
+    assert port.rtu_session_reopens == 1
+    fresh = new_session(port)
+    fresh.script = [(0.05, fc03_response(3, 0x0D0D, 0x0D0D))]
+    assert await port.transact(16, 3, READ_2) == bytes([3, 4, 0x0D, 0x0D, 0x0D, 0x0D])
+    assert port.rtu_session_reopens == 1, "uma única reabertura por recuperação"
+    print("A01 Unit mudo 5x sem reabrir; recuperação com exatamente 1 reabertura: OK")
 
 
-async def a01_other_unit_not_probed_and_late_frame_discarded():
+async def a01_session_change_during_probe_does_not_close_new_modem():
+    port, old_reader, modem = make_port()
+    await expire(port, modem)
+    modem.script = [None]
+    task = asyncio.create_task(port.transact(17, 3, READ_2))
+    await asyncio.sleep(0.2)  # sonda enviada, aguardando resposta
+    fresh = new_session(port)  # modem reconectou durante a sonda
+    old_reader.feed_data(rtu(3, bytes([4, 2, 0x50, 0x50])))  # resposta da sonda na conexão velha
+    response = await task
+    assert response == bridge.exception_pdu(3, 11)
+    assert port.remote_writer is fresh, "modem recém-reconectado não pode ser fechado"
+    assert port.rtu_session_reopens == 0
+    port._unit_backoff_until.clear()
+    fresh.script = [(0.05, B)]
+    assert await port.transact(18, 3, READ_2) == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB])
+    print("A01 sessão trocada durante a sonda: resultado descartado, modem novo preservado: OK")
+
+
+async def a01_other_unit_not_blocked():
     port, _reader, modem = make_port()
     await expire(port, modem)
     modem.sent.clear()
     modem.script = [(0.05, A + fc03_response(4, 5, 6))]
-    assert await port.transact(16, 4, READ_2) == bytes([3, 4, 0, 5, 0, 6])
-    assert sent_quantities(modem) == [2], "outro Unit não passa por sonda"
+    assert await port.transact(19, 4, READ_2) == bytes([3, 4, 0, 5, 0, 6])
+    assert [request_of(f) for f in modem.sent] == [(4, 3, 2)], "outro Unit sem sonda"
     print("A01 outro Unit: sem sonda; A antiga descartada; resposta própria entregue: OK")
 
 
@@ -232,11 +276,10 @@ async def a01_link_never_quiet_resets_session():
 
     chatter()
     started = loop.time()
-    response = await port.transact(17, 3, READ_2)
+    response = await port.transact(20, 3, READ_2)
     assert loop.time() - started < port.rtu_drain_limit + 0.2, "drenagem passou do limite"
     assert response == bridge.exception_pdu(3, 11), response.hex()
-    assert port.remote_writer is None, "enlace que não silencia deve restabelecer a sessão"
-    assert port.rtu_correlation_resets == 1
+    assert port.remote_writer is None and port.rtu_correlation_resets == 1
     await asyncio.sleep(max(0.0, stop - loop.time()) + 0.1)
     print("A01 enlace que não silencia: sessão restabelecida dentro do limite, sem enviar: OK")
 
@@ -244,11 +287,13 @@ async def a01_link_never_quiet_resets_session():
 async def main():
     await a02_frame_from_other_unit_is_discarded()
     await a01_stale_buffer_discarded_before_send()
-    await a01_q01_r3_old_a_alone_in_window_is_discarded()
-    await a01_order_late_a_then_probe_then_b()
-    await a01_order_b_then_late_a()
-    await a01_mute_unit_then_valid_response()
-    await a01_other_unit_not_probed_and_late_frame_discarded()
+    await a01_r3_old_a_alone_in_window_not_delivered()
+    await a01_r4_late_a_after_probe_never_delivered()
+    await a01_r4_old_exception_does_not_conclude_probe()
+    await a01_ambiguous_class_fails_closed()
+    await a01_mute_unit_no_reopen_then_single_reopen()
+    await a01_session_change_during_probe_does_not_close_new_modem()
+    await a01_other_unit_not_blocked()
     await a01_link_never_quiet_resets_session()
 
 
