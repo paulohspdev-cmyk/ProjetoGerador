@@ -30,6 +30,9 @@ STATUS_FILE = Path(os.environ.get("RC_BRIDGE_STATUS_FILE", "/run/rc-geradores/br
 CONNECT_RATE_LIMIT = max(1, int(os.environ.get("RC_RAPID_CONNECT_RATE_LIMIT", "30")))
 REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER", "30")))
 REQUIRE_ALLOWLIST = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
+# RCG-07 Setor 4 (3) / I2: modems simultâneos em espera numa porta de admissão.
+ADMISSION_MAX_PEERS = bridge._env_int("RC_BRIDGE_ADMISSION_MAX_PEERS", 16, 1, 256)
+ADMISSION_READ_CYCLE = 10.0  # ciclo de "ainda em espera" (touch) do modem em admissão
 UNIT_BACKOFF_BASE = max(0.5, float(os.environ.get("RC_RAPID_UNIT_BACKOFF_BASE", "5")))
 UNIT_BACKOFF_MAX = max(
     UNIT_BACKOFF_BASE,
@@ -434,6 +437,9 @@ class ModemAdmissionPort:
         self._writers: set = set()
         self._peers: dict[int, dict] = {}
         self._attempts = defaultdict(deque)
+        self._attempts_pruned_at = 0.0
+        self.rejected_connections = 0
+        self.persistence_errors = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -452,15 +458,31 @@ class ModemAdmissionPort:
         return any(address in network for network in self.allowed_networks)
 
     def _rate_allowed(self, address, now: float) -> bool:
+        # I2/M03: tentativas expiram; origens sem tentativa na janela saem do mapa.
+        if now - self._attempts_pruned_at >= bridge.ATTEMPT_WINDOW_SECONDS:
+            bridge.prune_attempts(self._attempts, now)
+            self._attempts_pruned_at = now
         key = str(address)
         bucket = self._attempts[key]
-        cutoff = now - 60.0
+        cutoff = now - bridge.ATTEMPT_WINDOW_SECONDS
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= CONNECT_RATE_LIMIT:
             return False
         bucket.append(now)
         return True
+
+    def _persist(self, action, address, **kwargs) -> None:
+        """Persistência do peer é auditoria: falha é contada/logada e nunca derruba a conexão."""
+        try:
+            action(self.remote_port, str(address), **kwargs)
+        except Exception as exc:
+            self.persistence_errors += 1
+            if self.persistence_errors == 1 or self.persistence_errors % 100 == 0:
+                bridge.log(
+                    f"porta {self.remote_port}: falha ao registrar peer de admissão "
+                    f"({self.persistence_errors}x): {type(exc).__name__}: {exc}"
+                )
 
     async def start(self):
         self._closing = False
@@ -484,15 +506,12 @@ class ModemAdmissionPort:
             await asyncio.gather(*(bridge.close_writer(w) for w in writers), return_exceptions=True)
 
     async def _reject(self, writer, peer, reason: str):
+        # I2: fecha primeiro; o registro da rejeição não pode impedir o fechamento.
+        self.rejected_connections += 1
+        await bridge.close_writer(writer)
         address = self._peer_ip(peer)
         if address is not None:
-            traffic_store.record_bridge_peer(
-                self.remote_port,
-                str(address),
-                accepted=False,
-                reason=reason,
-            )
-        await bridge.close_writer(writer)
+            self._persist(traffic_store.record_bridge_peer, address, accepted=False, reason=reason)
 
     async def accept_remote(self, reader, writer):
         if self._closing:
@@ -508,38 +527,37 @@ class ModemAdmissionPort:
         if not self._rate_allowed(address, now_mono):
             await self._reject(writer, peer, "limite de conexões por minuto excedido")
             return
+        if len(self._writers) >= ADMISSION_MAX_PEERS:
+            await self._reject(writer, peer, f"limite de {ADMISSION_MAX_PEERS} modems em espera na porta")
+            return
 
         now_epoch = int(time.time())
         key = id(writer)
-        self._writers.add(writer)
-        self._peers[key] = {
-            "remoteIp": str(address),
-            "connectedAt": now_epoch,
-            "lastSeenAt": now_epoch,
-            "bytesRx": 0,
-        }
-        traffic_store.record_bridge_peer(
-            self.remote_port,
-            str(address),
-            accepted=True,
-            reason="admission_connected",
-        )
-
+        # I2/M03: registro e limpeza no MESMO try/finally, desde a entrada (sem resíduo).
         try:
+            self._writers.add(writer)
+            self._peers[key] = {
+                "remoteIp": str(address),
+                "connectedAt": now_epoch,
+                "lastSeenAt": now_epoch,
+                "bytesRx": 0,
+            }
+            self._persist(
+                traffic_store.record_bridge_peer, address,
+                accepted=True, reason="admission_connected",
+            )
             while True:
                 try:
-                    data = await asyncio.wait_for(reader.read(4096), timeout=10.0)
+                    data = await asyncio.wait_for(reader.read(4096), timeout=ADMISSION_READ_CYCLE)
                 except TimeoutError:
                     data = None
                 now_epoch = int(time.time())
                 current = self._peers.get(key)
                 if current is not None:
                     current["lastSeenAt"] = now_epoch
-                traffic_store.touch_bridge_peer(
-                    self.remote_port,
-                    str(address),
-                    reason="admission_waiting",
-                    now=now_epoch,
+                self._persist(
+                    traffic_store.touch_bridge_peer, address,
+                    reason="admission_waiting", now=now_epoch,
                 )
                 if data is None:
                     continue
@@ -566,6 +584,10 @@ class ModemAdmissionPort:
             "peers": peers,
             "peerAllowlistEnabled": bool(self.allowed_networks),
             "peerAllowlistSource": self.allowlist_source,
+            "rejectedConnections": self.rejected_connections,
+            "persistenceErrors": self.persistence_errors,
+            "trackedOrigins": len(self._attempts),
+            "maxWaitingPeers": ADMISSION_MAX_PEERS,
         }
 
 
@@ -581,6 +603,7 @@ class HardenedBridgePort(bridge.BridgePort):
         super().__init__(remote_port)
         self.allowed_networks, self.allowlist_source = _networks_for_port(remote_port)
         self._attempts = defaultdict(deque)
+        self._attempts_pruned_at = 0.0
         self.rejected_connections = 0
         self._unit_consecutive_timeouts: dict[int, int] = {}
         self._unit_backoff_until: dict[int, float] = {}
@@ -618,13 +641,10 @@ class HardenedBridgePort(bridge.BridgePort):
         if len(bucket) >= CONNECT_RATE_LIMIT:
             return False
         bucket.append(now)
-        if len(self._attempts) > 2048:
-            for old_key in list(self._attempts):
-                old_bucket = self._attempts[old_key]
-                while old_bucket and old_bucket[0] < cutoff:
-                    old_bucket.popleft()
-                if not old_bucket:
-                    self._attempts.pop(old_key, None)
+        # I2/M03: expiração por tempo (não só acima de 2048 origens).
+        if len(self._attempts) > 2048 or now - self._attempts_pruned_at >= bridge.ATTEMPT_WINDOW_SECONDS:
+            bridge.prune_attempts(self._attempts, now)
+            self._attempts_pruned_at = now
         return True
 
     def _active_peer_is_protected(self, incoming, now_epoch: int) -> bool:

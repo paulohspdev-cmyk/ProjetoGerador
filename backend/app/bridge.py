@@ -53,6 +53,23 @@ QUEUE_TIMEOUT = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, TIMEOUT)), 
 drain_stats = {"timeouts": 0}
 # H06 (Q01 rev.29): fila máxima por porta; o pedido além do limite não entra na fila.
 QUEUE_LIMIT = _env_int("RC_BRIDGE_QUEUE_LIMIT", 8, 1, 8)
+# RCG-07 Setor 4 (3) / I2: cliente Rapid local ocioso além deste prazo é desconectado.
+LOCAL_IDLE_TIMEOUT = float(_env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 300, 10, 3600))
+ATTEMPT_WINDOW_SECONDS = 60.0
+
+
+def prune_attempts(attempts, now: float, window: float = ATTEMPT_WINDOW_SECONDS) -> int:
+    """Expira tentativas fora da janela e remove origens sem tentativa recente (I2/M03)."""
+    cutoff = now - window
+    removed = 0
+    for key in list(attempts):
+        bucket = attempts[key]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if not bucket:
+            attempts.pop(key, None)
+            removed += 1
+    return removed
 
 
 class DrainTimeout(ConnectionError):
@@ -1601,11 +1618,15 @@ class BridgePort:
         self.local_writers.add(writer)
         try:
             while not reader.at_eof():
-                header = await reader.readexactly(7)
+                try:
+                    header = await asyncio.wait_for(reader.readexactly(7), LOCAL_IDLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    log(f"porta local {self.local_port}: cliente ocioso por {LOCAL_IDLE_TIMEOUT:g}s; desconectado")
+                    break
                 local_tid, proto, length, unit = struct.unpack(">HHHB", header)
                 if proto != 0 or length < 2 or length > 260:
                     raise ValueError(f"MBAP local inválido: proto={proto} length={length} unit={unit}")
-                pdu = await reader.readexactly(length - 1)
+                pdu = await asyncio.wait_for(reader.readexactly(length - 1), LOCAL_IDLE_TIMEOUT)
                 response_pdu = await self.transact(local_tid, unit, pdu)
                 writer.write(mbap(local_tid, unit, response_pdu))
                 await drain_with_deadline(writer, f"porta local {self.local_port} Rapid")
