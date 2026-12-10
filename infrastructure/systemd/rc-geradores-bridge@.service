@@ -5,8 +5,10 @@ Description=RC Geradores Reverse TCP Bridge (grupo de portas %i)
 # '15001-15020,15030'), RC_BRIDGE_STATUS_FILE, RC_BRIDGE_CONTROL (control.sock e
 # admissao; so uma instancia deve ter 1). Ver docs/technical/BRIDGE_SERVICE.md.
 # NAO e o modo padrao: a unit unica rc-geradores-bridge.service continua sendo a
-# instalada e habilitada. Uma instancia derruba a unit unica (mesmas portas).
-Conflicts=rc-geradores-bridge.service
+# instalada e habilitada. Sem Conflicts= de proposito: com ele, uma tentativa de
+# start pararia a unit unica de producao mesmo que a instancia fosse recusada
+# depois (Q01 FAB-0092 rev. 02). A pre-condicao abaixo recusa a instancia enquanto
+# a unit unica estiver ativa.
 # Falha fechada: sem o arquivo do grupo a instancia nao sobe (sem ele serviria
 # TODAS as portas e colidiria com as outras instancias). Assert nao reinicia em laco.
 AssertPathExists=/etc/rc-geradores/bridge-%i.env
@@ -32,10 +34,13 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 RuntimeDirectory=rc-geradores
 RuntimeDirectoryMode=0770
 RuntimeDirectoryPreserve=yes
-# Falha fechada enquanto o codigo nao suportar grupos de portas (Setor 6, E01):
-# sem isso cada instancia abriria todas as portas. ExecCondition pula a partida
-# (registrado no journal), sem estado de falha e sem laco de reinicio.
-ExecCondition=/usr/bin/grep -rqs RC_BRIDGE_PORT_GROUP /opt/rc-geradores/backend/app
+# Pre-condicao executavel (ops/bridge_instance_check.py): recusa codigo sem a
+# capacidade BRIDGE_PORT_GROUP_CONTRACT (atribuicao real, lida por AST), grupo
+# vazio/invalido, sobreposicao com outra instancia, mais de um RC_BRIDGE_CONTROL=1
+# e unit unica ativa. Recusa = ExecCondition pula a partida (motivo no journal),
+# sem estado de falha e sem laco de reinicio. O runtime (E01) tambem deve recusar
+# grupo vazio/invalido antes de abrir qualquer listener quando RC_BRIDGE_INSTANCE existir.
+ExecCondition=/opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_instance_check.py %i
 # Identidade e status da instancia fixados aqui: EnvironmentFile= sobrepoe
 # Environment=, entao um RC_BRIDGE_STATUS_FILE global faria as instancias
 # disputarem o mesmo arquivo. `env` executa o python (continua o processo main).

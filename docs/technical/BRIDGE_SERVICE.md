@@ -87,22 +87,43 @@ O teste bloqueia `WatchdogSec` ou `Type=notify` sem `sd_notify` no codigo. Sem i
 
 A identidade fica no `ExecStart` (via `env`) porque `EnvironmentFile=` sobrepoe `Environment=`. Um `RC_BRIDGE_STATUS_FILE` em `/etc/rc-geradores.env` faria todas as instancias escreverem no mesmo arquivo.
 
-### Falha fechada
+### Falha fechada (pre-condicao executavel)
 
-- Sem `/etc/rc-geradores/bridge-%i.env`: `AssertPathExists` recusa a partida. Nao entra em laco de reinicio.
-- Codigo sem suporte a `RC_BRIDGE_PORT_GROUP`: `ExecCondition` pula a partida. Sem isso, cada instancia abriria todas as portas.
-- `Conflicts=rc-geradores-bridge.service`: iniciar uma instancia para a unit unica. As duas nunca disputam as mesmas portas por iniciativa da instancia.
-  - O inverso nao e automatico: o systemd nao aceita `Conflicts=` com curinga. Iniciar a unit unica com instancias ativas faz as portas ja ocupadas falharem isoladamente. Por isso a migracao segue o roteiro abaixo.
-- O teste exige que o template tenha as mesmas diretivas de restart, limite, usuario e hardening da unit unica.
+O `ExecCondition` roda `ops/bridge_instance_check.py %i` antes de qualquer listener. Recusa, e o systemd pula a partida com o motivo no journal, sem estado de falha e sem laco de reinicio, quando:
 
-### Migracao (quando autorizada, em janela)
+- o codigo instalado nao declara `BRIDGE_PORT_GROUP_CONTRACT = <int >= 1>`. E uma atribuicao real de modulo em `backend/app`, lida por AST: comentario ou texto nao contam;
+- `RC_BRIDGE_PORT_GROUP` esta vazio ou invalido: faixa invertida, porta fora de 1-65535 ou portas repetidas;
+- o grupo se sobrepoe ao de outra instancia (`/etc/rc-geradores/bridge-*.env`). Arquivo ilegivel tambem recusa;
+- outra instancia ja tem `RC_BRIDGE_CONTROL=1`;
+- a unit unica `rc-geradores-bridge.service` esta ativa, ou o `systemctl` nao responde.
 
-1. Criar `/etc/rc-geradores/bridge-<grupo>.env` para cada grupo:
+Outras protecoes:
+
+- Sem `/etc/rc-geradores/bridge-%i.env`, o `AssertPathExists` recusa a partida.
+- Os arquivos de grupo ficam em `0640 root:rcgeradores`: o verificador roda como `rcgeradores`.
+- **Sem `Conflicts=`.** Com ele, uma tentativa de `start` pararia a unit unica de producao na mesma transacao, mesmo que a instancia fosse recusada depois. Q01, revisao 02.
+- Contrato para o runtime (E01): com `RC_BRIDGE_INSTANCE` definido, recusar grupo vazio ou invalido antes de abrir qualquer listener, como defesa em profundidade.
+- O teste exige o template, executa o verificador nos casos de recusa e de aceite, e impede divergencia de restart, limite, usuario e hardening com a unit unica.
+
+### Migracao (quando autorizada, em janela; nao medida em systemd real)
+
+1. Criar `/etc/rc-geradores/bridge-<grupo>.env` (`0640 root:rcgeradores`):
    - faixas sem sobreposicao, cobrindo todas as portas;
    - exatamente um arquivo com `RC_BRIDGE_CONTROL=1`.
-2. Seguir a verificacao do runbook (`docs/technical/BRIDGE_RUNBOOK.md`) para cada grupo.
-3. `systemctl disable rc-geradores-bridge.service`
-4. `systemctl enable --now rc-geradores-bridge@<grupo>.service` para cada grupo. A primeira instancia para a unit unica.
-5. Rollback: `systemctl disable --now 'rc-geradores-bridge@*'` e `systemctl enable --now rc-geradores-bridge.service`.
+2. Conferir os arquivos com o verificador, sem subir nada. O resultado esperado e a recusa "unit unica ativa": isso prova que o resto passou.
+
+   ```sh
+   sudo -u rcgeradores env $(cat /etc/rc-geradores/bridge-<grupo>.env) \
+     /opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_instance_check.py <grupo>
+   ```
+
+3. `systemctl disable --now rc-geradores-bridge.service`. A partir daqui as portas ficam fechadas.
+4. `systemctl enable --now rc-geradores-bridge@<grupo>.service` para cada grupo. Depois, as verificacoes do runbook (`docs/technical/BRIDGE_RUNBOOK.md`) por instancia.
+5. Rollback:
+
+   ```sh
+   systemctl disable --now 'rc-geradores-bridge@*'
+   systemctl enable --now rc-geradores-bridge.service
+   ```
 
 Pendente para a migracao: `ops/deploy_release_v2.sh` e `ops/vm-smoke.sh` ainda tratam so a unit unica (`SWAP_SERVICES`). Quando o codigo do Setor 6 existir, entram em PR proprio, junto com o restart das instancias ativas.

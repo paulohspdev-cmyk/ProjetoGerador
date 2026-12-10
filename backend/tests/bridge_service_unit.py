@@ -108,31 +108,103 @@ def check_bridge_unit(unit: dict[str, dict[str, list[str]]]) -> None:
 single = parse_unit(UNIT.read_text(encoding="utf-8"))
 check_bridge_unit(single)
 
-# Setor 6: template multi-instancia (RCG-07 FAB-0091). Mesmas garantias da unit
-# unica + falha fechada: sem arquivo do grupo, sem suporte no codigo ou com
-# identidade sobreposta por EnvironmentFile, nenhuma instancia abre portas.
-if TEMPLATE.exists():
-    template = parse_unit(TEMPLATE.read_text(encoding="utf-8"))
-    check_bridge_unit(template)
-    tu, ts = template["Unit"], template["Service"]
-    assert "rc-geradores-bridge.service" in words(tu, "Conflicts"), "instancia e unit unica nas mesmas portas"
-    assert "/etc/rc-geradores/bridge-%i.env" in tu.get("AssertPathExists", []), "instancia sem arquivo de grupo serviria todas as portas"
-    assert "/etc/rc-geradores/bridge-%i.env" in ts.get("EnvironmentFile", []), "arquivo do grupo deve ser obrigatorio"
-    assert "-/etc/rc-geradores/bridge-%i.env" not in ts.get("EnvironmentFile", [])
-    exec_start = last(ts, "ExecStart")
-    # EnvironmentFile= sobrepoe Environment=: identidade fixada no ExecStart.
-    assert "RC_BRIDGE_INSTANCE=%i" in exec_start and "RC_BRIDGE_STATUS_FILE=/run/rc-geradores/bridge-%i-status.json" in exec_start, (
-        "identidade/status da instancia fora do ExecStart: um EnvironmentFile global faria as instancias colidirem"
-    )
-    if not app_code_mentions(r"RC_BRIDGE_PORT_GROUP"):
-        assert any("RC_BRIDGE_PORT_GROUP" in v for v in ts.get("ExecCondition", [])), (
-            "template ativavel sem suporte a grupo de portas no codigo: cada instancia abriria todas as portas"
-        )
-    assert "DefaultInstance" not in template.get("Install", {}), "enable sem instancia explicita nao pode criar grupo"
-    # As duas units nao podem divergir no que importa.
-    for key in ("Type", "User", "Group", "Restart", "RestartSec", "RestartSteps", "RestartMaxDelaySec",
-                "TimeoutStopSec", "LimitNOFILE", "WatchdogSec", "NotifyAccess", "CapabilityBoundingSet",
-                "ReadWritePaths", "RestrictAddressFamilies", "ProtectSystem", "NoNewPrivileges", "UMask"):
-        assert last(ts, key) == last(single["Service"], key), f"template diverge da unit unica em {key}"
+# Setor 6: template multi-instancia (RCG-07 FAB-0091). Obrigatorio e com as mesmas
+# garantias da unit unica. Falha fechada por pre-condicao EXECUTAVEL (Q01 rev. 02):
+# grupo vazio/invalido, codigo sem capacidade, sobreposicao e unit unica ativa
+# recusam a instancia; nada de grep textual nem Conflicts= que pare a producao.
+assert TEMPLATE.exists(), "template rc-geradores-bridge@.service ausente"
+template = parse_unit(TEMPLATE.read_text(encoding="utf-8"))
+check_bridge_unit(template)
+tu, ts = template["Unit"], template["Service"]
+assert "rc-geradores-bridge.service" not in words(tu, "Conflicts"), (
+    "Conflicts= pararia a unit unica de producao mesmo com a instancia recusada"
+)
+assert "/etc/rc-geradores/bridge-%i.env" in tu.get("AssertPathExists", []), "instancia sem arquivo de grupo"
+assert "/etc/rc-geradores/bridge-%i.env" in ts.get("EnvironmentFile", []), "arquivo do grupo deve ser obrigatorio"
+assert "-/etc/rc-geradores/bridge-%i.env" not in ts.get("EnvironmentFile", [])
+conditions = ts.get("ExecCondition", [])
+assert len(conditions) == 1, "uma unica pre-condicao executavel"
+condition = conditions[0].split()
+assert condition[0].endswith("/python") and condition[1] == "/opt/rc-geradores/ops/bridge_instance_check.py" and condition[2:] == ["%i"], (
+    f"ExecCondition deve rodar o verificador de instancia: {conditions[0]}"
+)
+assert not any("grep" in c for c in conditions), "grep textual aceita comentario como prova de suporte"
+exec_start = last(ts, "ExecStart")
+# EnvironmentFile= sobrepoe Environment=: identidade fixada no ExecStart.
+assert "RC_BRIDGE_INSTANCE=%i" in exec_start and "RC_BRIDGE_STATUS_FILE=/run/rc-geradores/bridge-%i-status.json" in exec_start, (
+    "identidade/status da instancia fora do ExecStart: um EnvironmentFile global faria as instancias colidirem"
+)
+assert "DefaultInstance" not in template.get("Install", {}), "enable sem instancia explicita nao pode criar grupo"
+for key in ("Type", "User", "Group", "Restart", "RestartSec", "RestartSteps", "RestartMaxDelaySec",
+            "TimeoutStopSec", "LimitNOFILE", "WatchdogSec", "NotifyAccess", "CapabilityBoundingSet",
+            "ReadWritePaths", "RestrictAddressFamilies", "ProtectSystem", "NoNewPrivileges", "UMask"):
+    assert last(ts, key) == last(single["Service"], key), f"template diverge da unit unica em {key}"
+
+# Comportamento do verificador (executado de verdade).
+import subprocess
+import sys
+import tempfile
+
+CHECKER = ROOT / "ops" / "bridge_instance_check.py"
+assert CHECKER.exists()
+with tempfile.TemporaryDirectory(prefix="rc-instance-") as tmp:
+    base = Path(tmp)
+    app_ok, app_comment, app_none = base / "app_ok", base / "app_comment", base / "app_none"
+    for d in (app_ok, app_comment, app_none):
+        d.mkdir()
+    (app_ok / "bridge_runtime.py").write_text("BRIDGE_PORT_GROUP_CONTRACT = 1\n", encoding="utf-8")
+    (app_comment / "bridge_runtime.py").write_text(
+        "# BRIDGE_PORT_GROUP_CONTRACT = 1 RC_BRIDGE_PORT_GROUP\nX = 'BRIDGE_PORT_GROUP_CONTRACT = 1'\n", encoding="utf-8")
+    (app_none / "bridge_runtime.py").write_text("BRIDGE_PORT_GROUP_CONTRACT = 0\n", encoding="utf-8")
+    env_dir = base / "etc"
+    env_dir.mkdir()
+    fake = base / "fake_systemctl.py"
+    fake.write_text("import sys\nsys.exit(0 if __import__('os').environ.get('FAKE_SINGLE_ACTIVE') == '1' else 3)\n", encoding="utf-8")
+    systemctl = f'"{sys.executable}" "{fake}"'
+
+    def instance(name, group, app=app_ok, control="0", single_active=False, others=None):
+        for f in env_dir.glob("*.env"):
+            f.unlink()
+        for other, (other_group, other_control) in (others or {}).items():
+            (env_dir / f"bridge-{other}.env").write_text(
+                f"RC_BRIDGE_PORT_GROUP={other_group}\nRC_BRIDGE_CONTROL={other_control}\n", encoding="utf-8")
+        env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("RC_BRIDGE_")}
+        if group is not None:
+            env["RC_BRIDGE_PORT_GROUP"] = group
+        env["RC_BRIDGE_CONTROL"] = control
+        env["FAKE_SINGLE_ACTIVE"] = "1" if single_active else "0"
+        result = subprocess.run([sys.executable, str(CHECKER), name, "--app", str(app), "--env-dir", str(env_dir),
+                                 "--systemctl", systemctl], capture_output=True, text=True, env=env)
+        return result.returncode, result.stdout + result.stderr
+
+    rc, out = instance("a", "15001-15010,15030")
+    assert rc == 0 and "11 porta(s)" in out, out
+    refusals = {
+        "grupo ausente": (dict(group=None), "vazio"),
+        "grupo vazio": (dict(group="  "), "vazio"),
+        "texto": (dict(group="abc"), "invalido"),
+        "faixa invertida": (dict(group="15020-15001"), "faixa invalida"),
+        "porta 0": (dict(group="0"), "faixa invalida"),
+        "porta > 65535": (dict(group="70000"), "faixa invalida"),
+        "repetida": (dict(group="15001-15005,15003"), "repetidas"),
+        "capacidade em comentario/texto": (dict(group="15001", app=app_comment), "sem BRIDGE_PORT_GROUP_CONTRACT"),
+        "capacidade 0": (dict(group="15001", app=app_none), "sem BRIDGE_PORT_GROUP_CONTRACT"),
+        "sobreposicao": (dict(group="15001-15010", others={"b": ("15010-15020", "0")}), "sobreposto"),
+        "grupo vazio em outra": (dict(group="15001", others={"b": ("", "0")}), "instancia b"),
+        "dois controles": (dict(group="15001", control="1", others={"b": ("15002", "1")}), "RC_BRIDGE_CONTROL=1"),
+        "unit unica ativa": (dict(group="15001", single_active=True), "ativa"),
+        "nome invalido": (dict(group="15001"), "nome de instancia"),
+    }
+    for label, (kwargs, expected) in refusals.items():
+        name = "../x" if label == "nome invalido" else "a"
+        rc, out = instance(name, **kwargs)
+        assert rc == 1 and expected in out, f"{label}: rc={rc} {out}"
+    rc, out = instance("a", "15001", others={"b": ("15002-15003", "1")})
+    assert rc == 0, out
+    # systemctl indisponivel = recusa (falha fechada)
+    result = subprocess.run([sys.executable, str(CHECKER), "a", "--app", str(app_ok), "--env-dir", str(env_dir),
+                             "--systemctl", str(base / "nao-existe")], capture_output=True, text=True,
+                            env={**__import__("os").environ, "RC_BRIDGE_PORT_GROUP": "15001"})
+    assert result.returncode == 1 and "nao foi possivel consultar" in result.stderr, result
 
 print("RC Geradores bridge systemd unit: OK")
