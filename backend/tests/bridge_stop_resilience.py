@@ -285,3 +285,12 @@ _i2 = _ka_subprocess.run(
 )
 assert _i2.returncode == 0, _i2.stdout
 print("Admissão sem resíduo e _attempts com expiração (RCG-07 Setor 4.3): OK")
+
+# RCG-07 Setor 4 (4) / H08: SQLite e status fora do event loop (processo separado).
+_h08 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_persistence_off_loop.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _h08.returncode == 0, _h08.stdout
+print("SQLite e status fora do event loop (RCG-07 Setor 4.4 / H08): OK")

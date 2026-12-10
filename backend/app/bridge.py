@@ -20,6 +20,9 @@ import math
 import os
 import socket
 import struct
+import threading
+from collections import OrderedDict, deque
+from concurrent.futures import Future
 import time
 from pathlib import Path
 
@@ -61,6 +64,117 @@ QUEUE_LIMIT = _env_int("RC_BRIDGE_QUEUE_LIMIT", 8, 1, 8)
 # H07 (Q01 rev.32): o Rapid consulta a cada 0,2-5 s; 30 s ocioso é seguro e é o máximo.
 LOCAL_IDLE_TIMEOUT = float(_env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 30, 5, 30))
 ATTEMPT_WINDOW_SECONDS = 60.0
+
+
+class PersistenceQueueFull(RuntimeError):
+    """Fila de prioridade (comando/auditoria) cheia: o chamador é avisado, nunca perda silenciosa."""
+
+
+class PersistenceWorker:
+    """RCG-07 Setor 4 (4) / N01-M04-I3 (H08): SQLite e arquivos FORA do event loop.
+
+    Uma thread dedicada consome duas filas limitadas:
+    - prioridade (comando/auditoria): FIFO, nunca descartada; cheia -> PersistenceQueueFull
+      para o chamador (sem perda silenciosa); o resultado volta por Future;
+    - observações (peer de modem: registro/touch/rejeição): coalescidas por chave (a mais
+      recente vence); cheia -> descarte contado. A prioridade sempre passa na frente.
+    O event loop só enfileira (O(1)); banco travado por 3 s ou 15 s não para as portas.
+    """
+
+    def __init__(self, priority_limit: int = 1024, observation_limit: int = 2048):
+        self.priority_limit = int(priority_limit)
+        self.observation_limit = int(observation_limit)
+        self._cond = threading.Condition()
+        self._priority: deque = deque()
+        self._observations: OrderedDict = OrderedDict()
+        self._thread = None
+        self.stats = {
+            "processed": 0, "errors": 0, "coalesced": 0, "droppedObservations": 0,
+            "priorityRejected": 0, "lastError": None, "lastErrorAt": None,
+        }
+
+    def _ensure_thread(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run, name="bridge-persistence", daemon=True)
+            self._thread.start()
+
+    def submit_priority(self, fn, *args, **kwargs) -> Future:
+        future: Future = Future()
+        with self._cond:
+            if len(self._priority) >= self.priority_limit:
+                self.stats["priorityRejected"] += 1
+                raise PersistenceQueueFull(
+                    f"fila de persistência de comando/auditoria cheia ({self.priority_limit})"
+                )
+            self._priority.append((fn, args, kwargs, future, time.monotonic()))
+            self._ensure_thread()
+            self._cond.notify()
+        return future
+
+    def submit_observation(self, key, fn, *args, on_error=None, **kwargs) -> bool:
+        with self._cond:
+            if key in self._observations:
+                self.stats["coalesced"] += 1
+                self._observations[key] = (fn, args, kwargs, on_error, self._observations[key][4])
+                return True
+            if len(self._observations) >= self.observation_limit:
+                self.stats["droppedObservations"] += 1
+                return False
+            self._observations[key] = (fn, args, kwargs, on_error, time.monotonic())
+            self._ensure_thread()
+            self._cond.notify()
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._priority and not self._observations:
+                    self._cond.wait()
+                if self._priority:
+                    fn, args, kwargs, future, _at = self._priority.popleft()
+                    on_error = None
+                else:
+                    _key, (fn, args, kwargs, on_error, _at) = self._observations.popitem(last=False)
+                    future = None
+            if future is not None and not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - registrado e devolvido ao chamador
+                self.stats["errors"] += 1
+                self.stats["lastError"] = f"{type(exc).__name__}: {exc}"
+                self.stats["lastErrorAt"] = int(time.time())
+                if future is not None:
+                    future.set_exception(exc)
+                elif on_error is not None:
+                    try:
+                        on_error(exc)
+                    except Exception:
+                        pass
+                continue
+            self.stats["processed"] += 1
+            if future is not None:
+                future.set_result(result)
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            oldest = [item[4] for item in self._priority] + [item[4] for item in self._observations.values()]
+            return {
+                **self.stats,
+                "priorityQueued": len(self._priority),
+                "observationsQueued": len(self._observations),
+                "priorityLimit": self.priority_limit,
+                "observationLimit": self.observation_limit,
+                "oldestQueuedMs": int((time.monotonic() - min(oldest)) * 1000) if oldest else 0,
+            }
+
+
+persistence = PersistenceWorker()
+
+
+async def persist_priority(fn, *args, **kwargs):
+    """Executa ``fn`` na thread de persistência, na fila de prioridade, e devolve o resultado."""
+    return await asyncio.wrap_future(persistence.submit_priority(fn, *args, **kwargs))
 
 
 def prune_attempts(attempts, now: float, window: float = ATTEMPT_WINDOW_SECONDS) -> int:
@@ -707,7 +821,10 @@ def _record_command_outcome(generator_id: str, action: str, state: str, written:
         _save_command_outcomes()
         return True
     outcomes.pop(key, None)
-    _save_command_outcomes()  # se falhar, o "sent" persistido bloqueia (conservador)
+    if not _save_command_outcomes():
+        # O "sent" reservado antes do envio continua no diário: reenvio segue bloqueado.
+        log(f"ALERTA: desfecho {state} de {generator_id} não gravado no diário; reenvio bloqueado")
+        return True
     return False
 
 
@@ -2288,10 +2405,12 @@ async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, 
             state = "expired" if isinstance(exc, CommandRequestExpired) else "rejected"
             error = str(exc)
         blocked = _record_command_outcome(generator_id, action, state, written, identity)
-        try:
-            db.add_event(generator_id, "ERROR", f"Controle remoto {action.upper()} [{state}]: {error}")
-        except Exception:
-            pass
+        try:  # Setor 4.4: fora do loop, fila de prioridade; falha só é informada (B3)
+            await persist_priority(
+                db.add_event, generator_id, "ERROR", f"Controle remoto {action.upper()} [{state}]: {error}"
+            )
+        except Exception as persist_exc:  # nome próprio: não apagar o "exc" externo
+            log(f"ALERTA: controle {action}: estado {state} mantido; evento não gravado: {persist_exc}")
         log(f"controle privilegiado {state}: {exc}")
         return {**base, "ok": False, "accepted": False, "error": error, "state": state,
                 "stages": stages, "written": written, "resendBlocked": blocked}
@@ -2311,7 +2430,10 @@ async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, 
     # Daqui em diante NADA muda o estado: falhas de persistência só são informadas.
     response["resendBlocked"] = _record_command_outcome(generator_id, action, state, written, identity)
     try:
-        db.add_event(
+        # Setor 4.4: fora do loop, na fila de prioridade. Fila cheia ou banco falhando DEPOIS do
+        # envio nunca trocam o desfecho (B3): só eventPersisted=false + ALERTA.
+        await persist_priority(
+            db.add_event,
             generator_id,
             "INFO" if state == "confirmed" else "ERROR",
             f"Controle remoto {controller_label} {action.upper()} [{state}]: "
@@ -2320,7 +2442,7 @@ async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, 
         response["eventPersisted"] = True
     except Exception as exc:
         response["eventPersisted"] = False
-        log(f"controle {action}: estado {state} mantido; falha ao gravar evento: {exc}")
+        log(f"ALERTA: controle {action}: estado {state} mantido; falha ao gravar evento: {exc}")
     log(
         f"controle {controller_label} {action}: gerador={generator.get('tag')} "
         f"unit={unit} estado={state} retorno={result.get('return_value')}"
@@ -2348,18 +2470,20 @@ async def handle_control(reader, writer):
         if executor == "ig200_privileged":
             if not ENABLE_IG200_CONTROL:
                 raise PermissionError("controle IG200 desabilitado")
-            generator, port, unit = resolve_ig200(int(req.get("device") or 0))
+            generator, port, unit = await asyncio.to_thread(resolve_ig200, int(req.get("device") or 0))
         elif executor == "comap_privileged":
             if not ENABLE_IG4_PROD_CONTROL:
                 raise PermissionError("controle IG4 de produção desabilitado")
-            generator, port, unit = resolve_ig4_prod(
+            generator, port, unit = await asyncio.to_thread(
+                resolve_ig4_prod,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
         elif executor == "ignt_basebox_privileged":
             if not ENABLE_IGNT_BASEBOX_CONTROL:
                 raise PermissionError("controle InteliGen NT BaseBox desabilitado")
-            generator = resolve_ignt_basebox_control(
+            generator = await asyncio.to_thread(
+                resolve_ignt_basebox_control,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
@@ -2368,7 +2492,8 @@ async def handle_control(reader, writer):
         elif executor == "il4_amf25_privileged":
             if not ENABLE_IL4_AMF25_CONTROL:
                 raise PermissionError("controle InteliLite 4 AMF25 desabilitado")
-            generator = resolve_il4_amf25_control(
+            generator = await asyncio.to_thread(
+                resolve_il4_amf25_control,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
@@ -2377,7 +2502,8 @@ async def handle_control(reader, writer):
         elif executor == "icnt_privileged":
             if not ENABLE_ICNT_CONTROL:
                 raise PermissionError("controle InteliCompact NT desabilitado")
-            generator = resolve_icnt_control(
+            generator = await asyncio.to_thread(
+                resolve_icnt_control,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
@@ -2416,7 +2542,10 @@ async def handle_control(reader, writer):
             log(f"ALERTA: {exc}")
         if generator:
             try:
-                db.add_event(generator["id"], "ERROR", f"Controle remoto {action.upper()} [rejected]: {exc}")
+                await persist_priority(
+                    db.add_event, generator["id"], "ERROR",
+                    f"Controle remoto {action.upper()} [rejected]: {exc}",
+                )
             except Exception:
                 pass
         log(f"controle privilegiado recusado: {exc}")
