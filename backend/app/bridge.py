@@ -377,6 +377,24 @@ async def _il4_read_rpm(reader, writer, tid: int, unit: int) -> tuple[int, int]:
     return rpm, tid
 
 
+# RCG-06 A03: BaseBox e InteliLite 4 falam direto com a controladora (fora do
+# BridgePort), então não passavam pela trava por Unit de execute_privileged_command.
+# Dois comandos simultâneos liam o mesmo RPM e escreviam o comando duas vezes.
+_direct_command_locks: dict[str, asyncio.Lock] = {}
+
+
+async def run_exclusive_direct_command(generator: dict, command, action: str) -> dict:
+    """Executa um comando direto com no máximo um comando em curso por gerador."""
+    key = str(generator.get("id") or generator.get("tag") or "")
+    if not key:
+        raise PermissionError("gerador sem identidade para trava de comando")
+    lock = _direct_command_locks.setdefault(key, asyncio.Lock())
+    if lock.locked():
+        raise PermissionError("comando já em andamento para esta controladora")
+    async with lock:
+        return await command(generator, action)
+
+
 async def il4_amf25_command(generator: dict, action: str) -> dict:
     if action not in il4_amf25.ACTIONS:
         raise ValueError("ação InteliLite 4 AMF25 inválida")
@@ -480,7 +498,10 @@ async def il4_amf25_command(generator: dict, action: str) -> dict:
             await asyncio.sleep(0.5)
             try:
                 rpm_after, tid = await _il4_read_rpm(reader, writer, tid, unit)
+            except ConnectionError:
+                break  # fluxo MBAP perdido: feedback não pode mais ser lido nesta sessão
             except Exception:
+                tid += 1  # RCG-06 M02: nunca reusar o tid de uma leitura que expirou
                 continue
             if action == "start":
                 feedback_confirmed = rpm_after > 100
@@ -520,16 +541,34 @@ def _ignt_access_pdu(code: str) -> bytes:
     ) + payload
 
 
-async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int) -> bytes:
-    header = await asyncio.wait_for(reader.readexactly(7), timeout=4.0)
-    tid, proto, length, unit = struct.unpack(">HHHB", header)
-    if tid != expected_tid or proto != 0 or unit != expected_unit:
-        raise ValueError(
-            f"MBAP BaseBox inválido tid={tid} proto={proto} unit={unit}"
-        )
-    if length < 2 or length > 260:
-        raise ValueError(f"MBAP BaseBox length inválido: {length}")
-    return await asyncio.wait_for(reader.readexactly(length - 1), timeout=4.0)
+async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int, timeout: float = 4.0) -> bytes:
+    """Lê a resposta MBAP do tid esperado consumindo sempre o frame inteiro (RCG-06 M02).
+
+    Resposta atrasada de uma requisição anterior (outro tid/unit) é lida até o fim e
+    descartada, mantendo o fluxo alinhado. Frame com cabeçalho impossível ou cortado
+    no meio não tem como ser realinhado: vira ConnectionError (sessão deve ser refeita).
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError()
+        header = await asyncio.wait_for(reader.readexactly(7), timeout=remaining)
+        tid, proto, length, unit = struct.unpack(">HHHB", header)
+        if proto != 0 or length < 2 or length > 260:
+            raise ConnectionError(
+                f"MBAP BaseBox fora de sincronia proto={proto} length={length}; sessão descartada"
+            )
+        try:
+            pdu = await asyncio.wait_for(
+                reader.readexactly(length - 1), timeout=max(0.5, deadline - loop.time())
+            )
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+            raise ConnectionError("MBAP BaseBox cortado no meio do frame; sessão descartada") from exc
+        if tid == expected_tid and unit == expected_unit:
+            return pdu
+        log(f"MBAP BaseBox: resposta atrasada descartada tid={tid} unit={unit} (esperado tid={expected_tid})")
 
 
 async def _ignt_tcp_request(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
@@ -683,7 +722,10 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
             await asyncio.sleep(0.5)
             try:
                 last_state, tid = await _ignt_snapshot(reader, writer, tid, unit)
+            except ConnectionError:
+                break  # fluxo MBAP perdido: feedback não pode mais ser lido nesta sessão
             except Exception:
+                tid += 4  # RCG-06 M02: pula os tids que o snapshot pode ter consumido
                 continue
             if action == "start":
                 feedback_confirmed = bool(
@@ -1436,10 +1478,10 @@ async def handle_control(reader, writer):
             result = await port_bridge.execute_privileged_command(executor, unit, action)
             controller_label = "IG4"
         elif executor == "ignt_basebox_privileged":
-            result = await ignt_basebox_command(generator, action)
+            result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
             controller_label = "IG-NT BaseBox"
         elif executor == "il4_amf25_privileged":
-            result = await il4_amf25_command(generator, action)
+            result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
             controller_label = "InteliLite 4 AMF25"
         else:
             result = await port_bridge.execute_privileged_command(executor, unit, action)
