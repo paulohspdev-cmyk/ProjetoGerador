@@ -111,8 +111,24 @@ async def stop_long_contract_answers_before_web_limit():
     assert match, "timeout do POST de comando não encontrado em frontend/src/lib/api.ts"
     frontend_ms = int(match.group(1).replace("_", ""))
     transport_margin = 3.0
-    worst_api = control.COMMAND_CONNECT_SECONDS + 0.75 + control.COMMAND_RESPONSE_BUDGET_SECONDS
+    worst_api = control.COMMAND_CONNECT_SECONDS + 0.75 + control.COMMAND_RESPONSE_BUDGET_MAX_SECONDS
     assert worst_api + transport_margin < frontend_ms / 1000, (worst_api, frontend_ms)
+
+    # Clamp (Q01 R2): override de ambiente nunca passa do teto; só reduz.
+    budget = control._command_response_budget
+    for raw, expected in (("60", 35.0), ("1e9", 35.0), ("inf", 35.0), ("nan", 35.0), ("abc", 35.0),
+                          (None, 35.0), ("", 35.0), ("20", 20.0), ("1", 5.0), ("-3", 5.0)):
+        assert budget(raw) == expected, (raw, budget(raw))
+    import importlib
+    import os
+    os.environ["RC_COMMAND_RESPONSE_BUDGET_SECONDS"] = "60"
+    try:
+        reloaded = importlib.reload(control)
+        assert reloaded.COMMAND_RESPONSE_BUDGET_SECONDS == 35.0, reloaded.COMMAND_RESPONSE_BUDGET_SECONDS
+    finally:
+        del os.environ["RC_COMMAND_RESPONSE_BUDGET_SECONDS"]
+        importlib.reload(control)
+    print("A04 RC_COMMAND_RESPONSE_BUDGET_SECONDS=60 limitado a 35 s (teto rígido): OK")
 
     seen = {}
 
@@ -121,13 +137,14 @@ async def stop_long_contract_answers_before_web_limit():
         raise control.CommandPendingError("Comando enviado à bridge; confirmação não recebida")
 
     generator = {"id": "gen-a04b", "tag": "GMG-A04B", "rapid_device_num": 205}
-    contract = {"executor": "ig200_privileged", "timeoutSeconds": 35}  # STOP IG4 de 35 s
-    with patch.object(control, "command_contract", return_value=({}, contract)), patch.object(
-        control, "_send_socket_command", pending_socket
-    ):
-        result = await control.send_homologated_command(generator, "stop")
-    assert seen["timeout"] == control.COMMAND_RESPONSE_BUDGET_SECONDS, seen
-    assert result["state"] == "in_progress"
+    for contract_seconds in (30, 35):  # STOP IG4 de 30 e 35 s (ig4_prod.py)
+        contract = {"executor": "ig200_privileged", "timeoutSeconds": contract_seconds}
+        with patch.object(control, "command_contract", return_value=({}, contract)), patch.object(
+            control, "_send_socket_command", pending_socket
+        ):
+            result = await control.send_homologated_command(generator, "stop")
+        assert seen["timeout"] == 35.0, (contract_seconds, seen)
+        assert result["state"] == "in_progress"
 
     # Tempo real: bridge silenciosa, orçamento curto -> "em andamento" dentro do orçamento.
     with patch.object(control, "COMMAND_RESPONSE_BUDGET_SECONDS", 0.3), patch.object(

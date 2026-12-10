@@ -118,8 +118,24 @@ COMMAND_PIPELINE_MARGIN_SECONDS = 15.0
 # responde "em andamento" e a bridge conclui o comando (sem cancelar) e registra o evento.
 # Pior caso total: conexão (3 s) + pausa BaseBox (0,75 s) + orçamento.
 COMMAND_CONNECT_SECONDS = 3.0
-COMMAND_RESPONSE_BUDGET_SECONDS = max(
-    5.0, float(os.environ.get("RC_COMMAND_RESPONSE_BUDGET_SECONDS", "35"))
+# Teto rígido (revisão Q01 R2): 45 s do POST no frontend - 3 s de transporte - 3 s de conexão
+# - 0,75 s de pausa BaseBox = 38,25 s; fixado em 35 s. O ambiente só pode REDUZIR a espera.
+COMMAND_RESPONSE_BUDGET_MAX_SECONDS = 35.0
+COMMAND_RESPONSE_BUDGET_MIN_SECONDS = 5.0
+
+
+def _command_response_budget(raw: str | None) -> float:
+    try:
+        value = float(raw) if raw not in (None, "") else COMMAND_RESPONSE_BUDGET_MAX_SECONDS
+    except ValueError:
+        value = COMMAND_RESPONSE_BUDGET_MAX_SECONDS
+    if value != value:  # NaN
+        value = COMMAND_RESPONSE_BUDGET_MAX_SECONDS
+    return min(COMMAND_RESPONSE_BUDGET_MAX_SECONDS, max(COMMAND_RESPONSE_BUDGET_MIN_SECONDS, value))
+
+
+COMMAND_RESPONSE_BUDGET_SECONDS = _command_response_budget(
+    os.environ.get("RC_COMMAND_RESPONSE_BUDGET_SECONDS")
 )
 
 
