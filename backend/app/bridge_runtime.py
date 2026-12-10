@@ -604,6 +604,13 @@ class ModemAdmissionPort:
 admission_ports: dict[int, ModemAdmissionPort] = {}
 
 
+# RCG-07 Setor 4 (8) / P4: sem modem, cada Unit registrava "conexão perdida" a cada backoff de
+# 30 s (91 % do journal em produção). Agora: 1 registro por episódio de perda por porta (e toda
+# queda de sessão ATIVA), repetições contadas e resumidas a cada LOSS_LOG_SUMMARY_SECONDS e um
+# registro na reconexão com o total suprimido.
+LOSS_LOG_SUMMARY_SECONDS = float(bridge._env_int("RC_BRIDGE_LOSS_LOG_SUMMARY", 600, 60, 3600))
+
+
 class HardenedBridgePort(bridge.BridgePort):
     """Protege peer e impede um Unit em timeout de monopolizar a linha compartilhada."""
 
@@ -625,6 +632,42 @@ class HardenedBridgePort(bridge.BridgePort):
         self.queue_occupancy = 0
         self._rapid_holding = False
         self.queue_full_rejections = 0
+        self._loss_since: float | None = None  # episódio de perda aberto (monotônico)
+        self._loss_suppressed = 0  # repetições desde o último registro
+        self._loss_summary_at = 0.0
+        self.connection_loss_logs_suppressed = 0
+
+    def _log_connection_loss(self, unit, function, exc, had_session: bool) -> None:
+        now = time.monotonic()
+        if had_session or self._loss_since is None:
+            if self._loss_since is None:
+                self._loss_since = now
+                self._loss_summary_at = now
+            bridge.log(
+                f"porta {self.remote_port}: conexão perdida Unit {unit} FC{function:02d}: "
+                f"{type(exc).__name__}; backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
+                + ("" if had_session else "; repetições sem modem serão resumidas")
+            )
+            return
+        self._loss_suppressed += 1
+        self.connection_loss_logs_suppressed += 1
+        if now - self._loss_summary_at >= LOSS_LOG_SUMMARY_SECONDS:
+            bridge.log(
+                f"porta {self.remote_port}: sem modem há {now - self._loss_since:.0f}s; "
+                f"{self._loss_suppressed} pedido(s) recusado(s) desde o último registro"
+            )
+            self._loss_suppressed = 0
+            self._loss_summary_at = now
+
+    def _close_loss_episode(self) -> None:
+        if self._loss_since is None:
+            return
+        bridge.log(
+            f"porta {self.remote_port}: nova sessão do modem após {time.monotonic() - self._loss_since:.0f}s "
+            f"sem sessão; {self._loss_suppressed} recusa(s) sem registro individual desde o último resumo"
+        )
+        self._loss_since = None
+        self._loss_suppressed = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -740,6 +783,7 @@ class HardenedBridgePort(bridge.BridgePort):
             return
         self._record_peer(peer, accepted=True, reason="conexão aceita")
         self._clear_unit_backoff()
+        self._close_loss_episode()
         await super().accept_remote(reader, writer)
 
     async def transact(self, local_tid, unit, pdu):
@@ -817,10 +861,7 @@ class HardenedBridgePort(bridge.BridgePort):
             # Sem backoff isso gerava centenas de erros por minuto e inundava o journal.
             # Uma nova sessão remota limpa o backoff imediatamente em accept_remote().
             self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
-            bridge.log(
-                f"porta {self.remote_port}: conexão perdida Unit {unit} FC{function:02d}: "
-                f"{type(exc).__name__}; backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
-            )
+            self._log_connection_loss(unit, function, exc, had_session=writer is not None)
             await self.clear_remote(only_writer=writer)
             return bridge.exception_pdu(function, 11)
         except Exception as exc:
@@ -848,6 +889,7 @@ class HardenedBridgePort(bridge.BridgePort):
             "unitBackoffBaseSeconds": UNIT_BACKOFF_BASE,
             "unitBackoffMaxSeconds": UNIT_BACKOFF_MAX,
             "unitBackoffSkips": self.unit_backoff_skips,
+            "connectionLossLogsSuppressed": self.connection_loss_logs_suppressed,
             "queueTimeouts": self.queue_timeouts,
             "queueWaiters": self.queue_waiters,
             "queueOccupancy": self.queue_occupancy,

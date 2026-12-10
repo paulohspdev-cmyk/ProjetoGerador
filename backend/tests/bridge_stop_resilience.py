@@ -346,3 +346,12 @@ _lab = _ka_subprocess.run(
 )
 assert _lab.returncode == 0, _lab.stdout
 print("IG4 LAB no diário de comandos (Q01 rev.41): OK")
+
+# RCG-07 Setor 4 (8) / P4: log de conexão perdida sem repetição (processo separado).
+_p4 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_loss_log.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _p4.returncode == 0, _p4.stdout
+print("Log de conexão perdida sem repetição (RCG-07 Setor 4.8 / P4): OK")
