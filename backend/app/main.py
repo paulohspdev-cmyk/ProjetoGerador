@@ -1,5 +1,8 @@
 from contextlib import asynccontextmanager
+import faulthandler
 import logging
+import os
+import signal
 import sqlite3
 import time
 import uuid
@@ -7,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import db, domain_store, ibcom_web, ops_store, platform_store, transport_store
+from . import db, domain_store, ibcom_web, industrial_routes, ops_store, platform_store, transport_store
 from .auth import (
     authenticate,
     can,
@@ -67,6 +70,10 @@ from .security_service import begin_login, totp_required, verify_user_totp
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Incidente FAB-0071: `kill -USR1 <pid>` despeja no journal a pilha de todas as threads
+    # (diagnóstico de travas sem instalar nada e sem reiniciar o serviço).
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
     validate_production_runtime()
     db.init_db()
     ops_store.init_ops_db()
@@ -87,9 +94,13 @@ async def lifespan(app: FastAPI):
     elif db.count_users() == 0:
         print("[api] AVISO: nenhum usuário cadastrado e RC_ADMIN_PASSWORD não foi definido", flush=True)
     ibcom_web.start_background(db.list_generators)
+    # Incidente FAB-0071: alarmes observados atualizados em fundo, sem depender de GET.
+    if os.environ.get("RC_ALARMS_WORKER", "1") != "0":
+        industrial_routes.start_alarms_worker()
     try:
         yield
     finally:
+        industrial_routes.stop_alarms_worker()
         ibcom_web.stop_background()
 
 
@@ -233,7 +244,20 @@ def _ops_payload(user: dict) -> dict:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "rc-geradores-api", "version": app.version, "bootstrapRequired": db.count_users() == 0}
+    alarms_worker = industrial_routes.alarms_worker_status()
+    return {
+        "ok": True,
+        "service": "rc-geradores-api",
+        "version": app.version,
+        "bootstrapRequired": db.count_users() == 0,
+        # FAB-0071: o processo responde, mas alarmes observados podem estar sem atualização.
+        "degraded": ["alarms_worker"] if alarms_worker["degraded"] else [],
+        "alarmsWorker": {
+            "mode": alarms_worker["mode"],
+            "heartbeatAgeSeconds": alarms_worker["heartbeatAgeSeconds"],
+            "lastCommitAgeSeconds": alarms_worker["lastCommitAgeSeconds"],
+        },
+    }
 
 
 @app.get("/api/system/health")
