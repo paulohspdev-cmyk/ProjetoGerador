@@ -67,26 +67,71 @@ export function ConnectivityScreen() {
 
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    let consecutiveErrors = 0;
+    let timer: number | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
     const load = async () => {
+      if (inFlight || !active) return;
+      inFlight = true;
       try {
         const [system, inventory] = await Promise.all([
           rcApi.system.health(),
           rcApi.fieldDevices.list(),
         ]);
         if (active) {
+          consecutiveErrors = 0;
           setHealth(system as ProductDiagnostics);
           setDevices(inventory);
           setError("");
         }
       } catch (loadError) {
-        if (active) setError(errText(loadError));
+        if (active) {
+          consecutiveErrors += 1;
+          setError(errText(loadError));
+        }
+      } finally {
+        inFlight = false;
       }
     };
-    void load();
-    const timer = window.setInterval(() => void load(), 5000);
+
+    const schedule = () => {
+      if (!active || document.hidden) return;
+      clearTimer();
+      const delay = Math.min(15_000 * 2 ** Math.min(consecutiveErrors, 2), 60_000);
+      timer = window.setTimeout(async () => {
+        timer = null;
+        if (!active || document.hidden) return;
+        await load();
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (!active) return;
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        clearTimer();
+        void load().finally(schedule);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) {
+      void load().finally(schedule);
+    }
     return () => {
       active = false;
-      window.clearInterval(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 
