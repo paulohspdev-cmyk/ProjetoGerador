@@ -21,6 +21,8 @@ from app import bridge, db  # noqa: E402
 
 bridge.ENABLE_IG200_CONTROL = True
 db.init_db()
+# Decisão M01 (ciclo B3): o diário só nasce por ato explícito do instalador.
+bridge.init_command_journal(confirm=True)
 assert bridge.COMMAND_STATE_FILE == Path(tmp.name) / "command-state.json"
 
 IG200 = db.create_generator({
@@ -441,29 +443,63 @@ r = call()
 assert r["resendBlocked"] is True and "terminou indeterminate" in r["error"], r  # válido: bloqueio normal
 print(f"Schema/enum estritos ({len(variants)} desvios): todos bloqueiam com o arquivo preservado: OK")
 
-# 18) Revisão Q01 13 (contraprova 2): diário DESAPARECE depois de inicializado = perda -> bloqueio
-# de todos; só a 1ª instalação (sem marcador no banco nem sentinela) cria diário vazio.
+# 18) Decisão M01 / Q01 rev.15: diário AUSENTE = todos bloqueados, SEMPRE — inclusive a perda
+# conjunta (diário + sentinela + registro no banco), indistinguível de 1ª instalação. A bridge nunca
+# recria o diário; só o init explícito libera, e ele recusa com histórico recente sem --force.
 real_file.unlink()
 calls.clear()
 for resolver in ((IG200, 15001, 1), (OTHER, 15001, 3)):
     bridge.resolve_ig200 = lambda device, resolver=resolver: resolver
     r = call()
-    assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
-assert not real_file.exists()  # não recria vazio sozinho
+    assert r["resendBlocked"] is True and "ausente" in r["error"] and calls == [], r
 marker = bridge._command_state_marker()
 marker.unlink()
-r = call()  # sentinela sumiu também, mas o registro no banco continua: ainda é perda
-assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
 with db.connect() as conn:
     conn.execute("DELETE FROM audit_log WHERE action=?", (bridge.COMMAND_STATE_INIT_AUDIT_ACTION,))
-bridge._journal_db_marker_confirmed = False  # processo novo (o cache do marcador some)
+bridge._journal_db_marker_confirmed = False  # processo novo
 bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
-r = call()  # nenhum marcador: 1ª instalação legítima -> diário vazio + marcadores
-assert r["state"] == "confirmed" and calls == ["start"], r
+r = call()  # perda conjunta: continua bloqueado e não cria nada
+assert r["resendBlocked"] is True and "ausente" in r["error"] and calls == [], r
+assert not real_file.exists() and not marker.exists() and not bridge._journal_initialized_in_db()
+bridge._journal_db_marker_confirmed = False
+print("Perda conjunta (diário + sentinela + registro): todos bloqueados, nada recriado: OK")
+
+# init explícito: sem --confirm recusa; com histórico recente de comando sem --force recusa;
+# --force com justificativa curta recusa; com justificativa libera e fica auditado.
+for kwargs, fragment in (({"confirm": False}, "--confirm"), ({"confirm": True}, "evento(s) de comando"),
+                         ({"confirm": True, "force_after_loss": "curta"}, "10 caracteres")):
+    try:
+        bridge.init_command_journal(**kwargs)
+        raise AssertionError(f"init deveria recusar: {kwargs}")
+    except PermissionError as exc:
+        assert fragment in str(exc), (kwargs, exc)
+assert not real_file.exists()
+bridge.init_command_journal(confirm=True, force_after_loss="estado dos geradores conferido no local")
+with db.connect() as conn:
+    forced = conn.execute("SELECT detail FROM audit_log WHERE action=?",
+                          (bridge.COMMAND_STATE_FORCE_AUDIT_ACTION,)).fetchall()
+assert len(forced) == 1 and "conferido no local" in forced[0][0], forced
 assert json.loads(real_file.read_text(encoding="utf-8")) == {} and marker.exists()
 assert bridge._journal_initialized_in_db()
-print("Diário desaparecido com marcador (sentinela ou banco) = perda, todos bloqueados; só sem "
-      "nenhum marcador cria diário vazio: OK")
+try:
+    bridge.init_command_journal(confirm=True)
+    raise AssertionError("init com diário existente deveria recusar")
+except PermissionError as exc:
+    assert "já existe" in str(exc)
+r = call()
+assert r["state"] == "confirmed" and calls == ["start"], r
+print("init explícito: recusa sem --confirm, com histórico recente sem --force e com justificativa "
+      "curta; --force justificado é auditado e libera; diário existente não é sobrescrito: OK")
+
+# Sem histórico recente, init simples (1ª instalação) libera.
+real_file.unlink()
+with db.connect() as conn:  # banco de instalação nova: nenhum histórico de comando
+    conn.execute("DELETE FROM events")
+    conn.execute("DELETE FROM audit_log WHERE substr(action,1,8)='command_'")
+assert bridge.recent_command_activity(bridge.COMMAND_STATE_INIT_RECENT_HOURS) == 0
+bridge.init_command_journal(confirm=True)
+assert json.loads(real_file.read_text(encoding="utf-8")) == {}
+print("1ª instalação (sem histórico de comando na janela): init explícito libera: OK")
 
 # 19) Revisão Q01 14 — cenário EXATO de upgrade: diário válido com pendência, de uma versão sem
 # marcadores. A 1ª chamada ADOTA o diário (marcadores gravados antes de liberar) e bloqueia pela
@@ -487,7 +523,7 @@ bridge._journal_db_marker_confirmed = False
 assert bridge._journal_initialized_in_db()
 real_file.unlink()
 r = call()
-assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
+assert r["resendBlocked"] is True and "ausente" in r["error"] and calls == [], r
 assert not real_file.exists()
 print("Upgrade: diário válido sem marcadores adotado (marcadores gravados antes de liberar); "
       "removido o diário depois disso = perda, sem inicializar vazio: OK")
@@ -512,4 +548,32 @@ assert r["state"] == "confirmed" and calls == ["start"], r
 assert bridge._command_state_marker().exists() and bridge._journal_initialized_in_db()
 print("Adoção sem conseguir gravar marcador no banco: bloqueio; com o banco de volta, adota e "
       "libera: OK")
+
+# 21) CLI do operador/instalador: python -m app.bridge command-state init.
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+cli_dir = Path(tmp.name) / "cli"
+cli_dir.mkdir()
+cli_env = {**os.environ, "RC_DATA_DIR": str(cli_dir), "RC_DB_FILE": str(cli_dir / "cli.db"),
+           "RC_COMMAND_STATE_FILE": str(cli_dir / "command-state.json")}
+
+
+def cli(*args):
+    return subprocess.run([sys.executable, "-m", "app.bridge", "command-state", "init", *args],
+                          cwd=Path(__file__).resolve().parents[1], env=cli_env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+
+
+done = cli()
+assert done.returncode == 2 and "--confirm" in done.stdout, done.stdout
+done = cli("--confirm")
+assert done.returncode == 0 and (cli_dir / "command-state.json").read_text(encoding="utf-8") == "{}", done.stdout
+done = cli("--confirm")
+assert done.returncode == 2 and "já existe" in done.stdout, done.stdout
+legacy = subprocess.run([sys.executable, "-m", "app.bridge"], cwd=Path(__file__).resolve().parents[1],
+                        env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+assert legacy.returncode != 0 and "runtime legado desativado" in legacy.stdout, legacy.stdout
+print("CLI command-state init: sem --confirm = 2; cria diário = 0; repetido = 2; sem subcomando "
+      "mantém o aviso do runtime legado: OK")
 print("RC Geradores estados explícitos do comando na bridge (FAB-0089 B3/N08): OK")

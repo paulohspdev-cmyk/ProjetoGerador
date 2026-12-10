@@ -241,16 +241,94 @@ def _valid_command_entry(key, value) -> bool:
     )
 
 
-def _initialize_command_journal() -> None:
-    """Só na 1ª instalação confirmada: marcadores (banco + sentinela) e depois o diário vazio."""
+COMMAND_STATE_INIT_RECENT_HOURS = 72
+COMMAND_STATE_FORCE_AUDIT_ACTION = "command_state_journal_forced_after_loss"
+
+
+def recent_command_activity(hours: float) -> int:
+    """Eventos de comando nas últimas ``hours`` horas (auditoria da API e eventos da bridge).
+
+    Sem LIKE (o "_" é curinga): prefixos comparados com substr.
+    """
+    since = int(time.time() - float(hours) * 3600)
+    with db.connect() as conn:
+        audit = conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE created_at>=? AND substr(action,1,8)='command_' "
+            "AND action NOT IN (?, ?)",
+            (since, COMMAND_STATE_INIT_AUDIT_ACTION, COMMAND_STATE_FORCE_AUDIT_ACTION),
+        ).fetchone()[0]
+        events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE created_at>=? AND substr(message,1,15)='Controle remoto'",
+            (since,),
+        ).fetchone()[0]
+    return int(audit) + int(events)
+
+
+def init_command_journal(
+    *,
+    confirm: bool,
+    force_after_loss: str | None = None,
+    recent_hours: float = COMMAND_STATE_INIT_RECENT_HOURS,
+    actor: str = "operador",
+) -> str:
+    """Ato EXPLÍCITO do operador/instalador: cria o diário vazio. Nunca chamado pela bridge.
+
+    Recusa se o diário já existe, sem ``confirm``, ou se houve atividade de comando nas últimas
+    ``recent_hours`` horas (possível perda), salvo ``force_after_loss`` com justificativa, que é
+    auditada. Grava os marcadores (auditoria + sentinela) e só então o diário vazio.
+    """
+    if not confirm:
+        raise PermissionError("inicialização do diário exige --confirm")
+    if COMMAND_STATE_FILE.exists():
+        raise PermissionError(f"diário de pendências já existe ({COMMAND_STATE_FILE}); nada feito")
+    activity = recent_command_activity(recent_hours)
+    justification = str(force_after_loss or "").strip()
+    if activity and not justification:
+        raise PermissionError(
+            f"{activity} evento(s) de comando nas últimas {recent_hours:g} h: o diário pode ter sido "
+            "perdido. Confira o estado dos geradores e use --force-after-loss \"<justificativa>\""
+        )
+    if force_after_loss is not None and len(justification) < 10:
+        raise PermissionError("--force-after-loss exige justificativa com ao menos 10 caracteres")
+    if justification:
+        db.add_audit(
+            actor, COMMAND_STATE_FORCE_AUDIT_ACTION, "bridge", str(COMMAND_STATE_FILE),
+            f"{activity} evento(s) de comando em {recent_hours:g} h; justificativa: {justification}",
+        )
     _write_journal_markers(
         db_marker=False, file_marker=False,
-        reason="diário de pendências de comando criado (1ª instalação)",
+        reason=f"diário de pendências inicializado por {actor} (ato explícito)",
     )
+    COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".tmp")
     tmp.write_text("{}", encoding="utf-8")
     os.replace(tmp, COMMAND_STATE_FILE)
-    log(f"diário de pendências de comando inicializado em {COMMAND_STATE_FILE}")
+    message = f"diário de pendências inicializado em {COMMAND_STATE_FILE}"
+    log(message)
+    return message
+
+
+def _command_state_cli(argv: list[str]) -> int:
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(prog="python -m app.bridge command-state")
+    sub = parser.add_subparsers(dest="op", required=True)
+    init = sub.add_parser("init", help="cria o diário vazio (1ª instalação ou após perda conferida)")
+    init.add_argument("--confirm", action="store_true")
+    init.add_argument("--force-after-loss", metavar="JUSTIFICATIVA")
+    init.add_argument("--recent-hours", type=float, default=COMMAND_STATE_INIT_RECENT_HOURS)
+    args = parser.parse_args(argv)
+    try:
+        db.init_db()
+        print(init_command_journal(
+            confirm=args.confirm, force_after_loss=args.force_after_loss,
+            recent_hours=args.recent_hours, actor=f"cli:{getpass.getuser()}",
+        ))
+        return 0
+    except PermissionError as exc:
+        print(f"RECUSADO: {exc}")
+        return 2
 
 
 def _load_command_outcomes() -> dict[str, dict]:
@@ -258,35 +336,22 @@ def _load_command_outcomes() -> dict[str, dict]:
 
     - diário presente: JSON + schema/enum estritos; qualquer desvio = CommandStateUnreadable;
       válido sem marcadores (upgrade) = adotado, marcadores gravados antes de liberar;
-    - diário ausente sem nenhum marcador e banco confirmando 1ª instalação: cria vazio;
-    - diário ausente com marcador presente: PERDA (revisão Q01 13) -> CommandStateUnreadable;
-    - marcador no banco não consultável: CommandStateUnreadable.
+    - diário AUSENTE: sempre CommandStateUnreadable (decisão M01, ciclo B3): a inicialização é
+      ato explícito do operador/instalador (init_command_journal / CLI command-state init);
+    - marcadores não confirmáveis/graváveis na adoção: CommandStateUnreadable.
     Em qualquer CommandStateUnreadable TODOS os comandos ficam bloqueados, com alerta, e o
     diário não é sobrescrito. Intervenção do operador: conferir o estado no local e corrigir o
     diário (ex.: gravar "{}" ou remover a entrada); vale sem reiniciar.
     """
     try:
         raw = COMMAND_STATE_FILE.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        try:
-            initialized = _command_state_marker().exists() or _journal_initialized_in_db()
-        except Exception as exc:
-            raise CommandStateUnreadable(
-                f"diário de pendências ausente e marcador de inicialização não verificável ({exc}); "
-                "todos os comandos bloqueados até intervenção"
-            ) from exc
-        if initialized:
-            raise CommandStateUnreadable(
-                f"diário de pendências DESAPARECEU ({COMMAND_STATE_FILE}) depois de inicializado; "
-                "todos os comandos bloqueados até intervenção"
-            )
-        try:
-            _initialize_command_journal()
-        except Exception as exc:
-            raise CommandStateUnreadable(
-                f"diário de pendências não pôde ser inicializado ({exc}); todos os comandos bloqueados"
-            ) from exc
-        data = {}
+    except FileNotFoundError as exc:
+        # Decisão M01 (ciclo B3, Q01 rev.15): a bridge NUNCA inicializa o diário sozinha; perda
+        # conjunta (diário + sentinela + registro) é indistinguível de 1ª instalação.
+        raise CommandStateUnreadable(
+            f"diário de pendências ausente ({COMMAND_STATE_FILE}); todos os comandos bloqueados. "
+            "Inicialização é ato explícito do operador: python -m app.bridge command-state init --confirm"
+        ) from exc
     except Exception as exc:
         raise CommandStateUnreadable(
             f"estado de comandos ilegível ({COMMAND_STATE_FILE}: {exc}); todos os comandos "
@@ -2126,4 +2191,8 @@ async def stop_control_server():
 
 
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "command-state":
+        raise SystemExit(_command_state_cli(sys.argv[2:]))
     raise SystemExit("runtime legado desativado; execute: python -m app.bridge_runtime")

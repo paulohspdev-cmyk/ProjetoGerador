@@ -26,6 +26,7 @@ from app.controller_library import list_controller_packs, pack_for_model  # noqa
 bridge.ENABLE_IG4_PROD_CONTROL = True
 bridge.ENABLE_IG200_CONTROL = True
 db.init_db()
+bridge.init_command_journal(confirm=True)  # diário: ato explícito do instalador
 
 G202 = {
     "id": "gen-933f3fc0da8a", "tag": "G-202", "enabled": True, "controller_type": "COMAP",
