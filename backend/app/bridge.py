@@ -155,8 +155,8 @@ COMMAND_STATE_FILE = Path(
 COMMAND_STATE_SETTLE_SECONDS = int(os.environ.get("RC_COMMAND_STATE_SETTLE_SECONDS", "45"))
 UNRESOLVED_COMMAND_STATES = frozenset({"sent", "indeterminate", "expired"})
 COMMAND_STATE_RPM_MAX = 4000
-_command_outcomes: dict[str, dict] = {}
-_command_outcomes_loaded = False
+_command_outcomes: dict[str, dict] = {}  # espelho do arquivo, relido a cada consulta
+DIRECT_COMMAND_EXECUTORS = frozenset({"ignt_basebox_privileged", "il4_amf25_privileged"})
 _generator_command_locks: dict[str, asyncio.Lock] = {}
 
 
@@ -164,25 +164,72 @@ class CommandResendBlocked(PermissionError):
     """Último comando do gerador sem resultado conhecido; exige leitura de estado antes."""
 
 
+class CommandStateUnreadable(PermissionError):
+    """Arquivo de pendências ilegível/corrompido: TODOS os comandos bloqueados (falha fechada)."""
+
+
 class CommandRequestExpired(PermissionError):
     """Prazo do pedido vencido antes da 1ª escrita: nada foi escrito."""
 
 
-def _load_command_outcomes() -> None:
-    global _command_outcomes_loaded
-    if _command_outcomes_loaded:
-        return
-    _command_outcomes_loaded = True
+def _load_command_outcomes() -> dict[str, dict]:
+    """Relê o arquivo de pendências (fonte da verdade) a cada consulta.
+
+    Ausente = nenhuma pendência. Ilegível, JSON inválido ou entrada malformada =
+    CommandStateUnreadable (revisão Q01 12): todos os comandos ficam bloqueados até intervenção,
+    e o arquivo NÃO é sobrescrito (evidência). Intervenção do operador: conferir o estado no local
+    e corrigir/remover a entrada (ou restaurar o arquivo); a bridge relê sem reiniciar.
+    """
     try:
-        data = json.loads(COMMAND_STATE_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            _command_outcomes.update(
-                {str(key): value for key, value in data.items() if isinstance(value, dict)}
-            )
+        raw = COMMAND_STATE_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
-        pass
+        data = {}
     except Exception as exc:
-        log(f"estado de comandos ilegível ({COMMAND_STATE_FILE}): {exc}")
+        raise CommandStateUnreadable(
+            f"estado de comandos ilegível ({COMMAND_STATE_FILE}: {exc}); todos os comandos "
+            "bloqueados até intervenção"
+        ) from exc
+    else:
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise CommandStateUnreadable(
+                f"estado de comandos corrompido ({COMMAND_STATE_FILE}); todos os comandos "
+                "bloqueados até intervenção"
+            ) from exc
+        if not isinstance(data, dict) or any(
+            not isinstance(value, dict)
+            or not isinstance(value.get("state"), str)
+            or not isinstance(value.get("at"), (int, float))
+            for value in data.values()
+        ):
+            raise CommandStateUnreadable(
+                f"estado de comandos com estrutura inválida ({COMMAND_STATE_FILE}); todos os "
+                "comandos bloqueados até intervenção"
+            )
+    _command_outcomes.clear()
+    _command_outcomes.update({str(key): value for key, value in data.items()})
+    return _command_outcomes
+
+
+def command_identity(executor, generator, port, unit) -> dict:
+    """Identidade FÍSICA do alvo no momento do envio (revisão Q01 12): tipo + porta + Unit."""
+    identity = {
+        "executor": str(executor),
+        "model": str(generator.get("controller_model") or "").strip().casefold(),
+        "port": int(port or 0),
+        "unit": int(unit or 0),
+    }
+    if executor in DIRECT_COMMAND_EXECUTORS:
+        identity["host"] = str(generator.get("host") or "").strip()
+    return identity
+
+
+def _describe_identity(identity) -> str:
+    if not isinstance(identity, dict):
+        return "identidade não registrada"
+    where = f"{identity.get('host')}:{identity.get('port')}" if identity.get("host") else f"porta {identity.get('port')}"
+    return f"{identity.get('model') or '-'} {where} Unit {identity.get('unit')}"
 
 
 def _save_command_outcomes() -> bool:
@@ -244,24 +291,42 @@ async def read_command_feedback_rpm(executor, generator, port_bridge, unit) -> i
                 pass
 
 
-def _unresolved_outcome(generator_id: str) -> dict | None:
-    _load_command_outcomes()
-    outcome = _command_outcomes.get(str(generator_id))
-    if not outcome or outcome.get("state") not in UNRESOLVED_COMMAND_STATES:
-        return None
-    return outcome
-
-
-async def resolve_resend_block(generator_id, executor, generator, port_bridge, unit) -> dict | None:
+async def resolve_resend_block(generator_id, identity, executor, generator, port_bridge, unit) -> dict | None:
     """Chamado com a trava do gerador. None = sem bloqueio; senão {"reason", "stateRead"}.
 
-    Antes de envio + acomodação: bloqueado. Depois: lê RPM agora (leitura nova); leitura válida
-    libera o bloqueio e devolve o valor; leitura inválida/falha mantém o bloqueio.
+    Pendência aberta em OUTRO cadastro com a mesma identidade física, ou deste cadastro com
+    identidade diferente (remapeamento), mantém o bloqueio e exige intervenção do operador: a
+    leitura automática não é feita, porque leria outro alvo. Mesma identidade: antes de envio +
+    acomodação, bloqueado; depois, leitura NOVA de RPM; válida libera sem executar o pedido.
     """
-    outcome = _unresolved_outcome(generator_id)
-    if outcome is None:
+    outcomes = _load_command_outcomes()  # CommandStateUnreadable propaga (falha fechada)
+    for other_id, other in outcomes.items():
+        if (
+            other_id != str(generator_id)
+            and other.get("state") in UNRESOLVED_COMMAND_STATES
+            and other.get("identity") == identity
+        ):
+            return {
+                "reason": (
+                    f"reenvio bloqueado: o cadastro {other_id} tem pendência "
+                    f"{other.get('state')} no mesmo controlador físico ({_describe_identity(identity)}); "
+                    "intervenção do operador necessária"
+                ),
+                "stateRead": None,
+            }
+    outcome = outcomes.get(str(generator_id))
+    if not outcome or outcome.get("state") not in UNRESOLVED_COMMAND_STATES:
         return None
     label = f"último {str(outcome.get('action') or '').upper()} terminou {outcome.get('state')}"
+    if outcome.get("identity") != identity:
+        return {
+            "reason": (
+                f"reenvio bloqueado: {label} em {_describe_identity(outcome.get('identity'))} e o "
+                f"cadastro agora aponta para {_describe_identity(identity)} (remapeado com "
+                "pendência aberta); intervenção do operador necessária"
+            ),
+            "stateRead": None,
+        }
     release_at = int(outcome.get("at") or 0) + COMMAND_STATE_SETTLE_SECONDS
     if time.time() < release_at:
         return {
@@ -279,7 +344,8 @@ async def resolve_resend_block(generator_id, executor, generator, port_bridge, u
             "stateRead": None,
         }
     acquired_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    _command_outcomes.pop(str(generator_id), None)
+    outcomes = _load_command_outcomes()
+    outcomes.pop(str(generator_id), None)
     _save_command_outcomes()
     return {
         "reason": (
@@ -290,30 +356,37 @@ async def resolve_resend_block(generator_id, executor, generator, port_bridge, u
     }
 
 
-def _reserve_command_intent(generator_id: str, action: str) -> bool:
+def _reserve_command_intent(generator_id: str, action: str, identity: dict) -> bool:
     """Persiste a intenção ANTES do despacho; sem persistência, nada é enviado."""
-    _load_command_outcomes()
-    previous = _command_outcomes.get(str(generator_id))
-    _command_outcomes[str(generator_id)] = {"state": "sent", "action": action, "at": int(time.time())}
+    outcomes = _load_command_outcomes()  # ilegível -> CommandStateUnreadable (nada enviado)
+    previous = outcomes.get(str(generator_id))
+    outcomes[str(generator_id)] = {
+        "state": "sent", "action": action, "at": int(time.time()), "identity": identity,
+    }
     if _save_command_outcomes():
         return True
     if previous is None:
-        _command_outcomes.pop(str(generator_id), None)
+        outcomes.pop(str(generator_id), None)
     else:
-        _command_outcomes[str(generator_id)] = previous
+        outcomes[str(generator_id)] = previous
     return False
 
 
-def _record_command_outcome(generator_id: str, action: str, state: str, written: bool) -> bool:
+def _record_command_outcome(generator_id: str, action: str, state: str, written: bool, identity: dict) -> bool:
     """Publica o desfecho (dentro da trava do gerador). Devolve se o reenvio ficou bloqueado."""
-    _load_command_outcomes()
+    try:
+        outcomes = _load_command_outcomes()
+    except CommandStateUnreadable as exc:
+        # Não sobrescreve o arquivo corrompido; ele já bloqueia todos os comandos.
+        log(f"ALERTA: desfecho {state} de {generator_id} não registrado: {exc}")
+        return True
     key = str(generator_id)
     if state in UNRESOLVED_COMMAND_STATES and written:
-        _command_outcomes[key] = {"state": state, "action": action, "at": int(time.time())}
+        outcomes[key] = {"state": state, "action": action, "at": int(time.time()), "identity": identity}
         _save_command_outcomes()
         return True
-    _command_outcomes.pop(key, None)
-    _save_command_outcomes()  # se falhar, o "sent" persistido bloqueia após restart (conservador)
+    outcomes.pop(key, None)
+    _save_command_outcomes()  # se falhar, o "sent" persistido bloqueia (conservador)
     return False
 
 
@@ -1698,7 +1771,8 @@ control_server = None
 async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, port, unit, action, stages):
     """Executada com a trava do gerador: guarda, reserva, despacho e publicação do desfecho."""
     generator_id = str(generator["id"])
-    block = await resolve_resend_block(generator_id, executor, generator, port_bridge, unit)
+    identity = command_identity(executor, generator, port, unit)
+    block = await resolve_resend_block(generator_id, identity, executor, generator, port_bridge, unit)
     if block is not None:
         # Nada escrito: bloqueado, ou leitura de estado feita agora (o pedido não é executado).
         return {
@@ -1718,7 +1792,7 @@ async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, 
         return {**base, "ok": False, "accepted": False, "state": "expired", "stages": stages,
                 "written": False, "resendBlocked": False,
                 "error": "pedido de comando expirou antes do envio; nada foi escrito"}
-    if not _reserve_command_intent(generator_id, action):
+    if not _reserve_command_intent(generator_id, action, identity):
         raise PermissionError("intenção do comando não pôde ser persistida; nada foi enviado")
 
     trace = {"written": False}
@@ -1752,7 +1826,7 @@ async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, 
         else:
             state = "expired" if isinstance(exc, CommandRequestExpired) else "rejected"
             error = str(exc)
-        blocked = _record_command_outcome(generator_id, action, state, written)
+        blocked = _record_command_outcome(generator_id, action, state, written, identity)
         try:
             db.add_event(generator_id, "ERROR", f"Controle remoto {action.upper()} [{state}]: {error}")
         except Exception:
@@ -1774,7 +1848,7 @@ async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, 
     response = {**result, **base, "state": state, "stages": stages, "written": written}
     response["ok"] = state == "confirmed"
     # Daqui em diante NADA muda o estado: falhas de persistência só são informadas.
-    response["resendBlocked"] = _record_command_outcome(generator_id, action, state, written)
+    response["resendBlocked"] = _record_command_outcome(generator_id, action, state, written, identity)
     try:
         db.add_event(
             generator_id,
@@ -1875,8 +1949,10 @@ async def handle_control(reader, writer):
         response = {
             "ok": False, "accepted": False, "error": str(exc), "action": action,
             "state": "rejected", "stages": stages, "written": False,
-            "resendBlocked": isinstance(exc, CommandResendBlocked),
+            "resendBlocked": isinstance(exc, (CommandResendBlocked, CommandStateUnreadable)),
         }
+        if isinstance(exc, CommandStateUnreadable):
+            log(f"ALERTA: {exc}")
         if generator:
             try:
                 db.add_event(generator["id"], "ERROR", f"Controle remoto {action.upper()} [rejected]: {exc}")

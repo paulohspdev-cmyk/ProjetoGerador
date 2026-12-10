@@ -164,7 +164,6 @@ print("Erro após a escrita: indeterminate, START/STOP seguintes bloqueados, 1 s
 saved = json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))
 assert saved[IG200["id"]]["state"] == "indeterminate", saved
 bridge._command_outcomes.clear()
-bridge._command_outcomes_loaded = False
 r = call()
 assert r["resendBlocked"] is True and calls == ["start"], r
 print("Bloqueio de reenvio sobrevive ao restart (command-state.json): OK")
@@ -264,10 +263,12 @@ print("Concorrência: 2º pedido recusado sem escrever enquanto o 1º está em c
 
 # 10) Morte da bridge depois da escrita e antes do desfecho: o 'sent' persistido bloqueia no restart.
 bridge._command_outcomes.clear()
-bridge._command_outcomes[IG200["id"]] = {"state": "sent", "action": "start", "at": int(time.time())}
+bridge._command_outcomes[IG200["id"]] = {
+    "state": "sent", "action": "start", "at": int(time.time()),
+    "identity": bridge.command_identity("ig200_privileged", IG200, 15001, 1),
+}
 assert bridge._save_command_outcomes()
 bridge._command_outcomes.clear()
-bridge._command_outcomes_loaded = False
 writes.clear()
 r = call()
 assert r["resendBlocked"] is True and "terminou sent" in r["error"] and writes == [], r
@@ -357,4 +358,60 @@ bad, _seen = asyncio.run(direct_probe("ignt_basebox_privileged", -5))
 assert isinstance(bad, ValueError), bad
 print("Leitura de estado TCP direta (IL4/BaseBox): só FC03 (+AccessCode no BaseBox); fora da faixa "
       "não libera: OK")
+
+# 14) Revisão Q01 12: pendência presa à identidade FÍSICA do envio. Remapeado com pendência aberta =
+# bloqueio mantido, sem leitura automática (leria outro alvo), até intervenção do operador.
+behaviour.update(mode="echo_error", rpm=0, delay=0.0)
+writes.clear()
+r = call()
+assert r["state"] == "indeterminate" and r["resendBlocked"] is True, r
+behaviour["mode"] = "confirmed"
+pending = json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))[IG200["id"]]
+assert pending["identity"] == bridge.command_identity("ig200_privileged", IG200, 15001, 1), pending
+settle_elapsed()
+bridge.resolve_ig200 = lambda device: (IG200, 15001, 2)  # mesmo ID, agora Unit 2
+reads.clear()
+r = call()
+assert r["resendBlocked"] is True and "remapeado" in r["error"] and reads == [] and writes == ["start"], r
+assert IG200["id"] in json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))
+print("Remapeamento com pendência aberta: bloqueio mantido, sem leitura do novo Unit, intervenção: OK")
+
+# 15) Outro cadastro apontando para o mesmo controlador físico também fica bloqueado.
+OTHER = {**IG200, "id": "gen-outro-cadastro", "tag": "GEN-X"}
+bridge.resolve_ig200 = lambda device: (OTHER, 15001, 1)
+r = call()
+assert r["resendBlocked"] is True and "mesmo controlador físico" in r["error"] and writes == ["start"], r
+print("Outro cadastro no mesmo controlador físico com pendência aberta: bloqueado: OK")
+
+# Intervenção do operador: remove a entrada no arquivo; a bridge relê sem reiniciar.
+state_now = json.loads(bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8"))
+state_now.pop(IG200["id"])
+bridge.COMMAND_STATE_FILE.write_text(json.dumps(state_now), encoding="utf-8")
+bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
+r = call()
+assert r["state"] == "confirmed" and writes == ["start", "start"], r
+print("Intervenção (entrada removida do arquivo) vale sem reiniciar a bridge: OK")
+
+# 16) Revisão Q01 12: arquivo ilegível/corrompido = TODOS os comandos bloqueados (falha fechada),
+# arquivo preservado; restaurado, volta a operar.
+for label, content in (("json inválido", "{nao-e-json"), ("estrutura inválida", '{"gen-a": "sent"}'),
+                       ("lista", "[]"), ("sem carimbo", '{"gen-a": {"state": "sent"}}')):
+    bridge.COMMAND_STATE_FILE.write_text(content, encoding="utf-8")
+    calls.clear()
+    for resolver in ((IG200, 15001, 1), (OTHER, 15001, 3)):
+        bridge.resolve_ig200 = lambda device, resolver=resolver: resolver
+        r = call()
+        assert r["state"] == "rejected" and r["resendBlocked"] is True and "bloqueados até intervenção" in r["error"], (label, r)
+    assert calls == [] and bridge.COMMAND_STATE_FILE.read_text(encoding="utf-8") == content, label
+real_file = bridge.COMMAND_STATE_FILE
+bridge.COMMAND_STATE_FILE = Path(tmp.name)  # diretório no lugar do arquivo: ilegível
+r = call()
+bridge.COMMAND_STATE_FILE = real_file
+assert r["resendBlocked"] is True and "ilegível" in r["error"] and calls == [], r
+real_file.unlink()
+bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
+r = call()
+assert r["state"] == "confirmed" and calls == ["start"], r
+print("Arquivo de pendências ilegível/corrompido: todos os geradores bloqueados, arquivo preservado; "
+      "restaurado, volta a operar: OK")
 print("RC Geradores estados explícitos do comando na bridge (FAB-0089 B3/N08): OK")
