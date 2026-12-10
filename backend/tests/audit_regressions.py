@@ -1635,3 +1635,17 @@ bridge_stop = subprocess.run(
 )
 assert bridge_stop.returncode == 0, bridge_stop.stdout
 print("Bridge stop/isolamento por porta (RCG-06 B01/A06): OK")
+
+# RCG-06 A03/M01/M02: travas e robustez dos comandos START/STOP na bridge.
+command_guards = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_guards.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env=bridge_stop_env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=120,
+    check=False,
+)
+assert command_guards.returncode == 0, command_guards.stdout
+print("Travas de comando na bridge (RCG-06 A03/M01/M02): OK")

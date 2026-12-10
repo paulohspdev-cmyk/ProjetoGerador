@@ -1048,7 +1048,18 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             raise PermissionError("START LAB recusado: " + "; ".join(failures))
 
     async def ig4_lab_start(self, unit: int) -> dict:
-        """START único do IG4 LAB, isolado do caminho Modbus usado pelo Rapid."""
+        """START único do IG4 LAB, isolado do caminho Modbus usado pelo Rapid.
+
+        A trava de comando por Unit cobre validação, escrita e feedback; o remote_lock
+        (enlace compartilhado com o Rapid) só é segurado em cada leitura (RCG-06 M01).
+        """
+        lock = self.command_locks.setdefault(int(unit), asyncio.Lock())
+        if lock.locked():
+            raise PermissionError("comando já em andamento para esta controladora")
+        async with lock:
+            return await self._ig4_lab_start_exclusive(unit)
+
+    async def _ig4_lab_start_exclusive(self, unit: int) -> dict:
         async with self.remote_lock:
             before = await self._ig4_lab_snapshot_locked(unit)
             self._require_ig4_lab_start_state(before)
@@ -1106,37 +1117,43 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                     "state_before": before,
                 }
 
-            samples = []
-            motion_observed = False
-            running_confirmed = False
-            deadline = asyncio.get_running_loop().time() + 6.0
-            while asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(0.5)
-                state = await self._ig4_lab_snapshot_locked(unit)
-                samples.append({"engine": state["engine"], "timer": state["timer"], "rpm": state["rpm"]})
-                motion_observed = motion_observed or state["rpm"] > 0 or state["engine"] in {3, 4, 5, 6, 7, 8}
-                running_confirmed = running_confirmed or (
-                    state["rpm"] > 0 and state["engine"] in IG4_RUNNING_STATES
-                )
-                if running_confirmed or state["engine"] in {2, 11, 12}:
-                    break
-
-            reason = (
-                "START LAB aceito; Running/RPM observado"
-                if running_confirmed
-                else "START LAB aceito; partida ainda não confirmada por Running/RPM"
+        # Comando aceito: o feedback é lido fora da trava do enlace (RCG-06 M01).
+        samples = []
+        motion_observed = False
+        running_confirmed = False
+        deadline = asyncio.get_running_loop().time() + 6.0
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.5)  # RCG-06 M01: sem remote_lock no sleep (Rapid segue lendo)
+            try:
+                async with self.remote_lock:
+                    state = await self._ig4_lab_snapshot_locked(unit)
+            except Exception as exc:  # RCG-06 M01: falha de leitura não vira "START falhou"
+                samples.append({"error": f"{type(exc).__name__}: {exc}"})
+                continue
+            samples.append({"engine": state["engine"], "timer": state["timer"], "rpm": state["rpm"]})
+            motion_observed = motion_observed or state["rpm"] > 0 or state["engine"] in {3, 4, 5, 6, 7, 8}
+            running_confirmed = running_confirmed or (
+                state["rpm"] > 0 and state["engine"] in IG4_RUNNING_STATES
             )
-            return {
-                "ok": True,
-                "accepted": True,
-                "action": "start",
-                "reason": reason,
-                "return_value": f"0x{return_value:08X}",
-                "state_before": before,
-                "motion_observed": motion_observed,
-                "running_confirmed": running_confirmed,
-                "samples": samples,
-            }
+            if running_confirmed or state["engine"] in {2, 11, 12}:
+                break
+
+        reason = (
+            "START LAB aceito; Running/RPM observado"
+            if running_confirmed
+            else "START LAB aceito; partida ainda não confirmada por Running/RPM"
+        )
+        return {
+            "ok": True,
+            "accepted": True,
+            "action": "start",
+            "reason": reason,
+            "return_value": f"0x{return_value:08X}",
+            "state_before": before,
+            "motion_observed": motion_observed,
+            "running_confirmed": running_confirmed,
+            "samples": samples,
+        }
 
 
 async def handle_ig4_lab_control(reader, writer):
