@@ -111,15 +111,9 @@ class RapidClient:
             tid = self._next_tid()
             pdu = build_read_pdu(fc, address, count)
             frame = encode_mbap(tid, unit, pdu)
-            min_epoch_excl: int | None = None
+            epoch_before: int | None = None
             if self._epoch_provider is not None:
-                min_epoch_excl = int(self._epoch_provider(unit))
-                prev_acc = self._last_accepted_epoch.get(unit)
-                if prev_acc is not None:
-                    # Garante monotonicidade mesmo se o barramento atrasar
-                    delta = (prev_acc - min_epoch_excl) & 0xFFFF
-                    if 0 < delta < 32768:
-                        min_epoch_excl = prev_acc
+                epoch_before = int(self._epoch_provider(unit))
             started = time.perf_counter()
             self.stats.requests_sent += 1
             try:
@@ -155,6 +149,23 @@ class RapidClient:
                     self.stats.violation_samples.append(msg)
                 return "integrity_violation", elapsed, resp_pdu
 
+            expected_epoch: int | None = None
+            if self._epoch_provider is not None:
+                epoch_after = int(self._epoch_provider(unit))
+                # Se a resposta não é exceção e a controladora nem avançou a época para o pedido atual,
+                # qualquer resposta normal recebida é obrigatoriamente de pedido anterior (stale/delayed).
+                is_exception = bool(resp_pdu) and resp_pdu[0] == (fc | 0x80)
+                if not is_exception and epoch_after == epoch_before:
+                    self.stats.integrity_violations += 1
+                    msg = (
+                        f"STALE/UNSOLICITED RESPONSE porta={self.remote_port} unit={unit}: "
+                        f"pedido atual nao avancou epoca ({epoch_before} -> {epoch_after})"
+                    )
+                    if len(self.stats.violation_samples) < 20:
+                        self.stats.violation_samples.append(msg)
+                    return "integrity_violation", elapsed, resp_pdu
+                expected_epoch = epoch_after
+
             ok, detail, obs_epoch = verify_oracle_response(
                 self.remote_port,
                 unit,
@@ -162,7 +173,7 @@ class RapidClient:
                 count,
                 fc,
                 resp_pdu,
-                min_epoch_exclusive=min_epoch_excl,
+                expected_epoch=expected_epoch,
             )
             if not ok:
                 self.stats.integrity_violations += 1

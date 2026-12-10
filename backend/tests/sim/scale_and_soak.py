@@ -15,7 +15,7 @@ from .controller import ModbusBusSimulator, UnitFaultRule
 from .metrics import ProcessMetricsCollector, summarize_ms
 from .modem import ReverseTcpModem
 from .rapid_client import RapidClient
-from .scenarios import build_topology, evaluate_scale_thresholds
+from .scenarios import _classify_startup_error, build_topology, evaluate_scale_thresholds
 
 
 async def run_multi_instance_scale(
@@ -84,7 +84,38 @@ async def run_multi_instance_scale(
             )
 
         t0 = time.monotonic()
-        pids = await asyncio.gather(*(s.start(ready_timeout_s=max(30.0, len(s.topology) * 0.25)) for s in suts))
+        try:
+            pids = await asyncio.gather(*(s.start(ready_timeout_s=max(30.0, len(s.topology) * 0.25)) for s in suts))
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            err_text = str(exc)
+            err_code = _classify_startup_error(err_text)
+            err_last = err_text.strip().splitlines()[-1] if err_text.strip() else err_code
+            failed_result = {
+                "scenario": f"scale-{generators}g-{total_ports}p-{len(suts)}inst",
+                "platform": platform.platform(),
+                "python": platform.python_version(),
+                "unix_control_socket_skipped": any(s.unix_control_socket_skipped for s in suts),
+                "generators": generators,
+                "ports": total_ports,
+                "instances": len(suts),
+                "admission_ports_configured": sum(m["admission_ports"] for m in per_instance_meta),
+                "admission_ports_active": 0,
+                "startup_failed": True,
+                "startup_error_code": err_code,
+                "startup_error_summary": err_last,
+                "startup_error_detail": err_text[-1200:],
+                "requests_total": 0,
+                "responses_ok": 0,
+                "integrity_violations": 0,
+                "read_latency": summarize_ms([]),
+                "process_metrics": {},
+            }
+            passed, failures, missing, status = evaluate_scale_thresholds(failed_result)
+            failed_result["thresholds_passed"] = passed
+            failed_result["threshold_failures"] = failures
+            failed_result["missing_metrics"] = missing
+            failed_result["evaluation_status"] = status
+            return failed_result
         startup_s = round(time.monotonic() - t0, 3)
 
         for sut, pid in zip(suts, pids):
@@ -222,9 +253,11 @@ async def run_multi_instance_scale(
             },
             "per_instance": inst_summaries,
         }
-        thresholds_passed, threshold_failures = evaluate_scale_thresholds(result)
+        thresholds_passed, threshold_failures, missing_metrics, eval_status = evaluate_scale_thresholds(result)
         result["thresholds_passed"] = thresholds_passed
         result["threshold_failures"] = threshold_failures
+        result["missing_metrics"] = missing_metrics
+        result["evaluation_status"] = eval_status
         return result
     finally:
         await asyncio.gather(*(c.stop() for c in all_clients), return_exceptions=True)
@@ -372,7 +405,8 @@ async def run_soak_test(
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
             "integrity_violations": total_viol,
             "rss_growth_pct": rss_growth_pct,
-            "rss_growth_passed": rss_growth_pct is None or rss_growth_pct < 5.0,
+            "rss_growth_passed": rss_growth_pct is not None and rss_growth_pct < 5.0,
+            "h12_full_24h_compliant": duration_s >= 86400.0,
             "read_latency": summarize_ms(all_latencies),
             "process_metrics": collector.summary(),
         }

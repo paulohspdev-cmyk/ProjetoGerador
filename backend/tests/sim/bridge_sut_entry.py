@@ -39,8 +39,17 @@ async def _loop_lag_probe(stop_event: asyncio.Event) -> None:
             recent = all_lags[-40:]
             ordered = sorted(recent)
             p95 = ordered[int(0.95 * (len(ordered) - 1))] if ordered else 0.0
+            fd_limit: int | None = None
+            if platform.system() == "Linux":
+                try:
+                    import resource
+
+                    fd_limit = int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+                except Exception:
+                    fd_limit = None
             payload = {
                 "asyncio_tasks": len(asyncio.all_tasks()),
+                "fd_limit": fd_limit,
                 "loop_lag_p95_ms": round(p95, 3),
                 "loop_lag_max_ms": round(max(recent), 3) if recent else 0.0,
                 "recent_lags_ms": recent[-10:],

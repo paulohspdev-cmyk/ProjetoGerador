@@ -198,10 +198,12 @@ class ProcessMetricsCollector:
         tasks = [s["asyncio_tasks"] for s in self.samples if s["asyncio_tasks"] is not None]
 
         all_lags: list[float] = []
+        fd_limit: int | None = None
         if self.telemetry_file is not None and self.telemetry_file.exists():
             try:
                 final_internal = json.loads(self.telemetry_file.read_text(encoding="utf-8"))
                 all_lags = [float(x) for x in final_internal.get("all_lags_ms", [])]
+                fd_limit = final_internal.get("fd_limit")
             except Exception:
                 pass
 
@@ -216,6 +218,7 @@ class ProcessMetricsCollector:
             "fds_or_handles_start": fds[0] if fds else None,
             "fds_or_handles_end": fds[-1] if fds else None,
             "fds_or_handles_max": max(fds) if fds else None,
+            "fd_limit": fd_limit,
             "asyncio_tasks_max": max(tasks) if tasks else None,
             "asyncio_tasks_end": tasks[-1] if tasks else None,
             "event_loop_lag": summarize_ms(all_lags),

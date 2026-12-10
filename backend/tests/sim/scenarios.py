@@ -75,52 +75,104 @@ def _can_bind_secondary_loopback(ip: str = "127.0.0.2") -> bool:
         return False
 
 
-def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str]]:
-    """Aplica os limiares H08/H12 (FAB-0092) ao resultado de escala sem mascarar atrasos."""
+def _classify_startup_error(message: str) -> str:
+    lower = message.lower()
+    if "256 portas de admissão" in lower or "ampla demais" in lower:
+        return "RK05_ADMISSION_PORT_LIMIT"
+    if "too many open files" in lower or "emfile" in lower:
+        return "EMFILE_NOFILE_LIMIT"
+    return "SUT_STARTUP_FAILED"
+
+
+def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str], list[str], str]:
+    """Aplica os limiares H08/H12 (FAB-0092) com rigor: métrica obrigatória ausente NUNCA passa.
+
+    Retorna ``(passed, failures, missing_metrics, status)`` onde ``status`` é
+    ``"PASSOU"``, ``"FALHOU"`` ou ``"NAO_MEDIDO"``.
+    """
     failures: list[str] = []
+    missing: list[str] = []
+
+    if result.get("startup_failed"):
+        code = result.get("startup_error_code") or "SUT_STARTUP_FAILED"
+        failures.append(f"{code}: {result.get('startup_error_summary') or 'falha no boot da bridge'}")
+        return False, failures, missing, "FALHOU"
+
     gens = int(result.get("generators") or 0)
-    viol = int(result.get("integrity_violations") or 0)
-    if viol != 0:
+    reqs = int(result.get("requests_total") or 0)
+    if reqs <= 0:
+        missing.append("requests_total=0 (nenhuma requisicao executada)")
+
+    viol = result.get("integrity_violations")
+    if viol is None:
+        missing.append("integrity_violations ausente")
+    elif int(viol) != 0:
         failures.append(f"integrity_violations={viol} (esperado 0)")
 
-    succ = float(result.get("success_rate_pct") or 0.0)
-    if succ < 99.9:
+    succ = result.get("success_rate_pct")
+    if succ is None:
+        missing.append("success_rate_pct ausente")
+    elif float(succ) < 99.9:
         failures.append(f"success_rate_pct={succ}% (< 99.9%)")
 
     offered = float(result.get("offered_rate_target_req_s") or 0.0)
     achieved = float(result.get("throughput_req_per_s") or 0.0)
-    if offered > 0 and achieved < offered * 0.85:
-        failures.append(f"throughput={achieved} req/s (< 85% da carga oferecida {offered} req/s)")
+    if offered <= 0:
+        missing.append("offered_rate_target_req_s ausente")
+    elif achieved < offered * 0.95:
+        failures.append(f"throughput={achieved} req/s (< 95% da carga oferecida {offered} req/s)")
 
     pm = result.get("process_metrics") or {}
     lag = pm.get("event_loop_lag") or {}
     lag_p95 = lag.get("p95_ms")
     lag_max = lag.get("max_ms")
-    if lag_p95 is not None and lag_p95 >= 20.0:
+    if lag_p95 is None:
+        missing.append("event_loop_lag.p95_ms ausente")
+    elif lag_p95 >= 20.0:
         failures.append(f"event_loop_lag.p95={lag_p95}ms (>= 20ms)")
-    if lag_max is not None and lag_max >= 150.0:
+    if lag_max is None:
+        missing.append("event_loop_lag.max_ms ausente")
+    elif lag_max >= 150.0:
         failures.append(f"event_loop_lag.max={lag_max}ms (>= 150ms)")
 
     rl = result.get("read_latency") or {}
     base_lat = float(result.get("base_latency_ms") or 0.0)
     p95_limit = 25.0 if gens <= 200 else 50.0
     p99_limit = 100.0 if gens <= 200 else 150.0
-    if rl.get("p95_ms") is not None and (rl["p95_ms"] - base_lat) >= p95_limit:
+    if rl.get("p95_ms") is None:
+        missing.append("read_latency.p95_ms ausente")
+    elif (rl["p95_ms"] - base_lat) >= p95_limit:
         failures.append(f"overhead.p95={round(rl['p95_ms'] - base_lat, 2)}ms (>= {p95_limit}ms)")
-    if rl.get("p99_ms") is not None and (rl["p99_ms"] - base_lat) >= p99_limit:
+    if rl.get("p99_ms") is None:
+        missing.append("read_latency.p99_ms ausente")
+    elif (rl["p99_ms"] - base_lat) >= p99_limit:
         failures.append(f"overhead.p99={round(rl['p99_ms'] - base_lat, 2)}ms (>= {p99_limit}ms)")
 
     cpu_limit = 30.0 if gens <= 50 else 80.0
     cpu_avg = pm.get("cpu_pct_avg")
-    if cpu_avg is not None and cpu_avg >= cpu_limit:
+    if cpu_avg is None:
+        missing.append("cpu_pct_avg ausente")
+    elif cpu_avg >= cpu_limit:
         failures.append(f"cpu_pct_avg={cpu_avg}% (>= {cpu_limit}%)")
+
+    fds_max = pm.get("fds_or_handles_max")
+    fd_limit = pm.get("fd_limit")
+    if fds_max is None:
+        missing.append("fds_or_handles_max ausente")
+    elif fd_limit is not None and fd_limit > 0:
+        if fds_max > int(fd_limit * 0.75):
+            failures.append(f"open_fds={fds_max} (> 75% de fd_limit={fd_limit})")
 
     adm_cfg = int(result.get("admission_ports_configured") or 0)
     adm_act = int(result.get("admission_ports_active") or 0)
     if adm_cfg > 0 and adm_act < adm_cfg:
         failures.append(f"admission_ports_active={adm_act} (< configurado {adm_cfg})")
 
-    return len(failures) == 0, failures
+    if failures:
+        return False, failures, missing, "FALHOU"
+    if missing:
+        return False, failures, missing, "NAO_MEDIDO"
+    return True, failures, missing, "PASSOU"
 
 
 async def run_scale_scenario(
@@ -149,7 +201,38 @@ async def run_scale_scenario(
     )
 
     started_wall = time.monotonic()
-    sut_pid = await sut.start(ready_timeout_s=max(30.0, len(topology) * 0.25))
+    try:
+        sut_pid = await sut.start(ready_timeout_s=max(30.0, len(topology) * 0.25))
+    except (RuntimeError, TimeoutError, OSError) as exc:
+        err_text = str(exc)
+        err_code = _classify_startup_error(err_text)
+        err_last_line = err_text.strip().splitlines()[-1] if err_text.strip() else err_code
+        await sut.stop()
+        failed_result = {
+            "scenario": f"scale-{generators}g-{len(topology)}p",
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "unix_control_socket_skipped": sut.unix_control_socket_skipped,
+            "generators": generators,
+            "ports": len(topology),
+            "admission_ports_configured": len(admission_ports),
+            "admission_ports_active": 0,
+            "startup_failed": True,
+            "startup_error_code": err_code,
+            "startup_error_summary": err_last_line,
+            "startup_error_detail": err_text[-1200:],
+            "requests_total": 0,
+            "responses_ok": 0,
+            "integrity_violations": 0,
+            "read_latency": summarize_ms([]),
+            "process_metrics": {},
+        }
+        passed, failures, missing, status = evaluate_scale_thresholds(failed_result)
+        failed_result["thresholds_passed"] = passed
+        failed_result["threshold_failures"] = failures
+        failed_result["missing_metrics"] = missing
+        failed_result["evaluation_status"] = status
+        return failed_result
     startup_s = round(time.monotonic() - started_wall, 3)
 
     collector = ProcessMetricsCollector(pid=sut_pid, telemetry_file=sut.telemetry_file, interval_s=0.5)
@@ -253,9 +336,11 @@ async def run_scale_scenario(
             "read_latency": summarize_ms(all_latencies),
             "process_metrics": collector.summary(),
         }
-        thresholds_passed, threshold_failures = evaluate_scale_thresholds(result)
+        thresholds_passed, threshold_failures, missing_metrics, eval_status = evaluate_scale_thresholds(result)
         result["thresholds_passed"] = thresholds_passed
         result["threshold_failures"] = threshold_failures
+        result["missing_metrics"] = missing_metrics
+        result["evaluation_status"] = eval_status
         return result
     finally:
         await asyncio.gather(*(c.stop() for c in clients), return_exceptions=True)

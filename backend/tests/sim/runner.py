@@ -22,7 +22,7 @@ from .h_criteria import run_h01_to_h12_suite
 from .protocol import verify_oracle_epoch_contract
 from .report_fmt import compare_reports, render_summary_markdown
 from .scale_and_soak import run_multi_instance_scale, run_soak_test
-from .scenarios import run_fault_injection_suite, run_scale_scenario
+from .scenarios import evaluate_scale_thresholds, run_fault_injection_suite, run_scale_scenario
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -109,8 +109,15 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         ok = result["integrity_violations"] == 0 and result["rss_growth_passed"] and result["responses_ok"] > 0
         return (0 if ok else 1), result
 
-    # self-test: contrato do oráculo 1:1 + escala pequena (8g, 4s, admissão ativa) + bateria de falhas
+    # self-test: contrato do oráculo EXATO 1:1 + avaliador H12 rejeita métricas ausentes + smoke + falhas
     verify_oracle_epoch_contract()
+    passed_missing, _f, missing_list, status_missing = evaluate_scale_thresholds(
+        {"generators": 50, "requests_total": 100, "integrity_violations": 0, "success_rate_pct": 100.0,
+         "offered_rate_target_req_s": 50.0, "throughput_req_per_s": 50.0, "read_latency": {}, "process_metrics": {}}
+    )
+    assert not passed_missing and status_missing == "NAO_MEDIDO" and len(missing_list) >= 5, (
+        passed_missing, status_missing, missing_list
+    )
     scale_res = await run_scale_scenario(
         8,
         units_per_port=2,
