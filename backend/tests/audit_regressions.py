@@ -1663,3 +1663,17 @@ rtu_session = subprocess.run(
 )
 assert rtu_session.returncode == 0, rtu_session.stdout
 print("Sessão RTU no reverse TCP (RCG-06 A01/A02): OK")
+
+# RCG-06 FAB-0073: observabilidade RTU (geração de sessão, classes descartadas, 1ª resposta).
+rtu_observability = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rtu_observability.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env=bridge_stop_env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=120,
+    check=False,
+)
+assert rtu_observability.returncode == 0, rtu_observability.stdout
+print("Observabilidade RTU para o ensaio de campo (RCG-06 FAB-0073): OK")

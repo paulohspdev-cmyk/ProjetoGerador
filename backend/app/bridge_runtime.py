@@ -391,6 +391,36 @@ def _rtu_frame(unit: int, pdu: bytes) -> bytes:
     return body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
 
 
+def _describe_rtu_frames(data: bytes, limit: int = 8) -> list[str]:
+    """Classes (Unit/FC/byte count/CRC) dos frames RTU em `data`; só para log (RCG-06 FAB-0073)."""
+    out: list[str] = []
+    i = 0
+    while i + 2 <= len(data) and len(out) < limit:
+        unit, function = data[i], data[i + 1]
+        if function & 0x80:
+            size, byte_count = 5, None
+        elif function in bridge.READ_FUNCTIONS and i + 3 <= len(data):
+            byte_count = data[i + 2]
+            size = 5 + byte_count
+        else:
+            break
+        frame = data[i:i + size]
+        if len(frame) < size:
+            break
+        try:
+            _validate_rtu_crc(frame)
+            crc = "ok"
+        except ValueError:
+            crc = "inválido"
+        out.append(
+            f"Unit {unit} FC{function:02X}" + (f" bc={byte_count}" if byte_count is not None else "") + f" crc={crc}"
+        )
+        i += size
+    if i < len(data):
+        out.append(f"{len(data) - i} bytes não delimitáveis")
+    return out
+
+
 class RtuCorrelationLost(ConnectionError):
     """RCG-06 A01: o enlace RTU não silenciou; a sessão é restabelecida."""
 
@@ -825,6 +855,11 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self.rtu_session_reopens = 0
         self.rtu_blocked_without_probe = 0
         self.rtu_correlation_resets = 0
+        # Observabilidade (FAB-0073): geração da sessão TCP, idade e 1ª resposta por Unit.
+        self.rtu_session_generation = 0
+        self._rtu_session_started_mono = None
+        self._rtu_first_response: dict[int, dict] = {}
+        self._rtu_last_first_response: dict | None = None
 
     def _rtu_session_state(self) -> None:
         reader = self.remote_reader
@@ -833,6 +868,20 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             # Sessão nova: estado zerado; drenagem até silêncio antes do 1º envio.
             self._rtu_dirty = reader is not None
             self._rtu_stale = {}
+            self._rtu_first_response = {}
+            if reader is not None:
+                self.rtu_session_generation += 1
+                self._rtu_session_started_mono = time.monotonic()
+                bridge.log(f"porta {self.remote_port}: sessão RTU iniciada {self._rtu_tag()}")
+
+    def _rtu_tag(self) -> str:
+        """Marca de observabilidade: geração da sessão, idade e horário UTC (ms)."""
+        now = time.time()
+        age = ""
+        if self._rtu_session_started_mono is not None:
+            age = f" t+{int((time.monotonic() - self._rtu_session_started_mono) * 1000)}ms"
+        stamp = time.strftime("%H:%M:%S", time.gmtime(now)) + f".{int((now % 1) * 1000):03d}Z"
+        return f"sess={self.rtu_session_generation}{age} utc={stamp}"
 
     def _mark_rtu_stale(self, reader, unit: int, function: int, byte_count: int) -> None:
         """Registra resposta possivelmente tardia, só se o estado ainda for desta sessão."""
@@ -878,6 +927,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         bridge.log(
             f"porta {self.remote_port}: descartando frame RTU ({why}) Unit {unit} FC{function:02X}"
             + (f" byte_count={byte_count}" if byte_count is not None else "")
+            + f" {self._rtu_tag()}"
         )
 
     def _check_rtu_pair(self, reader, writer, where: str) -> None:
@@ -891,6 +941,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         loop = asyncio.get_running_loop()
         limit = loop.time() + self.rtu_drain_limit
         drained = 0
+        sample = bytearray()
         while True:
             self._check_rtu_pair(reader, writer, "durante a drenagem")
             if loop.time() >= limit:
@@ -910,10 +961,14 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 self._check_rtu_pair(reader, writer, "durante a drenagem")
                 raise ConnectionError("modem fechou a conexão durante a drenagem RTU")
             drained += len(data)
+            if len(sample) < 4096:
+                sample.extend(data[: 4096 - len(sample)])
         if drained:
             self.rtu_drained_bytes += drained
+            classes = "; ".join(_describe_rtu_frames(bytes(sample))) or "sem frame delimitável"
             bridge.log(
-                f"porta {self.remote_port}: {drained} bytes RTU antigos descartados antes do envio"
+                f"porta {self.remote_port}: {drained} bytes RTU antigos descartados antes do envio "
+                f"[{classes}] {self._rtu_tag()}"
             )
         return drained
 
@@ -1012,7 +1067,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 }
                 self._mark_rtu_stale(reader, unit, function, quantity * 2)
                 bridge.log(
-                    f"porta {self.remote_port}: EVENTO sonda RTU expirada Unit {unit} FC{function:02d} "
+                    f"porta {self.remote_port}: EVENTO sonda RTU expirada {self._rtu_tag()} Unit {unit} FC{function:02d} "
                     f"qtd {quantity}; Unit segue bloqueado, sessão mantida"
                 )
             raise RtuUnitBlocked(f"Unit {unit} sem resposta à sonda") from None
@@ -1026,7 +1081,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self.rtu_session_reopens += 1
         bridge.log(
             f"porta {self.remote_port}: Unit {unit} respondeu à sonda após timeout; "
-            "fechando sessão TCP sem entregar dados (barreira RCG-06 A01)"
+            f"fechando sessão TCP sem entregar dados (barreira RCG-06 A01) {self._rtu_tag()}"
         )
         await self.clear_remote(only_writer=writer)
         raise RtuSessionBarrier(f"porta {self.remote_port}: sessão reaberta para limpar Unit {unit}")
@@ -1080,6 +1135,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             register_count = struct.unpack(">H", pdu[3:5])[0]
             expected_byte_count = int(register_count) * 2
 
+        sent_at = time.monotonic()
         try:
             response = await self._read_rtu_response(
                 int(unit),
@@ -1087,10 +1143,34 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 expected_byte_count=expected_byte_count,
                 reader=reader,
             )
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, ValueError):
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, ValueError) as exc:
             self._check_rtu_pair(reader, writer, "durante a leitura")
+            if isinstance(exc, asyncio.TimeoutError) and len(pdu) >= 5:
+                address, quantity = struct.unpack(">HH", pdu[1:5])
+                bridge.log(
+                    f"porta {self.remote_port}: timeout RTU classe pendente Unit {int(unit)} "
+                    f"FC{function:02d} endereço={address} qtd={quantity} bc={expected_byte_count} "
+                    f"{self._rtu_tag()}"
+                )
             raise
         self._check_rtu_pair(reader, writer, "antes de entregar a resposta")
+        if int(unit) not in self._rtu_first_response:
+            latency_ms = int((time.monotonic() - sent_at) * 1000)
+            record = {
+                "unit": int(unit),
+                "function": int(function),
+                "session": self.rtu_session_generation,
+                "latencyMs": latency_ms,
+                "sessionAgeMs": int((time.monotonic() - self._rtu_session_started_mono) * 1000)
+                if self._rtu_session_started_mono is not None else None,
+                "at": int(time.time()),
+            }
+            self._rtu_first_response[int(unit)] = record
+            self._rtu_last_first_response = record
+            bridge.log(
+                f"porta {self.remote_port}: primeira resposta válida da sessão Unit {int(unit)} "
+                f"FC{function:02d} latência={latency_ms}ms {self._rtu_tag()}"
+            )
         return response
 
     def snapshot(self):
@@ -1108,6 +1188,11 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             "rtuLastProbeExpired": self.rtu_last_probe_expired,
             "rtuSessionReopens": self.rtu_session_reopens,
             "rtuBlockedWithoutProbe": self.rtu_blocked_without_probe,
+            "rtuSessionGeneration": self.rtu_session_generation,
+            "rtuSessionAgeSeconds": round(time.monotonic() - self._rtu_session_started_mono, 3)
+            if self._rtu_session_started_mono is not None else None,
+            "rtuFirstResponses": sorted(self._rtu_first_response.values(), key=lambda r: r["unit"]),
+            "rtuLastFirstResponse": self._rtu_last_first_response,
             "rtuCorrelationResets": self.rtu_correlation_resets,
         }
 
