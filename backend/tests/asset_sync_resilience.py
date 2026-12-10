@@ -39,6 +39,16 @@ def make_generator(tag: str, port: int, unit: int = 1) -> dict:
     )
 
 
+def make_legacy_conflict(tag: str, port: int) -> dict:
+    """Simula conflito JÁ gravado no banco (antes da validação ou fora da API)."""
+    original = db._validate_generator_tag_against_assets
+    db._validate_generator_tag_against_assets = lambda _conn, _record: None
+    try:
+        return make_generator(tag, port)
+    finally:
+        db._validate_generator_tag_against_assets = original
+
+
 def mirrored(generator_id: str) -> dict | None:
     for asset in domain_store.list_assets():
         if asset.get("legacy_generator_id") == generator_id:
@@ -53,7 +63,7 @@ domain_store.sync_legacy_generators()
 assert mirrored(good["id"]) is not None
 
 # O estado conflitante pode já existir no banco (criado antes da validação ou fora da API).
-clash = make_generator("gmg-01", 15002)
+clash = make_legacy_conflict("gmg-01", 15002)
 synced = domain_store.sync_legacy_generators()  # antes: sqlite3.IntegrityError
 assert mirrored(clash["id"]) is None, "gerador conflitante não pode sobrescrever o asset avulso"
 assert mirrored(good["id"]) is not None, "gerador saudável deve continuar espelhado"
@@ -90,7 +100,7 @@ assert synced == 1, synced
 assert mirrored(good["id"]) is not None, "espelho anterior da linha ruim permanece intacto"
 print("A08 linha inválida pulada; demais sincronizadas: OK")
 
-conflicting = make_generator("GMG-01", 15003)  # conflita de novo com o asset avulso
+conflicting = make_legacy_conflict("GMG-01", 15003)  # conflita de novo com o asset avulso
 assert domain_store.sync_legacy_generators() >= 1  # demais linhas seguem
 
 # Reconfiguração depende do espelho do SEU gerador para decidir o rollback.
@@ -101,5 +111,85 @@ except ValueError as exc:
     assert "GMG-01" in str(exc)
 assert domain_store.sync_legacy_generators(require_generator_id=late["id"]) >= 1
 print("Sync exigido por gerador (rollback da reconfiguração) continua estrito: OK")
+
+
+# --- B02 corrida: checagem e gravação na MESMA transação (revisão Q01 do #282) ---------
+import threading  # noqa: E402
+
+from app import db as _db  # noqa: E402
+
+
+def run_paused(target, hook_owner, hook_name, other):
+    """Pausa `target` DENTRO da transação de escrita (após a checagem) e roda `other`."""
+    inside = threading.Event()
+    release = threading.Event()
+    original = getattr(hook_owner, hook_name)
+
+    def paused(*args, **kwargs):
+        result = original(*args, **kwargs)
+        inside.set()
+        assert release.wait(10), "teste travou"
+        return result
+
+    setattr(hook_owner, hook_name, paused)
+    outcome = {}
+
+    def first():
+        try:
+            outcome["first"] = target()
+        except Exception as exc:  # noqa: BLE001
+            outcome["first"] = exc
+
+    def second():
+        try:
+            outcome["second"] = other()
+        except Exception as exc:  # noqa: BLE001
+            outcome["second"] = exc
+
+    t1 = threading.Thread(target=first)
+    t1.start()
+    assert inside.wait(10), "primeira escrita não chegou à checagem"
+    setattr(hook_owner, hook_name, original)  # a segunda usa a checagem normal
+    t2 = threading.Thread(target=second)
+    t2.start()
+    t2.join(0.5)
+    assert t2.is_alive(), "segunda escrita deveria esperar a transação da primeira (BEGIN IMMEDIATE)"
+    release.set()
+    t1.join(10)
+    t2.join(20)
+    return outcome["first"], outcome["second"]
+
+
+# Gerador grava primeiro; asset com a mesma tag chega no meio da transação.
+gen_first, asset_second = run_paused(
+    lambda: make_generator("RACE-1", 15011),
+    _db,
+    "_validate_generator_tag_against_assets",
+    lambda: domain_store.create_asset({"tag": "race-1", "name": "Concorrente", "kind": "other"}, actor="test"),
+)
+assert isinstance(gen_first, dict) and gen_first["tag"] == "RACE-1", gen_first
+assert isinstance(asset_second, ValueError) and "RACE-1" in str(asset_second), asset_second
+domain_store.sync_legacy_generators(require_generator_id=gen_first["id"])
+assert mirrored(gen_first["id"]) is not None, "gerador vencedor precisa estar espelhado"
+
+# Asset grava primeiro; gerador com a mesma tag chega no meio da transação.
+asset_first, gen_second = run_paused(
+    lambda: domain_store.create_asset({"tag": "RACE-2", "name": "Avulso", "kind": "other"}, actor="test"),
+    domain_store,
+    "_ensure_asset_tag_free_of_generators",
+    lambda: make_generator("race-2", 15012),
+)
+assert isinstance(asset_first, dict) and asset_first["tag"] == "RACE-2", asset_first
+assert isinstance(gen_second, _db.GeneratorTagConflictError), gen_second
+assert not [g for g in _db.list_generators() if g["tag"] == "RACE-2"], "gerador perdedor não pode ter sido gravado"
+
+# Renomear asset para a tag de um gerador também é recusado na transação.
+try:
+    domain_store.update_asset(asset_first["id"], {"tag": "race-1"}, actor="test")
+    raise AssertionError("renomear asset para tag de gerador deveria falhar")
+except ValueError as exc:
+    assert "RACE-1" in str(exc)
+assert domain_store.get_asset(asset_first["id"])["tag"] == "RACE-2"
+print("B02 corrida gerador x asset: checagem e gravação na mesma transação, nos dois sentidos: OK")
 
 print("RC Geradores sync de assets tolerante (B02/A08): OK")
