@@ -328,3 +328,12 @@ _i4 = _ka_subprocess.run(
 )
 assert _i4.returncode == 0, _i4.stdout
 print("Parada dos sockets de controle com prazo (RCG-07 Setor 4.7 / I4): OK")
+
+# Q01 rev.40: parada com comando em curso responde explicitamente (processo separado).
+_i4c = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_control_stop_command.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _i4c.returncode == 0, _i4c.stdout
+print("Parada com comando em curso: indeterminate/notSent explícitos (Q01 rev.40): OK")

@@ -213,7 +213,31 @@ def _abort_writer(writer) -> None:
 # o resto é abortado e a espera final tem prazo. Total <= RC_BRIDGE_CONTROL_STOP_TIMEOUT.
 CONTROL_STOP_TIMEOUT = float(_env_int("RC_BRIDGE_CONTROL_STOP_TIMEOUT", 3, 1, 10))
 control_clients: dict[str, set] = {}
+control_client_states: dict = {}  # writer -> estado do cliente (escrito/cancelado/respondido)
 control_stop_stats: dict[str, dict] = {}
+_control_client: contextvars.ContextVar = contextvars.ContextVar("rc_control_client", default=None)
+
+
+class ControlShutdownAbort(PermissionError):
+    """A parada cancelou o cliente ANTES da 1ª escrita: nada foi escrito no equipamento."""
+
+
+def mark_control_write() -> None:
+    """Q01 rev.40: chamado imediatamente antes da 1ª escrita de efeito, SEM await entre a checagem
+    e a marca. Se a parada já cancelou este cliente (e respondeu "não enviado"), recusa a escrita;
+    senão marca "escrito" e a parada passará a responder "indeterminate"."""
+    state = _control_client.get()
+    if state is None:
+        return
+    if state["cancelled"]:
+        raise ControlShutdownAbort("bridge encerrando: comando cancelado antes da escrita; nada escrito")
+    state["written"] = True
+
+
+def control_reply_taken() -> bool:
+    """True se a parada já respondeu a este cliente (o handler não escreve outra resposta)."""
+    state = _control_client.get()
+    return bool(state and state["replied"])
 
 
 def tracked_control_handler(name: str, handler):
@@ -221,13 +245,34 @@ def tracked_control_handler(name: str, handler):
     clients = control_clients.setdefault(name, set())
 
     async def run(reader, writer):
+        state = {"name": name, "written": False, "cancelled": False, "replied": False}
+        _control_client.set(state)  # contexto da task deste cliente
         clients.add(writer)
+        control_client_states[writer] = state
         try:
             await handler(reader, writer)
         finally:
             clients.discard(writer)
+            control_client_states.pop(writer, None)
 
     return run
+
+
+def _shutdown_reply(state: dict) -> dict:
+    if state["written"]:
+        # B3: já escrito no equipamento -> nunca "recusado"; o diário ("sent") bloqueia reenvio.
+        return {
+            "ok": False, "accepted": False, "state": "indeterminate", "commandState": "indeterminate",
+            "written": True, "resendBlocked": not state["name"].startswith("ig4-lab"), "reason": "shutdown",
+            "error": ("bridge encerrando com o comando já escrito no equipamento; resultado "
+                      "indeterminado; não reenvie: aguarde a leitura de estado"),
+        }
+    state["cancelled"] = True  # qualquer escrita posterior deste cliente é recusada
+    return {
+        "ok": False, "accepted": False, "state": "rejected", "commandState": "rejected",
+        "written": False, "notSent": True, "resendBlocked": False, "reason": "shutdown",
+        "error": "bridge encerrando; comando não enviado ao equipamento",
+    }
 
 
 async def stop_control_listener(server, name: str, timeout: float | None = None) -> dict:
@@ -244,6 +289,29 @@ async def stop_control_listener(server, name: str, timeout: float | None = None)
         while clients and loop.time() < grace_until:
             await asyncio.sleep(0.02)
         result["finishedInGrace"] = result["clientsAtStop"] - len(clients)
+        # Q01 rev.40: resposta explícita antes de fechar. Estados decididos e marcados TODOS antes
+        # de qualquer await (sem corrida com mark_control_write); depois envio com prazo e abort.
+        replied = []
+        for writer in list(clients):
+            state = control_client_states.get(writer)
+            if state is None or state["replied"]:
+                continue
+            reply = _shutdown_reply(state)
+            state["replied"] = True
+            result["indeterminate" if state["written"] else "notSent"] = (
+                result.get("indeterminate" if state["written"] else "notSent", 0) + 1
+            )
+            try:
+                writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+                replied.append(writer)
+            except Exception:
+                pass
+        if replied:
+            budget = max(0.05, min(0.5, started + limit - loop.time() - 0.1))
+            await asyncio.gather(
+                *(drain_with_deadline(w, f"socket {name} (parada)", budget) for w in replied),
+                return_exceptions=True,
+            )
         for writer in list(clients):
             _abort_writer(writer)
             result["aborted"] += 1
@@ -952,6 +1020,7 @@ def authorize_command_write() -> dict:
                 "nada escrito"
             )
     ensure_deadline()
+    mark_control_write()  # Q01 rev.40: parada em curso já respondeu "não enviado" -> sem escrita
     trace = scope.get("trace")
     if trace is not None:
         # RCG-07 FAB-0089 (B3/N08): a partir daqui o controlador pode receber a escrita; qualquer
@@ -2604,8 +2673,9 @@ async def handle_control(reader, writer):
         log(f"controle privilegiado recusado: {exc}")
     finally:
         try:
-            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await drain_with_deadline(writer, "socket de controle")
+            if not control_reply_taken():  # a parada já respondeu explicitamente (rev.40)
+                writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+                await drain_with_deadline(writer, "socket de controle")
         except Exception:
             pass
         writer.close()

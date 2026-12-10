@@ -1483,6 +1483,7 @@ async def handle_ig4_lab_control(reader, writer):
         if port_bridge.remote_writer is None or port_bridge.remote_writer.is_closing():
             raise ConnectionError(f"modem da porta {port} está desconectado")
 
+        bridge.mark_control_write()  # rev.40: escrita a partir daqui -> parada responde indeterminate
         result = await port_bridge.ig4_lab_start(unit)
         response = {
             **result,
@@ -1517,8 +1518,9 @@ async def handle_ig4_lab_control(reader, writer):
         bridge.log(f"controle IG4 LAB recusado/falhou: {exc}")
     finally:
         try:
-            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await bridge.drain_with_deadline(writer, "socket IG4 LAB")
+            if not bridge.control_reply_taken():
+                writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+                await bridge.drain_with_deadline(writer, "socket IG4 LAB")
         except Exception:
             pass
         writer.close()
