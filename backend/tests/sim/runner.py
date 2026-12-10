@@ -380,20 +380,43 @@ async def verify_stop_cancellation_does_not_inflate_requests_sent() -> None:
         assert client.stats.requests_sent == client.stats.responses_ok, (
             f"stop() deixou pedido fantasma: sent={client.stats.requests_sent} ok={client.stats.responses_ok}"
         )
+        assert client.stats.cancelled_before_write == 0 and client.stats.cancelled_after_write == 0
 
-        # 2. Cancelamento forçado direto de read_once() em voo -> desconta requests_sent e registra cancelled_in_flight
+        # 2. Cancelamento ANTES de writer.write (em _ensure_connected) -> desconta requests_sent e soma cancelled_before_write
+        orig_connect = client._ensure_connected
+
+        async def slow_connect():
+            await asyncio.sleep(0.5)
+            return await orig_connect()
+
+        client._ensure_connected = slow_connect
         before_sent = client.stats.requests_sent
-        task = asyncio.create_task(client.read_once(1, 3, 1000, 4))
+        task_before = asyncio.create_task(client.read_once(1, 3, 1000, 4))
         await asyncio.sleep(0.02)
-        task.cancel()
+        task_before.cancel()
         try:
-            await task
+            await task_before
         except asyncio.CancelledError:
             pass
+        client._ensure_connected = orig_connect
         assert client.stats.requests_sent == before_sent, (
-            f"CancelledError inflou requests_sent: antes={before_sent} depois={client.stats.requests_sent}"
+            f"cancel antes de write inflou requests_sent: antes={before_sent} depois={client.stats.requests_sent}"
         )
-        assert client.stats.cancelled_in_flight == 1, client.stats.cancelled_in_flight
+        assert client.stats.cancelled_before_write == 1 and client.stats.cancelled_after_write == 0
+
+        # 3. Cancelamento DEPOIS de writer.write (aguardando resposta) -> NAO desconta requests_sent e soma cancelled_after_write
+        before_sent_after = client.stats.requests_sent
+        task_after = asyncio.create_task(client.read_once(1, 3, 1000, 4))
+        await asyncio.sleep(0.03)
+        task_after.cancel()
+        try:
+            await task_after
+        except asyncio.CancelledError:
+            pass
+        assert client.stats.requests_sent == before_sent_after + 1, (
+            f"cancel apos write descontou pedido ja escrito: antes={before_sent_after} depois={client.stats.requests_sent}"
+        )
+        assert client.stats.cancelled_after_write == 1 and client.stats.cancelled_in_flight == 2
     finally:
         await client.stop()
         server.close()
@@ -598,13 +621,14 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         rtu_ratio=0.5,
         duration_s=4.0,
         poll_interval_s=0.25,
-        admission_port_count=2,
+        admission_port_count=4,
     )
     faults_res = await run_fault_injection_suite()
     ok = (
         scale_res["integrity_violations"] == 0
         and scale_res["responses_ok"] > 0
-        and scale_res["admission_ports_active"] == 2
+        and scale_res["admission_ports_active"] == scale_res["ports"]
+        and scale_res["cancelled_after_write"] == 0
         and faults_res["all_passed"]
         and faults_res["integrity_violations"] == 0
     )

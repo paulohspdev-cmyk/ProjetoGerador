@@ -147,6 +147,7 @@ async def run_multi_instance_scale(
 
         all_latencies: list[float] = []
         total_reqs = total_ok = total_0b = total_tout = total_err = total_viol = 0
+        total_cancel_before = total_cancel_after = total_cancel_in_flight = 0
         violation_samples: list[str] = []
         for c in all_clients:
             all_latencies.extend(c.stats.latencies_ms)
@@ -155,6 +156,9 @@ async def run_multi_instance_scale(
             total_0b += c.stats.exceptions_0b
             total_tout += c.stats.client_timeouts
             total_err += c.stats.connection_errors
+            total_cancel_before += c.stats.cancelled_before_write
+            total_cancel_after += c.stats.cancelled_after_write
+            total_cancel_in_flight += c.stats.cancelled_in_flight
             total_viol += c.stats.integrity_violations
             for s in c.stats.violation_samples:
                 if len(violation_samples) < 20:
@@ -219,12 +223,18 @@ async def run_multi_instance_scale(
             "modems_connected": connected_count,
             "requests_total": total_reqs,
             "responses_ok": total_ok,
+            "cancelled_before_write": total_cancel_before,
+            "cancelled_after_write": total_cancel_after,
+            "cancelled_in_flight": total_cancel_in_flight,
             "success_rate_pct": round((total_ok / total_reqs) * 100.0, 2) if total_reqs else 0.0,
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
             "goodput_ok_per_s": round(total_ok / duration_s, 2) if duration_s > 0 else 0.0,
             "exceptions_0b": total_0b,
             "client_timeouts": total_tout,
             "client_conn_errors": total_err,
+            "cancelled_before_write": total_cancel_before,
+            "cancelled_after_write": total_cancel_after,
+            "cancelled_in_flight": total_cancel_in_flight,
             "integrity_violations": total_viol,
             "violation_samples": violation_samples,
             "read_latency": summarize_ms(all_latencies),
@@ -423,6 +433,9 @@ async def run_soak_test(
         total_reqs = sum(c.stats.requests_sent for c in clients)
         total_ok = sum(c.stats.responses_ok for c in clients)
         total_viol = sum(c.stats.integrity_violations for c in clients)
+        total_cancel_before = sum(c.stats.cancelled_before_write for c in clients)
+        total_cancel_after = sum(c.stats.cancelled_after_write for c in clients)
+        total_cancel_in_flight = sum(c.stats.cancelled_in_flight for c in clients)
         status_snapshot = sut.read_status()
         adm_act = len(status_snapshot.get("admissionPorts", []))
         offered_target = round(generators / poll_interval_s, 2) if poll_interval_s > 0 else 0.0
@@ -447,6 +460,9 @@ async def run_soak_test(
             "fault_events_injected": fault_events,
             "requests_total": total_reqs,
             "responses_ok": total_ok,
+            "cancelled_before_write": total_cancel_before,
+            "cancelled_after_write": total_cancel_after,
+            "cancelled_in_flight": total_cancel_in_flight,
             "success_rate_pct": round((total_ok / total_reqs) * 100.0, 2) if total_reqs else 0.0,
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
             "offered_vs_achieved_ratio": round(

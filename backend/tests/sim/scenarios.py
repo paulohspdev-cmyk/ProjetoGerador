@@ -165,7 +165,10 @@ def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str], list[str],
     if fds_max is None:
         missing.append("fds_or_handles_max ausente")
     if fd_limit is None or int(fd_limit) <= 0:
-        missing.append("fd_limit ausente ou invalido (H12 exige limite efetivo de FDs positivo)")
+        if platform.system() == "Windows":
+            missing.append("fd_limit ausente (limitacao Windows: sem RLIMIT_NOFILE POSIX)")
+        else:
+            missing.append("fd_limit ausente ou invalido (H12 exige limite efetivo de FDs positivo)")
     elif fds_max is not None and fds_max > int(int(fd_limit) * 0.75):
         failures.append(f"open_fds={fds_max} (> 75% de fd_limit={fd_limit})")
 
@@ -308,6 +311,9 @@ async def run_scale_scenario(
         total_other_exc = 0
         total_timeouts = 0
         total_conn_err = 0
+        total_cancel_before = 0
+        total_cancel_after = 0
+        total_cancel_in_flight = 0
         total_violations = 0
         violation_samples: list[str] = []
 
@@ -319,6 +325,9 @@ async def run_scale_scenario(
             total_other_exc += c.stats.exceptions_other
             total_timeouts += c.stats.client_timeouts
             total_conn_err += c.stats.connection_errors
+            total_cancel_before += c.stats.cancelled_before_write
+            total_cancel_after += c.stats.cancelled_after_write
+            total_cancel_in_flight += c.stats.cancelled_in_flight
             total_violations += c.stats.integrity_violations
             for sample in c.stats.violation_samples:
                 if len(violation_samples) < 20:
@@ -365,10 +374,21 @@ async def run_scale_scenario(
             "exceptions_other": total_other_exc,
             "client_timeouts": total_timeouts,
             "client_conn_errors": total_conn_err,
+            "cancelled_before_write": total_cancel_before,
+            "cancelled_after_write": total_cancel_after,
+            "cancelled_in_flight": total_cancel_in_flight,
             "bridge_timeouts": bridge_timeouts,
             "bridge_errors": bridge_errors,
             "integrity_violations": total_violations,
             "violation_samples": violation_samples,
+            "windows_limitations": (
+                [
+                    "AF_UNIX control socket pulado (asyncio.start_unix_server indisponivel no Windows)",
+                    "fd_limit POSIX (RLIMIT_NOFILE) indisponivel no Windows; validar H12 FDs em Linux",
+                ]
+                if platform.system() == "Windows"
+                else []
+            ),
             "read_latency": summarize_ms(all_latencies),
             "process_metrics": collector.summary(),
         }

@@ -26,6 +26,8 @@ class RapidPortStats:
     exceptions_other: int = 0
     client_timeouts: int = 0
     connection_errors: int = 0
+    cancelled_before_write: int = 0
+    cancelled_after_write: int = 0
     cancelled_in_flight: int = 0
     integrity_violations: int = 0
     window_boundary_resets: int = 0
@@ -171,9 +173,11 @@ class RapidClient:
             frame = encode_mbap(tid, unit, pdu)
             started = time.perf_counter()
             self.stats.requests_sent += 1
+            written_to_wire = False
             try:
                 reader, writer = await self._ensure_connected()
                 writer.write(frame)
+                written_to_wire = True
                 await writer.drain()
                 header = await asyncio.wait_for(reader.readexactly(7), self.request_timeout_s)
                 resp_tid, proto, length, resp_unit = struct.unpack(">HHHB", header)
@@ -181,10 +185,14 @@ class RapidClient:
                     raise ValueError(f"MBAP local inválido: proto={proto} length={length}")
                 resp_pdu = await asyncio.wait_for(reader.readexactly(length - 1), self.request_timeout_s)
             except asyncio.CancelledError:
-                # Parada/cancelamento do cliente em voo não é falha da bridge:
-                # desconta de requests_sent para não gerar falso negativo (ex.: 49/50 = 98% no H06).
-                self.stats.requests_sent = max(0, self.stats.requests_sent - 1)
                 self.stats.cancelled_in_flight += 1
+                if not written_to_wire:
+                    # Cancelado ANTES de escrever no fio: não foi enviado -> desconta de requests_sent.
+                    self.stats.requests_sent = max(0, self.stats.requests_sent - 1)
+                    self.stats.cancelled_before_write += 1
+                else:
+                    # Já escrito no fio: permanece contado em requests_sent e registrado em cancelled_after_write.
+                    self.stats.cancelled_after_write += 1
                 await self._close()
                 raise
             except TimeoutError:
