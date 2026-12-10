@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -72,37 +72,19 @@ class ModbusBusSimulator:
         self._custom_hooks: dict[int, Callable[[int, bytes], UnitFaultRule | None]] = {}
         self._unit_epoch: dict[int, int] = {int(u): 0 for u in self.units}
         self._last_served_meta: dict[int, tuple[int, int, int, int]] = {}
-        # Fila FIFO de épocas alocadas pelo cliente Rapid ao ENVIAR cada pedido por Unit.
-        # Cada item é (epoch, fc, address, count). Garante casamento 1:1 do pedido servido.
-        self._pending_epochs: dict[int, deque[tuple[int, int, int, int]]] = {
-            int(u): deque() for u in self.units
-        }
-        self._expired_epochs: set[int] = set()
+        # Correlação 100% pelo fio: mapa (unit, fc, wire_address, count) -> req_epoch (janela de 64.000 endereços).
+        # Elimina qualquer fila FIFO lateral: pedido que nunca chegou não consome nada; resposta tardia
+        # sempre responde com a época do próprio pedido recebido no fio!
+        self._wire_epoch_map: OrderedDict[tuple[int, int, int, int], int] = OrderedDict()
+        self._max_wire_entries = 64_000
 
-    def register_outgoing_request(self, unit: int, epoch: int, fc: int, address: int, count: int) -> None:
-        """Registra na fila do barramento a época alocada pelo cliente Rapid ao ENVIAR um pedido."""
-        q = self._pending_epochs.setdefault(int(unit), deque())
-        q.append((int(epoch), int(fc), int(address), int(count)))
-
-    def mark_request_expired(self, unit: int, epoch: int) -> None:
-        """Marca uma época como expirada (timeout ou Exception 0x0B) SEM removê-la da fila.
-
-        Um timeout ou 0x0B não comprova que o pedido deixou de poder chegar à controladora;
-        mantê-lo na fila garante que uma entrega tardia de A consuma a época expirada de A
-        e NUNCA consuma a época de um pedido posterior B.
-        """
-        self._expired_epochs.add(int(epoch))
-        if len(self._expired_epochs) > 50_000:
-            # Mantém as mais recentes em ensaios muito longos
-            self._expired_epochs = set(sorted(self._expired_epochs)[-25_000:])
-
-    def is_epoch_expired(self, epoch: int) -> bool:
-        return int(epoch) in self._expired_epochs
-
-    def clear_pending_requests(self) -> None:
-        """Descarta pedidos pendentes somente quando a sessão TCP do modem é fisicamente encerrada."""
-        for q in self._pending_epochs.values():
-            q.clear()
+    def bind_wire_request(self, unit: int, fc: int, address: int, count: int, epoch: int) -> None:
+        """Associa a identidade no fio ``(unit, fc, address, count)`` à época alocada ao ENVIAR."""
+        key = (int(unit), int(fc), int(address), int(count))
+        self._wire_epoch_map[key] = int(epoch)
+        self._wire_epoch_map.move_to_end(key)
+        while len(self._wire_epoch_map) > self._max_wire_entries:
+            self._wire_epoch_map.popitem(last=False)
 
     def current_epoch(self, unit: int) -> int:
         """Retorna a última época 32-bit emitida pela controladora para ``unit``."""
@@ -112,17 +94,15 @@ class ModbusBusSimulator:
         """Retorna ``(epoch, fc, address, count)`` do último pedido atendido para ``unit``."""
         return self._last_served_meta.get(int(unit))
 
-    def _consume_request_epoch(self, unit: int, fc: int, address: int, count: int) -> int:
-        """Consome a época do pedido mais antigo pendente (FIFO) para ``unit``, ou aloca nova se sem cliente registrado."""
+    def _epoch_for_wire_request(self, unit: int, fc: int, address: int, count: int) -> int:
+        """Deriva a época diretamente do pedido recebido no fio ``(unit, fc, address, count)``."""
         u = int(unit)
-        q = self._pending_epochs.get(u)
-        if q:
-            epoch, _q_fc, _q_addr, _q_cnt = q.popleft()
-            self._unit_epoch[u] = epoch
-            return epoch
-        nxt = alloc_global_epoch()
-        self._unit_epoch[u] = nxt
-        return nxt
+        key = (u, int(fc), int(address), int(count))
+        epoch = self._wire_epoch_map.get(key)
+        if epoch is None:
+            epoch = alloc_global_epoch()
+        self._unit_epoch[u] = epoch
+        return epoch
 
     def set_fault(self, unit: int, rule: UnitFaultRule | None) -> None:
         if rule is None:
@@ -160,26 +140,18 @@ class ModbusBusSimulator:
             self.unit_rules.pop(unit, None)
 
         if rule is not None and rule.mute:
-            # Consome a época do pedido recebido (pois A chegou à controladora antes de ser silenciado)
-            if pdu and pdu[0] in READ_FUNCTIONS:
-                try:
-                    req_fc, addr, count = parse_read_request_pdu(pdu)
-                    if count >= 2:
-                        self._consume_request_epoch(unit, req_fc, addr, count)
-                except ValueError:
-                    pass
             self.stats.faults_injected += 1
             self.stats.muted_requests += 1
             return
 
-        # Consome a época do pedido NO MOMENTO EM QUE ELE CHEGA na controladora (antes do sleep de slow/delayed!),
-        # garantindo que uma resposta atrasada de A sempre carregue a época de A e nunca a de B.
+        # Deriva a época diretamente do pedido recebido no fio (antes do sleep de slow/delayed),
+        # sem fila lateral: pedido perdido não consome nada; resposta tardia sempre carrega sua própria época.
         req_epoch: int | None = None
         if pdu and pdu[0] in READ_FUNCTIONS:
             try:
                 req_fc_pre, addr_pre, count_pre = parse_read_request_pdu(pdu)
                 if count_pre >= 2:
-                    req_epoch = self._consume_request_epoch(unit, req_fc_pre, addr_pre, count_pre)
+                    req_epoch = self._epoch_for_wire_request(unit, req_fc_pre, addr_pre, count_pre)
             except ValueError:
                 req_epoch = None
 
@@ -205,7 +177,7 @@ class ModbusBusSimulator:
         elif fc in READ_FUNCTIONS:
             req_fc, addr, count = parse_read_request_pdu(pdu)
             if count >= 2:
-                epoch = req_epoch if req_epoch is not None else self._consume_request_epoch(unit, req_fc, addr, count)
+                epoch = req_epoch if req_epoch is not None else self._epoch_for_wire_request(unit, req_fc, addr, count)
                 self._last_served_meta[unit] = (epoch, req_fc, addr, count)
                 regs = oracle_registers(self.remote_port, unit, addr, count, req_fc, epoch=epoch)
             else:

@@ -163,6 +163,61 @@ async def verify_stale_a_after_0x0b_in_b_envelope_detected() -> None:
         await server.wait_closed()
 
 
+async def verify_dropped_a_after_0x0b_allows_b_and_c_clean() -> None:
+    """Regressão Q01 R10: A recebe 0x0B e NUNCA chega à controladora; B e C são atendidos de verdade ->
+    B e C devem retornar 'ok' com ZERO violações falsas (sem desalinhamento de fila FIFO!).
+    """
+    import struct
+
+    bus = ModbusBusSimulator(15997, [1], framing="modbus_tcp", base_latency_ms=0.0)
+    call_count = 0
+
+    async def bridge_drop_a_serve_bc(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal call_count
+        try:
+            while not reader.at_eof():
+                header = await reader.readexactly(7)
+                tid, _proto, length, unit = struct.unpack(">HHHB", header)
+                pdu = await reader.readexactly(length - 1)
+                call_count += 1
+                if call_count == 1:
+                    # Pedido A: devolve 0x0B e NUNCA encaminha A para a controladora!
+                    writer.write(encode_mbap(tid, unit, bytes([0x83, 0x0B])))
+                    await writer.drain()
+                else:
+                    # Pedidos B e C: atendidos normalmente na controladora
+                    resp_holder: list[bytes] = []
+
+                    def capture(frame: bytes) -> None:
+                        resp_holder.append(frame[7:])
+
+                    await bus.handle_request(tid, unit, pdu, capture)
+                    writer.write(encode_mbap(tid, unit, resp_holder[0]))
+                    await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(bridge_drop_a_serve_bc, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = RapidClient("127.0.0.1", 15997, port, [1], request_timeout_s=2.0, bus=bus)
+    try:
+        st_a, _, _ = await client.read_once(1, 3, 1000, 4)
+        st_b, _, _ = await client.read_once(1, 3, 1000, 4)
+        st_c, _, _ = await client.read_once(1, 3, 1000, 4)
+        assert st_a == "exception:0x0b", f"esperado 0x0B em A, obtido {st_a}"
+        assert st_b == "ok", f"esperado ok em B (A nunca chegou), obtido {st_b}"
+        assert st_c == "ok", f"esperado ok em C (A nunca chegou), obtido {st_c}"
+        assert client.stats.integrity_violations == 0, (
+            f"violacoes falsas detectadas: {client.stats.violation_samples}"
+        )
+    finally:
+        await client.stop()
+        server.close()
+        await server.wait_closed()
+
+
 async def _run(args: argparse.Namespace) -> tuple[int, dict]:
     if args.mode == "compare":
         if not args.baseline or not args.candidate:
@@ -226,10 +281,11 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         rc = 0 if result["thresholds_passed"] else 1
         return rc, result
 
-    # self-test: contrato 32-bit + Q01 R7 (timeout A/B) + Q01 R9 (0x0B A/B) + avaliador H12 + smoke + falhas
+    # self-test: contrato 32-bit + Q01 R7 (timeout A/B) + Q01 R9 (0x0B A tardio/B) + Q01 R10 (A perdido, B/C ok)
     verify_oracle_epoch_contract()
     await verify_stale_a_in_b_envelope_detected()
     await verify_stale_a_after_0x0b_in_b_envelope_detected()
+    await verify_dropped_a_after_0x0b_allows_b_and_c_clean()
 
     # 1. Fixture Q01 R3: 500g, 475 req/s para alvo 500/s, sem fd_limit, sem admissão -> DEVE REPROVAR
     p_q01, f_q01, m_q01, st_q01 = evaluate_scale_thresholds(

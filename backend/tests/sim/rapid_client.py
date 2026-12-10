@@ -66,6 +66,11 @@ class RapidClient:
         self._epoch_provider = epoch_provider
         self._meta_provider = meta_provider
         self._last_accepted_epoch: dict[int, int] = {}
+        # Janela de 64.000 endereços iniciais rotativos [1000..64999] por (unit, fc) para tornar
+        # cada pedido único no próprio fio Modbus (sem fila FIFO lateral!).
+        self._wire_addr_cursor: dict[tuple[int, int], int] = {}
+        self._wire_window_base = 1000
+        self._wire_window_size = 64_000
         self.stats = RapidPortStats()
         self._running = False
         self._task: asyncio.Task | None = None
@@ -99,6 +104,12 @@ class RapidClient:
             except Exception:
                 pass
 
+    def _alloc_wire_address(self, unit: int, fc: int) -> int:
+        key = (int(unit), int(fc))
+        offset = self._wire_addr_cursor.get(key, 0)
+        self._wire_addr_cursor[key] = (offset + 1) % self._wire_window_size
+        return self._wire_window_base + offset
+
     async def read_once(
         self,
         unit: int,
@@ -106,21 +117,21 @@ class RapidClient:
         address: int = 1000,
         count: int = 4,
     ) -> tuple[str, float, bytes]:
-        """Executa 1 transação MBAP na porta local e valida contra o oráculo zero-swap.
+        """Executa 1 transação MBAP na porta local e valida contra o oráculo 1:1 pelo fio.
 
-        Retorna ``(status, latency_ms, response_pdu)``, onde status é
-        ``"ok"``, ``"exception:0x0b"``, ``"exception:0x.."``, ``"timeout"``,
-        ``"conn_error"`` ou ``"integrity_violation"``.
+        Quando conectado a um ``ModbusBusSimulator``, cada pedido recebe um endereço rotativo único
+        na janela de 64.000 endereços e uma época global 32-bit vinculada a esse endereço no fio.
         """
         async with self._io_lock:
             tid = self._next_tid()
-            pdu = build_read_pdu(fc, address, count)
-            frame = encode_mbap(tid, unit, pdu)
-            # Registra a época do pedido pendente ANTES de enviar (nunca deriva da última resposta do Unit!)
+            wire_address = address
             req_epoch: int | None = None
             if self._bus is not None and count >= 2:
+                wire_address = self._alloc_wire_address(unit, fc)
                 req_epoch = alloc_global_epoch()
-                self._bus.register_outgoing_request(unit, req_epoch, fc, address, count)
+                self._bus.bind_wire_request(unit, fc, wire_address, count, req_epoch)
+            pdu = build_read_pdu(fc, wire_address, count)
+            frame = encode_mbap(tid, unit, pdu)
             started = time.perf_counter()
             self.stats.requests_sent += 1
             try:
@@ -136,8 +147,6 @@ class RapidClient:
                 elapsed = (time.perf_counter() - started) * 1000.0
                 self.stats.client_timeouts += 1
                 self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
-                if self._bus is not None and req_epoch is not None:
-                    self._bus.mark_request_expired(unit, req_epoch)
                 await self._close()
                 return "timeout", elapsed, b""
             except (ConnectionError, OSError, asyncio.IncompleteReadError, ValueError):
@@ -158,13 +167,6 @@ class RapidClient:
                     self.stats.violation_samples.append(msg)
                 return "integrity_violation", elapsed, resp_pdu
 
-            # Q01 R9: Exceção 0x0B (gateway timeout) NÃO comprova que o pedido A deixou de poder
-            # chegar à controladora; portanto NUNCA remove req_epoch da fila — apenas marca como
-            # expirada para que qualquer entrega tardia de A seja acusada sem consumir a época de B.
-            is_exception = bool(resp_pdu) and resp_pdu[0] == (fc | 0x80)
-            if is_exception and self._bus is not None and req_epoch is not None:
-                self._bus.mark_request_expired(unit, req_epoch)
-
             expected_epoch: int | None = req_epoch
             if expected_epoch is None and self._epoch_provider is not None:
                 expected_epoch = int(self._epoch_provider(unit))
@@ -172,7 +174,7 @@ class RapidClient:
             ok, detail, obs_epoch = verify_oracle_response(
                 self.remote_port,
                 unit,
-                address,
+                wire_address,
                 count,
                 fc,
                 resp_pdu,
