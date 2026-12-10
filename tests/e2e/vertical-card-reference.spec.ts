@@ -533,7 +533,7 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
   await expect(card).toHaveAttribute("data-gcb-state-source", "unknown");
   await page.clock.install();
 
-  const feedback = card.locator(".vref-command-message");
+  const feedback = card.locator("[data-command-tone]");
 
   // 1. START rejeitado explícito (accepted: false, state: "rejected") -> erro persistente > 4000 ms
   page.once("dialog", (dialog) => dialog.accept());
@@ -706,7 +706,7 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
   await page.locator('input[aria-label="Buscar gerador"]:visible').first().fill("VERTINPROG");
   const card = page.locator('[data-controller-vendor="dse"]').filter({ hasText: "VERTINPROG" });
   await expect(card).toBeVisible();
-  const feedback = card.locator(".vref-command-message");
+  const feedback = card.locator("[data-command-tone]");
   const startBtn = card.getByRole("button", { name: "START", exact: true });
   const stopBtn = card.getByRole("button", { name: "STOP", exact: true });
   await expect(feedback).toContainText("START em andamento, aguarde — não repita");
