@@ -1,0 +1,115 @@
+"""Verificacao somente leitura do runbook da bridge (RCG-07 FAB-0091, Q01 rev. 02).
+
+O vm-smoke inicializa o banco e cria sessao; o runbook precisa de uma checagem que
+nao escreva. Aqui: SQLite so com mode=ro (o arquivo nao muda), sem importar app.*,
+inventario de portas vindo do banco e comparacao de esquema para o rollback.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib.util
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "ops" / "bridge_readonly_check.py"
+RUNBOOK = ROOT / "docs" / "technical" / "BRIDGE_RUNBOOK.md"
+
+spec = importlib.util.spec_from_file_location("bridge_readonly_check", SCRIPT)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Nunca escreve: toda conexao SQLite usa mode=ro; nada de app.* (init_db/migracao).
+tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+for node in ast.walk(tree):
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+        assert not any(n == "app" or n.startswith("app.") for n in names), "verificacao somente leitura importa app.*"
+    if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "connect":
+        text = ast.unparse(node)
+        assert "mode=ro" in text and "uri=True" in text, f"conexao SQLite sem mode=ro: {text}"
+for word in ("INSERT", "UPDATE ", "DELETE ", "CREATE ", "ALTER ", "DROP ", "init_db", "create_session"):
+    assert word not in SCRIPT.read_text(encoding="utf-8"), f"verificacao somente leitura contem {word.strip()}"
+
+
+def make_db(path: Path, extra: str = "") -> None:
+    con = sqlite3.connect(path)
+    con.executescript(
+        "PRAGMA journal_mode=WAL;"
+        "CREATE TABLE generators (id TEXT PRIMARY KEY, transport TEXT NOT NULL DEFAULT 'reverse_tcp',"
+        " listen_port INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1);"
+        "CREATE INDEX ix_port ON generators(listen_port);"
+        "INSERT INTO generators VALUES ('a','reverse_tcp',15001,1),('b','reverse_tcp',15001,1),"
+        "('c','reverse_tcp',15030,1),('d','reverse_tcp',15002,0),('e','modbus_tcp',15003,1),('f','reverse_tcp',0,1);"
+        + extra
+    )
+    con.commit()
+    con.close()
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
+    base = Path(tmp)
+    live = base / "live.db"
+    make_db(live)
+    before = digest(live)
+    # 2. Inventario: so reverse_tcp habilitado com porta > 0, sem repetir.
+    assert mod.reverse_ports(live) == [15001, 15030]
+    assert digest(live) == before, "leitura alterou o banco"
+    # Banco ausente nunca e criado.
+    try:
+        mod.reverse_ports(base / "nao-existe.db")
+        raise AssertionError("banco ausente deveria falhar")
+    except SystemExit:
+        pass
+    assert not (base / "nao-existe.db").exists()
+
+    # 3. Esquema para o rollback: IGUAL, ADITIVO e INCOMPATIVEL.
+    snap = base / "snap.db"
+    make_db(snap)
+    assert mod.compare_schema(mod.schema_fingerprint(live), mod.schema_fingerprint(snap))[0] == "IGUAL"
+    added = base / "added.db"
+    make_db(added, "ALTER TABLE generators ADD COLUMN note TEXT; CREATE TABLE audit (id INTEGER);")
+    verdict, notes = mod.compare_schema(mod.schema_fingerprint(added), mod.schema_fingerprint(snap))
+    assert verdict == "ADITIVO" and any("coluna nova note" in n for n in notes) and any("table:audit" in n for n in notes), notes
+    changed = base / "changed.db"
+    con = sqlite3.connect(changed)
+    con.executescript("CREATE TABLE generators (id TEXT PRIMARY KEY, transport TEXT, listen_port TEXT, enabled INTEGER);")
+    con.close()
+    verdict, notes = mod.compare_schema(mod.schema_fingerprint(changed), mod.schema_fingerprint(snap))
+    assert verdict == "INCOMPATIVEL" and any("listen_port" in n for n in notes), notes
+    # CLI do modo schema e codigos de saida.
+    cli = lambda db: subprocess.run([sys.executable, str(SCRIPT), "schema", "--snapshot", str(snap), "--db", str(db)],
+                                    capture_output=True, text=True)
+    r = cli(live)
+    assert r.returncode == 0 and "ESQUEMA IGUAL" in r.stdout, r
+    r = cli(added)
+    assert r.returncode == 1 and "ESQUEMA ADITIVO" in r.stdout, r
+    r = cli(changed)
+    assert r.returncode == 1 and "ESQUEMA INCOMPATIVEL" in r.stdout, r
+    assert digest(live) == before and digest(snap) == digest(snap)
+
+# 4. Parse do ss (portas vindas do inventario, nao de faixas fixas).
+ss_listen = ("LISTEN 0      4096   0.0.0.0:15001   0.0.0.0:*\nLISTEN 0  4096  127.0.0.1:25001  0.0.0.0:*\n"
+             "LISTEN 0 4096 [::]:22 [::]:*\n0 4096 [::ffff:10.0.0.1]:15030 [::]:*\n")
+assert mod.listening_ports(ss_listen) == {15001, 25001, 22, 15030}, mod.listening_ports(ss_listen)
+ss_est = "0 0 10.10.10.130:15001 100.64.1.2:40000\n0 0 127.0.0.1:25001 127.0.0.1:51000\n0 0 127.0.0.1:51000 127.0.0.1:25001\n"
+assert mod.established_local_ports(ss_est) == [15001, 25001, 51000]
+
+# 5. O runbook nao rotula o vm-smoke como somente leitura e trata o esquema no rollback.
+runbook = RUNBOOK.read_text(encoding="utf-8")
+flat = " ".join(runbook.replace("\\\n", " ").split())
+assert "bridge_readonly_check.py check --expected-sha" in flat
+assert "bridge_readonly_check.py schema --snapshot" in flat
+assert "15099" not in runbook and "25099" not in runbook, "faixa fixa de portas no runbook"
+assert "ESCREVE" in runbook, "runbook deve marcar o vm-smoke como etapa que escreve"
+
+print("RC Geradores bridge readonly check: OK")

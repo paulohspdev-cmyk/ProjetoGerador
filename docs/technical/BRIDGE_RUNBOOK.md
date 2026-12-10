@@ -17,29 +17,34 @@
 
 ## 1. Antes do deploy (somente leitura)
 
-Registrar a linha de base para comparar depois. Os comandos abaixo nao alteram nada.
+Registrar a linha de base para comparar depois.
+
+- Ferramenta somente leitura: `ops/bridge_readonly_check.py`.
+  - SQLite sempre com `mode=ro`; nao importa o app, entao nao migra.
+  - So usa `systemctl show`, `ss`, `/proc` e o journal.
+  - As portas vem do inventario (`generators` habilitados, `reverse_tcp`), nao de faixas fixas.
 
 ```sh
-cat /var/lib/rc-geradores/deployed-commit                 # SHA em producao
-git -C /opt/rc-geradores log -1 --format='%H %s'
-systemctl show rc-geradores-bridge -p ActiveState,SubState,MainPID,NRestarts,ExecMainStartTimestamp
-systemctl show scadacomm6 -p ActiveState,SubState,NRestarts
-sudo /opt/rc-geradores/ops/status.sh                      # servicos, portas, bindings
-sudo /opt/rc-geradores/ops/vm-smoke.sh                    # deve terminar sem ERRO
-ss -Htn state established '( sport >= :15001 and sport <= :15099 )' | wc -l   # modems conectados
-ls /proc/$(systemctl show -p MainPID --value rc-geradores-bridge)/fd | wc -l  # FDs da bridge
-grep 'open files' /proc/$(systemctl show -p MainPID --value rc-geradores-bridge)/limits
+SHA_ATUAL=$(cat /var/lib/rc-geradores/deployed-commit)
+sudo /opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_readonly_check.py check \
+  --expected-sha "$SHA_ATUAL" --require-rapid | tee baseline-bridge.txt
+systemctl show rc-geradores-bridge -p NRestarts,ExecMainStartTimestamp
 ```
+
+**O `ops/vm-smoke.sh` ESCREVE e NAO e somente leitura.**
+
+- Ele executa `db.init_db()`, que pode criar ou migrar o esquema, e cria e remove uma sessao temporaria.
+- Ele ja roda dentro do deploy autorizado. Fora do deploy, so com autorizacao especifica para essa etapa.
+
+Linha de base e pre-condicoes:
 
 - Linha de base de 2026-12-10 (FAB-0086): 24 portas de admissao, 8 portas com modem ativo, 55 FDs e soft limit de 1024 FDs (antes desta unit).
 - Guardar a lista de geradores online no painel (contagem e tags).
-
-Pre-condicoes:
-
-- `vm-smoke.sh` sem ERRO;
-- espaco em `/var/lib/rc-geradores/backups`;
-- nenhuma operacao de comando em andamento;
-- janela fora do horario do `apt-daily-upgrade` (06:0x-06:4x UTC; ver `PROPOSTA_UNATTENDED_UPGRADES.md`).
+- Pre-condicoes:
+  - `check` sem ERRO;
+  - espaco em `/var/lib/rc-geradores/backups`;
+  - nenhuma operacao de comando em andamento;
+  - janela fora do horario do `apt-daily-upgrade` (06:0x-06:4x UTC; ver `PROPOSTA_UNATTENDED_UPGRADES.md`).
 
 ## 2. Instalacao
 
@@ -64,22 +69,33 @@ Atencao:
 
 ## 3. Verificacao pos-deploy (somente leitura)
 
-Executar logo apos o deploy e de novo apos 15 minutos.
+Executar logo apos o deploy e de novo apos 15 minutos:
 
-| # | Verificacao | Comando | Aceite |
-|---|---|---|---|
-| 1 | Release | `cat /var/lib/rc-geradores/deployed-commit` | SHA autorizado |
-| 2 | Servico ativo | `systemctl show rc-geradores-bridge -p ActiveState,SubState,NRestarts` | `active/running`; `NRestarts` nao cresce entre as duas leituras |
-| 3 | Unit carregada | `systemctl show rc-geradores-bridge -p Restart,LimitNOFILE,StartLimitIntervalUSec,Before` | `always`, `16384`, `0`, contem `scadacomm6.service` |
-| 4 | Limite efetivo | `grep 'open files' /proc/<PID>/limits` | `16384 16384` |
-| 5 | Listeners | `sudo ops/vm-smoke.sh` | sem ERRO; cada porta reverse e local 250xx escutando |
-| 6 | Modems | contagem de `established` nas 150xx (secao 1) | volta a linha de base em ate 10 min |
-| 7 | Rapid | `ss -Htn state established '( dport >= :25001 and dport <= :25099 )' \| wc -l` | uma sessao por porta com modem |
-| 8 | Status | `stat -c %y /run/rc-geradores/bridge-status.json` | atualizado nos ultimos 60 s |
-| 9 | FDs | `ls /proc/<PID>/fd \| wc -l` | proximo da linha de base; menos de 75% do limite |
-| 10 | Erros | `journalctl -u rc-geradores-bridge --since '-15 min' -p warning` | sem `Traceback`, `EMFILE`, `Address already in use` |
-| 11 | Geradores | painel | mesmos geradores online da linha de base em 5-10 min |
-| 12 | Comando | — | **nao testar comando em gerador real** |
+```sh
+sudo /opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_readonly_check.py check \
+  --expected-sha <SHA-instalado> --require-rapid
+```
+
+O `check` compara com o **release esperado**. Apos um rollback, passe o SHA anterior; os valores da unit vem do arquivo desse release.
+
+| # | Verificacao do `check` | Aceite |
+|---|---|---|
+| 1 | `deployed-commit` | Comeca com o SHA esperado |
+| 2 | `systemctl show` | `active/running` |
+| 3 | `Restart`, `LimitNOFILE` e `Before=scadacomm6` carregados | Iguais aos da unit do release instalado |
+| 4 | `/proc/<PID>/limits` | Soft NOFILE efetivo igual ao da unit |
+| 5 | `/proc/<PID>/fd` | No maximo 75% do soft limit |
+| 6 | Portas reverse do inventario (SQLite `mode=ro`) | 150xx e 250xx (+`RC_RAPID_LOCAL_OFFSET`) em `ss -Hlnt` |
+| 7 | Sessoes Rapid (`--require-rapid`) | Uma sessao 250xx por porta com modem conectado |
+| 8 | Arquivo de status | Atualizado em ate 60 s. E um teto operacional; o aceite H08 (loop p95 < 20 ms, max < 150 ms) e medido no simulador, nao aqui. |
+| 9 | Journal dos ultimos 15 min | Sem `Traceback`, `EMFILE` ou `Address already in use` |
+
+Manual:
+
+- `NRestarts` nao cresce entre as duas execucoes.
+- Os modems conectados (`INFO`) voltam a linha de base em ate 10 min.
+- O painel mostra os mesmos geradores online em 5-10 min.
+- **Nao testar comando em gerador real.**
 
 Se o release trouxer `Type=notify`/`WatchdogSec` (item d, quando ativado):
 
@@ -103,16 +119,51 @@ Gatilhos:
 - status parado ha mais de 60 s;
 - leituras erradas no painel.
 
-1. Anotar o SHA anterior: `${BACKUP}/deployed-commit-before` do deploy problematico.
-2. Reinstalar o release anterior pelo mesmo caminho transacional:
+Reinstalar o codigo anterior **nao** devolve o banco anterior. O esquema precisa ser conferido primeiro.
+
+1. Identificar o backup do deploy problematico, `B=/var/lib/rc-geradores/backups/deploy-AAAAMMDD-HHMMSS`, e o SHA anterior, `$B/deployed-commit-before`.
+2. Comparar o esquema do banco vivo com o snapshot pre-deploy (somente leitura):
+
+   ```sh
+   sudo /opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_readonly_check.py schema \
+     --snapshot "$B/product-db-before.sqlite3"
+   ```
+
+   | Resultado | Significado | Acao |
+   |---|---|---|
+   | `ESQUEMA IGUAL` | O deploy nao migrou | Seguir para o passo 3, so codigo |
+   | `ESQUEMA ADITIVO` | O deploy criou colunas ou tabelas e nao removeu nada | Seguir para o passo 3 e depois o passo 4 |
+   | `ESQUEMA INCOMPATIVEL` | O deploy mudou ou removeu coluna ou tabela | Seguir para o passo 3 e depois o passo 4. O passo 4 e obrigatorio. |
+
+3. Reinstalar o release anterior pelo caminho transacional. A unit tambem volta.
 
    ```sh
    sudo /opt/rc-geradores/ops/deploy_release.sh <SHA-anterior>
    ```
 
-   Isso restaura tambem a unit anterior, porque as units vem do release.
-3. Repetir a secao 3.
-4. Registrar no relatorio: horario, gatilho, SHA de/para, resultado.
+4. **So se o esquema mudou:** restaurar o banco pre-deploy. Este passo ESCREVE e exige autorizacao do diretor para a restauracao. Os dados gravados desde o deploy saem do banco vivo, mas ficam preservados numa copia.
+   1. Parar na ordem do `ops/restore_backup.py`:
+
+      ```sh
+      systemctl stop rc-geradores-worker rc-geradores-api rc-geradores-frontend \
+        rc-geradores-bridge rc-geradores-provision scadacomm6 scadaserver6
+      ```
+
+   2. Copiar o banco atual com a API de backup do SQLite para `$B/product-db-after-rollback.sqlite3`. A copia fica para uma reconciliacao posterior, que e uma tarefa separada.
+   3. Restaurar `$B/product-db-before.sqlite3` com a mesma rotina do `rollback()` do `ops/deploy_release_v2.sh`:
+      - copia temporaria;
+      - `quick_check` e `integrity_check`;
+      - remover `-wal`/`-shm`;
+      - `os.replace`;
+      - `chown rcgeradores` e modo `0640`.
+   4. Subir na ordem inversa: `scadaserver6`, `rc-geradores-provision`, `rc-geradores-bridge`, validar os listeners com `check` sem `--require-rapid`, `scadacomm6`, `frontend`, `api`, `worker`.
+5. Rodar `check --expected-sha <SHA-anterior> --require-rapid` e repetir o `schema`, que deve dar `ESQUEMA IGUAL` se houve restauracao.
+6. Registrar no relatorio:
+   - horario e gatilho;
+   - SHA de/para;
+   - resultado do `schema`;
+   - se houve restauracao e onde esta a copia;
+   - resultado final.
 
 ### 4.3 Emergencia: so a unit (o codigo esta ok, a unit nova nao)
 

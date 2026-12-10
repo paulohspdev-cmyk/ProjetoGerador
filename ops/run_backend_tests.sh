@@ -31,6 +31,7 @@ export PYTHONPATH="${BASE}/backend"
 TESTS=(
   smoke.py
   session_inventory.py
+  bridge_readonly_check.py
   rapid_overlay_resilience.py
   connectivity_evidence.py
   network_discovery.py
