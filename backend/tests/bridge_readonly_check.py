@@ -118,13 +118,45 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     # Espacos FORA de literais continuam irrelevantes.
     spaced = variant("spaced", STD.replace(", ", ",\n      ").replace("(id", "(  id"))
     assert mod.compare_schema(mod.schema_fingerprint(spaced), mod.schema_fingerprint(snap))[0] == "IGUAL"
-    assert mod.norm_sql("CREATE  TABLE [a  b] (\"c  d\" TEXT DEFAULT 'x  y',  `e  f` INT)") == \
-        "CREATE TABLE [a  b](\"c  d\" TEXT DEFAULT 'x  y',`e  f` INT)"
-    try:
-        mod.norm_sql("CHECK (x = 'aberto")
-        raise AssertionError("literal nao fechado deveria falhar")
-    except ValueError:
-        pass
+    # Q01 rev. 07 (caso reproduzido): o fim de linha encerra o comentario `--`.
+    # Mesmo texto com a quebra trocada por espaco muda o resultado da view (4 x 6).
+    def view_db(name: str, body: str) -> Path:
+        path = base / f"{name}.db"
+        con = sqlite3.connect(path)
+        con.executescript(STD + f"CREATE INDEX ix_port ON generators(listen_port); CREATE VIEW v AS {body};")
+        value = con.execute("SELECT * FROM v").fetchone()[0]
+        con.close()
+        return path, value
+
+    four, v4 = view_db("view4", "SELECT 6 -- nota\n - 2 AS x")
+    six, v6 = view_db("view6", "SELECT 6 -- nota - 2 AS x")
+    assert (v4, v6) == (4, 6), (v4, v6)
+    verdict, notes = mod.compare_schema(mod.schema_fingerprint(six), mod.schema_fingerprint(four))
+    assert verdict == "INCOMPATIVEL" and any("view:v" in n for n in notes), (verdict, notes)
+    # Mesma view so com espacos diferentes FORA de literais/comentarios = IGUAL.
+    four_b, _ = view_db("view4b", "SELECT   6   -- nota\n\n   -   2   AS   x")
+    assert mod.compare_schema(mod.schema_fingerprint(four_b), mod.schema_fingerprint(four))[0] == "IGUAL"
+    # Espaco DENTRO do comentario conta (conservador).
+    four_c, _ = view_db("view4c", "SELECT 6 -- nota  \n - 2 AS x")
+    assert mod.compare_schema(mod.schema_fingerprint(four_c), mod.schema_fingerprint(four))[0] == "INCOMPATIVEL"
+    blk1, _ = view_db("blk1", "SELECT 6 /* a */ - 2 AS x")
+    blk2, _ = view_db("blk2", "SELECT 6 /* a  */ - 2 AS x")
+    assert mod.compare_schema(mod.schema_fingerprint(blk2), mod.schema_fingerprint(blk1))[0] == "INCOMPATIVEL"
+
+    # Lexico direto.
+    T = mod.sql_tokens
+    assert T("CREATE  TABLE [a  b] (\"c  d\" TEXT DEFAULT 'x  y',  `e  f` INT)") == \
+        ("CREATE", "TABLE", "[a  b]", "(", '"c  d"', "TEXT", "DEFAULT", "'x  y'", ",", "`e  f`", "INT", ")")
+    assert T("a-b") == T("a - b") == ("a", "-", "b")
+    assert T("a - -1") != T("a --1"), "`--` inicia comentario"
+    assert T("x <= 1") == T("x<=1") and T("x < = 1") != T("x <= 1")
+    assert T("SELECT 'it''s'") == ("SELECT", "'it''s'")
+    for broken in ("CHECK (x = 'aberto", "SELECT 1 /* sem fim", 'SELECT "x'):
+        assert T(broken) is None, broken
+    # Sem leitura segura: so o bruto identico vale.
+    raw_a = {"sql_raw": "SELECT 1 /* x", "tokens": None}
+    raw_b = {"sql_raw": "SELECT 1  /* x", "tokens": None}
+    assert mod.same_sql(raw_a, dict(raw_a)) and not mod.same_sql(raw_a, raw_b)
     changed_index = variant("ix", STD)
     con = sqlite3.connect(changed_index)
     con.executescript("DROP INDEX ix_port; CREATE INDEX ix_port ON generators(listen_port, enabled);")

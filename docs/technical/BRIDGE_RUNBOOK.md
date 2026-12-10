@@ -136,6 +136,12 @@ Reinstalar o codigo anterior **nao** devolve o banco anterior. O esquema precisa
 
    **Qualquer diferenca nao reconhecida e INCOMPATIVEL.**
 
+   Duas definicoes so sao iguais em dois casos:
+   - o SQL bruto do `sqlite_master` e identico;
+   - ou ambos sao lidos por um lexico conservador e diferem apenas em espaco fora de literais e comentarios.
+
+   Literais e comentarios (`--` ate o fim da linha, `/* */`) sao comparados exatamente. Texto que o lexico nao le com seguranca so vale com o bruto identico.
+
    | Resultado | Acao |
    |---|---|
    | `SNAPSHOT CORROMPIDO` | **Parar.** Nao fazer rollback de banco; levar ao M01. |

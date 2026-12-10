@@ -55,45 +55,75 @@ def reverse_ports(db: Path) -> list[int]:
 
 
 _QUOTES = {"'": "'", '"': '"', "`": "`", "[": "]"}
-_STRUCTURAL = "(),;"
+_WORD = re.compile(r"[A-Za-z0-9_$.\x80-\U0010ffff]+")
+_MULTI_OPS = ("<<", ">>", "<=", ">=", "==", "!=", "<>", "||", "->>", "->")
 
 
-def norm_sql(sql: str | None) -> str:
-    """Normaliza espacos SO fora de literais e identificadores citados ('..', "..",
-    `..`, [..], com aspas duplicadas como escape). O conteudo citado fica exato:
-    CHECK (x = 'a b') e CHECK (x = 'a  b') sao diferentes. Literal nao fechado = erro."""
+def sql_tokens(sql: str | None) -> tuple[str, ...] | None:
+    """Lexico conservador no estilo SQLite. Retorna os tokens SEM espacos ou None
+    se o texto nao puder ser lido com seguranca.
+
+    - literais e identificadores citados ('..', "..", `..`, [..], com aspas
+      duplicadas como escape) viram um token exato;
+    - comentarios `-- ...` (ate o fim da linha) e `/* ... */` viram um token exato:
+      o fim de linha que encerra o `--` nunca e perdido;
+    - palavras/numeros e operadores sao tokens; espaco so separa tokens.
+    Literal ou comentario de bloco nao fechado = None (na duvida, INCOMPATIVEL).
+    """
     text = sql or ""
-    out: list[str] = []
+    tokens: list[str] = []
     i, n = 0, len(text)
-    pending_space = False
     while i < n:
         ch = text[i]
         if ch.isspace():
-            pending_space = True
             i += 1
             continue
-        # Espaco so e significativo entre dois tokens; junto de ( ) , ; nao muda o SQL.
-        if pending_space and out and out[-1][-1] not in _STRUCTURAL and ch not in _STRUCTURAL:
-            out.append(" ")
-        pending_space = False
+        if text.startswith("--", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            tokens.append(text[i:end])
+            i = end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                return None
+            tokens.append(text[i:end + 2])
+            i = end + 2
+            continue
         close = _QUOTES.get(ch)
-        if close is None:
-            out.append(ch)
-            i += 1
+        if close is not None:
+            j = i + 1
+            while True:
+                if j >= n:
+                    return None
+                if text[j] == close:
+                    if close != "]" and j + 1 < n and text[j + 1] == close:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            tokens.append(text[i:j + 1])
+            i = j + 1
             continue
-        j = i + 1
-        while True:
-            if j >= n:
-                raise ValueError(f"literal SQL nao fechado: {text[i:i + 40]!r}")
-            if text[j] == close:
-                if close != "]" and j + 1 < n and text[j + 1] == close:
-                    j += 2  # aspas duplicadas = escape dentro do literal
-                    continue
-                break
-            j += 1
-        out.append(text[i:j + 1])
-        i = j + 1
-    return "".join(out)
+        word = _WORD.match(text, i)
+        if word:
+            tokens.append(word.group(0))
+            i = word.end()
+            continue
+        op = next((o for o in _MULTI_OPS if text.startswith(o, i)), ch)
+        tokens.append(op)
+        i += len(op)
+    return tuple(tokens)
+
+
+def same_sql(old: dict, new: dict) -> bool:
+    """Igual so com SQL bruto identico ou, se ambos forem lidos com seguranca,
+    com a mesma sequencia de tokens (diferenca apenas de espaco fora de literais
+    e comentarios). Qualquer outra coisa conta como diferente."""
+    if old["sql_raw"] == new["sql_raw"]:
+        return True
+    return old["tokens"] is not None and new["tokens"] is not None and old["tokens"] == new["tokens"]
 
 
 def schema_fingerprint(db: Path) -> dict:
@@ -106,14 +136,16 @@ def schema_fingerprint(db: Path) -> dict:
         for kind, name, tbl, sql in con.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
         ):
-            entry = {"type": kind, "table": tbl, "sql": norm_sql(sql)}
+            entry = {"type": kind, "table": tbl, "sql_raw": sql or "", "tokens": sql_tokens(sql)}
             if kind == "table":
                 entry["columns"] = {
                     row[1]: (row[2], row[3], row[4], row[5], row[6])
                     for row in con.execute(f"PRAGMA table_xinfo({name!r})").fetchall()
                 }
             if kind == "index":
-                entry["unique"] = bool(re.match(r"CREATE\s+UNIQUE\b", entry["sql"], re.I))
+                toks = entry["tokens"]
+                # Sem leitura segura do SQL, trate como unico (conservador).
+                entry["unique"] = toks is None or [t.upper() for t in toks[:2]] == ["CREATE", "UNIQUE"]
             objects[f"{kind}:{name}"] = entry
         version = con.execute("PRAGMA user_version").fetchone()[0]
         integrity = [r[0] for r in con.execute("PRAGMA quick_check")]
@@ -147,26 +179,29 @@ def compare_schema(live: dict, snapshot: dict) -> tuple[str, list[str]]:
             bad(f"{key} removido")
             continue
         if old["type"] != "table":
-            if new["sql"] != old["sql"]:
+            if not same_sql(old, new):
                 bad(f"{key} com definicao alterada")
             continue
         for col, desc in old["columns"].items():
             if new["columns"].get(col) != desc:
                 bad(f"{key}.{col}: {desc} -> {new['columns'].get(col)}")
         added = [c for c in new["columns"] if c not in old["columns"]]
-        if new["sql"] == old["sql"]:
+        if same_sql(old, new):
             continue
-        prefix = old["sql"][:-1] if old["sql"].endswith(")") else None
-        tail = new["sql"][len(prefix):] if prefix and new["sql"].startswith(prefix) and new["sql"].endswith(")") else None
-        if not added or tail is None or not tail.startswith(","):
+        # O ADD COLUMN do SQLite acrescenta ", <definicao>" antes do ")" final.
+        ot, nt = old["tokens"], new["tokens"]
+        tail = None
+        if ot and nt and ot[-1] == ")" and nt[-1] == ")" and nt[: len(ot) - 1] == ot[:-1]:
+            tail = nt[len(ot) - 1 : -1]
+        if not added or not tail or tail[0] != "," or any(t.startswith(("--", "/*")) for t in tail):
             bad(f"{key}: SQL da tabela alterado alem de colunas acrescentadas (DEFAULT/CHECK/constraint)")
             continue
         for col in added:
             col_type, notnull, default, pk, hidden = new["columns"][col]
             if pk or hidden or (notnull and default is None):
                 bad(f"{key}: coluna nova {col} exige valor ou e chave/gerada")
-        if _RISKY_COLUMN.search(tail[1:-1]):
-            bad(f"{key}: coluna nova com constraint ({tail[1:-1].strip()})")
+        if _RISKY_COLUMN.search(" ".join(tail[1:])):
+            bad(f"{key}: coluna nova com constraint ({' '.join(tail[1:])})")
         elif not incompatible:
             notes.append(f"ADITIVO: {key} colunas novas {added}")
     for key in sorted(set(lo) - set(so)):
