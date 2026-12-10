@@ -291,6 +291,31 @@ async def a01_session_change_during_normal_read():
     print("A01 troca durante a leitura normal -> nada entregue; sessão nova drena e responde: OK")
 
 
+async def a01_q01_r6_reset_on_old_writer_drain_after_swap():
+    """Cenário exato do Q01 R6: a sessão troca e o writer ANTIGO sofre reset em drain().
+    Não pode haver backoff de 30 s no Unit na sessão nova nem fechamento do modem novo."""
+    port, _reader, modem = make_port()
+    modem.script = [(0.05, fc03_response(3, 1, 2))]
+    assert await port.transact(40, 3, READ_2) == bytes([3, 4, 0, 1, 0, 2])  # sessão limpa
+    holder = {}
+
+    async def drain_swap_then_reset():
+        holder["fresh"] = new_session(port)  # modem reconectou enquanto o drain esperava
+        raise ConnectionResetError("reset no writer antigo")
+
+    modem.drain = drain_swap_then_reset
+    response = await port.transact(41, 3, READ_2)
+    fresh = holder["fresh"]
+    assert response == bridge.exception_pdu(3, 11), response.hex()
+    assert port._unit_backoff_until.get(3) is None, (
+        f"backoff aplicado ao Unit na sessão nova: {port._unit_backoff_until}"
+    )
+    assert port.remote_writer is fresh and fresh.sent == [], "sessão nova não pode ser fechada nem usada"
+    fresh.script = [(0.05, B)]
+    assert await port.transact(42, 3, READ_2) == bytes([3, 4, 0xBB, 0xBB, 0xBB, 0xBB])
+    print("A01 Q01 R6: reset no drain do writer antigo após troca -> sem backoff, sessão nova intacta: OK")
+
+
 async def a01_other_unit_not_blocked():
     port, _reader, modem = make_port()
     await expire(port, modem)
@@ -333,6 +358,7 @@ async def main():
     await a01_session_change_during_probe_does_not_close_new_modem()
     await a01_q01_r5_session_change_during_drain()
     await a01_session_change_during_normal_read()
+    await a01_q01_r6_reset_on_old_writer_drain_after_swap()
     await a01_other_unit_not_blocked()
     await a01_link_never_quiet_resets_session()
 

@@ -1044,6 +1044,21 @@ class HardenedRtuBridgePort(HardenedBridgePort):
 
         # RCG-06 A01: um único par reader/writer por transação; se mudar em qualquer ponto,
         # aborta (nada entregue nem enviado na sessão nova; ela começa com drenagem própria).
+        try:
+            return await self._request_rtu_pair(unit, pdu, reader, writer)
+        except (RtuSessionChanged, RtuSessionBarrier):
+            raise  # barreira: fechamento intencional desta sessão pela própria bridge
+        except Exception as exc:
+            if self.remote_reader is not reader or self.remote_writer is not writer:
+                # Erro de I/O do par ANTIGO (ex.: reset durante writer.drain()): não pode
+                # aplicar backoff nem fechar a sessão nova (revisão Q01 R6).
+                raise RtuSessionChanged(
+                    f"durante a transação ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
+
+    async def _request_rtu_pair(self, unit, pdu, reader, writer):
+        function = pdu[0]
         self._rtu_session_state()
         if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
             # Nada recebido antes deste envio pode virar resposta dele.
