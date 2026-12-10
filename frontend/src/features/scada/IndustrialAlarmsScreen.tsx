@@ -240,7 +240,7 @@ export function IndustrialAlarmsScreen() {
               <thead>
                 <tr className="text-[10px] text-muted-foreground">
                   {[
-                    "Hora",
+                    "Abertura (local)",
                     "Código",
                     "Gerador / asset",
                     "Descrição",
@@ -272,8 +272,13 @@ export function IndustrialAlarmsScreen() {
                         active ? "bg-primary/[0.045]" : "cursor-pointer hover:bg-secondary/25"
                       }
                     >
-                      <td className="border-b border-border/45 px-3 py-2.5 num">
-                        {new Date(row.last_seen * 1000).toLocaleTimeString("pt-BR")}
+                      <td
+                        className="border-b border-border/45 px-3 py-2.5 num"
+                        title={`Abertura: ${dt(row.first_seen)} · Última verificação: ${dt(row.last_seen)}`}
+                      >
+                        {new Date((row.first_seen || row.last_seen) * 1000).toLocaleTimeString(
+                          "pt-BR",
+                        )}
                       </td>
                       <td className="border-b border-border/45 px-3 py-2.5 num font-semibold">
                         {row.code || "—"}
@@ -399,7 +404,7 @@ export function IndustrialAlarmsScreen() {
                   </div>
                   <div className="rounded-lg border border-border/60 bg-background/25 p-2.5">
                     <span className="block text-[10px] text-muted-foreground">
-                      Última ocorrência
+                      Última verificação
                     </span>
                     <b className="mt-1 block num">{dt(selected.last_seen)}</b>
                   </div>
@@ -437,8 +442,11 @@ export function IndustrialAlarmsScreen() {
               className="min-w-0 rounded-xl border border-border/65 bg-background/25 p-3 text-left transition-colors hover:border-primary/35"
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="num text-[10px] text-muted-foreground">
-                  {new Date(row.last_seen * 1000).toLocaleTimeString("pt-BR")}
+                <span
+                  className="num text-[10px] text-muted-foreground"
+                  title={`Abertura: ${dt(row.first_seen)}`}
+                >
+                  {new Date((row.first_seen || row.last_seen) * 1000).toLocaleTimeString("pt-BR")}
                 </span>
                 <span
                   className={`size-2 rounded-full ${row.severity === "fault" ? "bg-offline" : row.severity === "info" ? "bg-chart-2" : "bg-alert"}`}

@@ -1,6 +1,8 @@
-import { ArrowRight, HeartPulse, Settings, ShieldAlert } from "lucide-react";
+import { ArrowRight, HeartPulse, Radio, Settings, ShieldAlert } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 
+import { isGeneratorConnected } from "@/data/generators";
+import { useGenerators } from "@/features/generators/GeneratorsProvider";
 import { rcApi, type BridgePeerObservation, type SystemDiagnostics } from "@/lib/api";
 import { Panel, ScadaTable, ScreenBody, Stats, Tone } from "./kit";
 import { DiagnosticsTable, RemoteState, useRemote } from "./scada-lib";
@@ -20,10 +22,13 @@ const readinessActions: Record<string, { slug: string; label: string }> = {
 };
 
 export function HealthScreen() {
+  const { generators } = useGenerators();
   const { data, error, loading } = useRemote<SystemDiagnostics | null>(
     () => rcApi.system.diagnostics(),
     null,
   );
+  const connectedGenerators = generators.filter((g) => isGeneratorConnected(g)).length;
+  const offlineGenerators = Math.max(0, generators.length - connectedGenerators);
   const {
     data: peerHistory,
     error: peerHistoryError,
@@ -55,9 +60,26 @@ export function HealthScreen() {
         items={[
           {
             icon: HeartPulse,
-            label: "Serviços OK",
+            label: "Serviços systemd",
             value: data ? `${servicesOk}/${data.services.length}` : "N/D",
             tone: data?.ok ? "text-online" : undefined,
+          },
+          {
+            icon: Radio,
+            label: "Comunicação campo",
+            value: generators.length ? `${connectedGenerators}/${generators.length}` : "N/D",
+            sub:
+              offlineGenerators > 0
+                ? `${offlineGenerators} sem comunicar`
+                : generators.length
+                  ? "Todos comunicando"
+                  : undefined,
+            tone:
+              generators.length > 0 && offlineGenerators === 0
+                ? "text-online"
+                : offlineGenerators > 0
+                  ? "text-offline"
+                  : undefined,
           },
           {
             icon: HeartPulse,
