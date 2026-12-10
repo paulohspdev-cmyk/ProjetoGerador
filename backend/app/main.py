@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
+import faulthandler
 import logging
+import signal
 import sqlite3
 import time
 import uuid
@@ -67,6 +69,10 @@ from .security_service import begin_login, totp_required, verify_user_totp
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Incidente FAB-0071: `kill -USR1 <pid>` despeja no journal a pilha de todas as threads
+    # (diagnóstico de travas sem instalar nada e sem reiniciar o serviço).
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
     validate_production_runtime()
     db.init_db()
     ops_store.init_ops_db()

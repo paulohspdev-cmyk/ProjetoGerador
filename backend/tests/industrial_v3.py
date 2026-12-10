@@ -157,3 +157,16 @@ command_timeout = subprocess.run(
 )
 assert command_timeout.returncode == 0, command_timeout.stdout
 print("Prazo de comando API x bridge (RCG-06 A04): OK")
+
+# RCG-06 FAB-0071: GET de alarmes não compõe overlay nem grava (refresh de fundo + faulthandler).
+alarms_guard = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "alarms_get_guard.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=240,
+    check=False,
+)
+assert alarms_guard.returncode == 0, alarms_guard.stdout
+print("GET de alarmes sem convoy (RCG-06 FAB-0071): OK")

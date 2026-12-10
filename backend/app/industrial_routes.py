@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import threading
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
@@ -114,10 +118,43 @@ class EscalationUpdate(BaseModel):
         return {mapping.get(key, key): value for key, value in raw.items()}
 
 
+# Incidente FAB-0071: o GET de alarmes não compõe overlay nem grava no SQLite. A atualização
+# dos alarmes observados roda em uma única thread de fundo, no máximo 1x a cada
+# RC_ALARMS_REFRESH_MIN_SECONDS; o GET só agenda e lê o que já está persistido.
+ALARMS_REFRESH_MIN_SECONDS = max(1.0, float(os.environ.get("RC_ALARMS_REFRESH_MIN_SECONDS", "15")))
+_alarms_refresh_lock = threading.Lock()
+_alarms_refresh_state = {"at": 0.0, "running": False, "runs": 0, "errors": 0, "lastError": ""}
+
+
+def _refresh_alarms_once() -> None:
+    try:
+        industrial_store.refresh_observed_alarms(overlay_generators(db.list_generators()))
+    except Exception as exc:  # noqa: BLE001 - a thread de fundo nunca derruba o GET
+        with _alarms_refresh_lock:
+            _alarms_refresh_state["errors"] += 1
+            _alarms_refresh_state["lastError"] = f"{type(exc).__name__}: {exc}"
+        print(f"[alarms] falha ao atualizar alarmes observados: {exc}", flush=True)
+    finally:
+        with _alarms_refresh_lock:
+            _alarms_refresh_state["at"] = time.monotonic()
+            _alarms_refresh_state["running"] = False
+            _alarms_refresh_state["runs"] += 1
+
+
+def schedule_alarms_refresh() -> bool:
+    """Agenda (sem esperar) a atualização dos alarmes observados; single-flight com throttle."""
+    with _alarms_refresh_lock:
+        state = _alarms_refresh_state
+        if state["running"] or (state["at"] and time.monotonic() - state["at"] < ALARMS_REFRESH_MIN_SECONDS):
+            return False
+        state["running"] = True
+    threading.Thread(target=_refresh_alarms_once, name="rc-alarms-refresh", daemon=True).start()
+    return True
+
+
 @router.get("/api/industrial/alarms")
 def alarms(activeOnly: bool = True, user: dict = Depends(require_view)):
-    generators = overlay_generators(db.list_generators())
-    industrial_store.refresh_observed_alarms(generators)
+    schedule_alarms_refresh()
     return industrial_store.list_alarms(activeOnly)
 
 
