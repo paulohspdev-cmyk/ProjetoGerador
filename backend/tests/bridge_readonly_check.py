@@ -392,19 +392,70 @@ assert E01_SOURCE is not None, (
     "(integrar fix/rcg07-comandos-estados-bridge ou definir RC_E01_BRIDGE_SOURCE)"
 )
 e01_tree = ast.parse(E01_SOURCE.read_text(encoding="utf-8"))
-NEEDED = {"_valid_command_entry", "UNRESOLVED_COMMAND_STATES", "COMMAND_STATE_ACTIONS",
-          "COMMAND_IDENTITY_REQUIRED", "COMMAND_STATE_FUTURE_TOLERANCE_SECONDS"}
-picked = [
-    node for node in e01_tree.body
-    if (isinstance(node, ast.FunctionDef) and node.name in NEEDED)
-    or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in NEEDED for t in node.targets))
-]
-found = {n.name if isinstance(n, ast.FunctionDef) else n.targets[0].id for n in picked}
-assert found == NEEDED, f"fonte do E01 sem {sorted(NEEDED - found)} ({E01_SOURCE})"
+
+
+def extract_closure(tree: ast.Module, root: str) -> tuple[list[ast.stmt], set[str]]:
+    """Extrai `root` e TUDO de nivel de modulo que ele referencia, transitivamente
+    (funcoes, classes e atribuicoes), na ordem do arquivo (Q01 rev. 19: sem lista fixa).
+    Devolve tambem os nomes livres que nao sao definidos no modulo (imports/builtins)."""
+    defs: dict[str, ast.stmt] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs[node.name] = node
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defs[target.id] = node
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defs[node.target.id] = node
+    assert root in defs, f"{root} ausente em {E01_SOURCE}"
+    wanted: set[str] = set()
+    external: set[str] = set()
+    pending = [root]
+    while pending:
+        name = pending.pop()
+        if name in wanted:
+            continue
+        wanted.add(name)
+        for sub in ast.walk(defs[name]):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id in defs:
+                    pending.append(sub.id)
+                else:
+                    external.add(sub.id)
+    nodes = []
+    for node in tree.body:
+        if any(defs.get(n) is node for n in wanted) and node not in nodes:
+            nodes.append(node)
+    return nodes, external
+
+
+import builtins as _builtins
+
+picked, external_names = extract_closure(e01_tree, "_valid_command_entry")
+PROVIDED = {"math": _math, "time": _time}
+local_names = {  # parametros/variaveis locais nao sao nomes de modulo
+    n.id for node in picked for n in ast.walk(node)
+    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+} | {a.arg for node in picked for a in ast.walk(node) if isinstance(a, ast.arg)}
+unresolved = sorted(
+    n for n in external_names
+    if n not in PROVIDED and not hasattr(_builtins, n) and n not in local_names
+)
+# Nome sem resolucao seria NameError engolido pelo try/except do E01 -> falso "invalido".
+assert not unresolved, f"validador do E01 depende de nomes nao extraiveis: {unresolved}"
+found = {getattr(n, "name", None) or (n.targets[0].id if isinstance(n, ast.Assign) else n.target.id) for n in picked}
+for const in ("UNRESOLVED_COMMAND_STATES", "COMMAND_STATE_ACTIONS", "COMMAND_IDENTITY_REQUIRED",
+              "COMMAND_STATE_FUTURE_TOLERANCE_SECONDS"):
+    assert const in found, f"constante {const} nao alcancada a partir de _valid_command_entry"
 if True:
-    ns = {"math": _math, "time": _time}
+    ns = dict(PROVIDED)
     exec(compile(ast.Module(body=picked, type_ignores=[]), str(E01_SOURCE), "exec"), ns)
     e01_valid = ns["_valid_command_entry"]
+    # Sanidade: o caso valido TEM de ser aceito pelo E01. Extracao incompleta (NameError
+    # engolido pelo try/except do E01) daria False em tudo e uma paridade falsa.
+    assert e01_valid("G-1", GOOD) is True, "validador do E01 extraido recusa o caso valido: extracao incompleta"
+    assert e01_valid("G-1", {**GOOD, "identity": {**IDENT, "host": "h"}}) is True
     assert set(ns["UNRESOLVED_COMMAND_STATES"]) == set(mod.JOURNAL_STATES)
     assert set(ns["COMMAND_STATE_ACTIONS"]) == set(mod.JOURNAL_ACTIONS)
     assert ns["COMMAND_IDENTITY_REQUIRED"] == mod.JOURNAL_IDENTITY_REQUIRED
@@ -426,7 +477,15 @@ if True:
     for executor in (*mod.JOURNAL_EXECUTORS, "x", "IG200_PRIVILEGED"):
         entry = {**GOOD, "identity": {**IDENT, "executor": executor}}
         assert mod.valid_journal_entry("G", entry) == e01_valid("G", entry), executor
-    print(f"Paridade com o validador do E01 ({E01_SOURCE.name}): {len(cases) * 3} casos iguais"
+    # Contraprova (Q01 rev. 19): so _valid_command_entry, sem os helpers, tem de ser detectado.
+    helpers = sorted(n.name for n in picked if isinstance(n, ast.FunctionDef) and n.name != "_valid_command_entry")
+    if helpers:
+        ns_bad = dict(PROVIDED)
+        exec(compile(ast.Module(body=[
+            n for n in picked if not (isinstance(n, ast.FunctionDef) and n.name in helpers)
+        ], type_ignores=[]), "contraprova", "exec"), ns_bad)
+        assert ns_bad["_valid_command_entry"]("G-1", GOOD) is not True, "contraprova: extracao parcial nao detectada"
+    print(f"Paridade com o validador do E01 ({E01_SOURCE.name}; helpers extraidos: {helpers or 'nenhum'}): {len(cases) * 3} casos iguais"
           + (f"; E01 levanta TypeError em: {sorted(set(e01_type_errors))}" if e01_type_errors else ""))
 
 # Caminhos vindos do EnvironmentFile (so as 3 chaves de caminho; segredos ignorados).
