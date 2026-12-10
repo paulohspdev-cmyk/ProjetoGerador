@@ -236,6 +236,25 @@ def _read_manifest(path: Path, lifecycle: str) -> dict:
 _PACKS_CACHE_LOCK = threading.Lock()
 _PACKS_CACHE_SIGNATURE: tuple[tuple[str, str, int, int], ...] | None = None
 _PACKS_CACHE_VALUE: list[dict] | None = None
+# RCG-07 Setor 4 (5) / N02 (H12): o inventário (rglob + stat de cada manifesto, ~3 ms) era
+# refeito a cada pack_for_model (>= 2 por gerador a cada passada: ~3 s de CPU a cada 5 s com 500
+# geradores). Agora é varrido no máximo uma vez por PACK_INVENTORY_TTL s e o índice
+# modelo/alias -> pack é montado uma vez por assinatura do inventário. Mudança de manifesto em
+# disco continua detectada (pela assinatura) em até PACK_INVENTORY_TTL s.
+try:
+    PACK_INVENTORY_TTL = min(60.0, max(0.0, float(os.environ.get("RC_PACK_INVENTORY_TTL", "5") or 5)))
+except ValueError:
+    PACK_INVENTORY_TTL = 5.0
+_PACKS_CHECKED_AT: float | None = None
+_PACKS_INDEX: dict[str, dict] | None = None
+pack_cache_stats = {"inventoryScans": 0, "rebuilds": 0, "lookups": 0}
+
+
+def invalidate_controller_packs_cache() -> None:
+    """Força nova varredura na próxima consulta (ex.: depois de instalar um pack)."""
+    global _PACKS_CHECKED_AT
+    with _PACKS_CACHE_LOCK:
+        _PACKS_CHECKED_AT = None
 
 
 def _controller_pack_inventory() -> list[tuple[str, Path, int, int]]:
@@ -251,21 +270,40 @@ def _controller_pack_inventory() -> list[tuple[str, Path, int, int]]:
 
 
 def list_controller_packs() -> list[dict]:
-    global _PACKS_CACHE_SIGNATURE, _PACKS_CACHE_VALUE
+    global _PACKS_CACHE_SIGNATURE, _PACKS_CACHE_VALUE, _PACKS_CHECKED_AT, _PACKS_INDEX
+
+    now = time.monotonic()
+    with _PACKS_CACHE_LOCK:
+        if (
+            _PACKS_CACHE_VALUE is not None
+            and _PACKS_CHECKED_AT is not None
+            and now - _PACKS_CHECKED_AT < PACK_INVENTORY_TTL
+        ):
+            return _PACKS_CACHE_VALUE
 
     inventory = _controller_pack_inventory()
+    pack_cache_stats["inventoryScans"] += 1
     signature = tuple(
         (lifecycle, path.as_posix(), mtime_ns, size)
         for lifecycle, path, mtime_ns, size in inventory
     )
 
     with _PACKS_CACHE_LOCK:
+        _PACKS_CHECKED_AT = now
         if _PACKS_CACHE_VALUE is not None and signature == _PACKS_CACHE_SIGNATURE:
             return _PACKS_CACHE_VALUE
 
         result = [_read_manifest(path, lifecycle) for lifecycle, path, _mtime, _size in inventory]
+        index: dict[str, dict] = {}
+        for pack in result:
+            for name in (pack.get("model"), *(pack.get("aliases") or [])):
+                key = _norm(name)
+                if key and key not in index:  # 1º na ordem do inventário vence, como antes
+                    index[key] = pack
         _PACKS_CACHE_SIGNATURE = signature
         _PACKS_CACHE_VALUE = result
+        _PACKS_INDEX = index
+        pack_cache_stats["rebuilds"] += 1
         return result
 
 
@@ -631,11 +669,10 @@ def pack_for_model(model: str) -> dict | None:
     wanted = _norm(model)
     if not wanted:
         return None
-    for pack in list_controller_packs():
-        names = [pack.get("model"), *(pack.get("aliases") or [])]
-        if any(_norm(name) == wanted for name in names):
-            return pack
-    return None
+    pack_cache_stats["lookups"] += 1
+    list_controller_packs()  # revalida o inventário (no máximo 1x por PACK_INVENTORY_TTL)
+    index = _PACKS_INDEX or {}
+    return index.get(wanted)
 
 
 def catalog_for_model(model: str) -> dict | None:

@@ -160,3 +160,16 @@ command_rule = subprocess.run(
 )
 assert command_rule.returncode == 0, command_rule.stdout
 print("Regra única de homologação de comando no pack (RCG-07 FAB-0089): OK")
+
+# RCG-07 Setor 4 (5) / N02: pack_for_model em cache (processo separado).
+import subprocess as _pc_subprocess  # noqa: E402
+import sys as _pc_sys  # noqa: E402
+from pathlib import Path as _PcPath  # noqa: E402
+
+_pc = _pc_subprocess.run(
+    [_pc_sys.executable, str(_PcPath(__file__).resolve().parent / "pack_cache.py")],
+    cwd=_PcPath(__file__).resolve().parents[1], stdout=_pc_subprocess.PIPE,
+    stderr=_pc_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _pc.returncode == 0, _pc.stdout
+print("pack_for_model em cache (RCG-07 Setor 4.5 / N02): OK")
