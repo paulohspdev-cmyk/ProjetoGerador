@@ -18,8 +18,10 @@ import json
 import sys
 from pathlib import Path
 
+from .controller import ModbusBusSimulator
 from .h_criteria import run_h01_to_h12_suite
-from .protocol import verify_oracle_epoch_contract
+from .protocol import encode_mbap, verify_oracle_epoch_contract
+from .rapid_client import RapidClient
 from .report_fmt import compare_reports, render_summary_markdown
 from .scale_and_soak import run_multi_instance_scale, run_soak_test
 from .scenarios import evaluate_scale_thresholds, run_fault_injection_suite, run_scale_scenario
@@ -52,6 +54,56 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=str, default="", help="Caminho para gravar saída JSON")
     parser.add_argument("--summary-md", type=str, default="", help="Caminho opcional para gravar resumo Markdown")
     return parser
+
+
+async def verify_stale_a_in_b_envelope_detected() -> None:
+    """Regressão Q01 R7: pedido A expira sem resposta; B idêntico entra; só A é servido
+    e a resposta de A chega no envelope MBAP de B -> cliente DEVE acusar violação 'STALE/DELAYED EPOCH'.
+    """
+    import struct
+
+    bus = ModbusBusSimulator(15999, [1], framing="modbus_tcp", base_latency_ms=0.0)
+    stale_pdu_holder: list[bytes] = []
+    call_count = 0
+
+    async def buggy_bridge(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal call_count
+        try:
+            header = await reader.readexactly(7)
+            tid, _proto, length, unit = struct.unpack(">HHHB", header)
+            pdu = await reader.readexactly(length - 1)
+            call_count += 1
+            if call_count == 1:
+                # Pedido A: serve A na controladora, guarda PDU de A, mas NÃO responde ao cliente (A expira!)
+                def capture(frame: bytes) -> None:
+                    stale_pdu_holder.append(frame[7:])
+
+                await bus.handle_request(tid, unit, pdu, capture)
+                await asyncio.sleep(0.5)
+            else:
+                # Pedido B (idêntico): NÃO serve B na controladora; devolve PDU de A no envelope MBAP de B!
+                writer.write(encode_mbap(tid, unit, stale_pdu_holder[0]))
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(buggy_bridge, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = RapidClient("127.0.0.1", 15999, port, [1], request_timeout_s=0.15, bus=bus)
+    try:
+        st_a, _, _ = await client.read_once(1, 3, 1000, 4)
+        assert st_a == "timeout", f"esperado timeout em A, obtido {st_a}"
+        assert len(stale_pdu_holder) == 1, "A deveria ter sido servido na controladora"
+        st_b, _, _ = await client.read_once(1, 3, 1000, 4)
+        assert st_b == "integrity_violation", f"B com resposta de A deveria dar integrity_violation, obtido {st_b}"
+        assert client.stats.integrity_violations == 1, client.stats.integrity_violations
+        assert any("STALE/DELAYED EPOCH" in s for s in client.stats.violation_samples), client.stats.violation_samples
+    finally:
+        await client.stop()
+        server.close()
+        await server.wait_closed()
 
 
 async def _run(args: argparse.Namespace) -> tuple[int, dict]:
@@ -117,8 +169,9 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         rc = 0 if result["thresholds_passed"] else 1
         return rc, result
 
-    # self-test: contrato do oráculo 32-bit anti-aliasing + avaliador H12 estrito + smoke + falhas
+    # self-test: contrato do oráculo 32-bit + cenário Q01 R7 (A expira / B idêntico) + avaliador H12 + smoke + falhas
     verify_oracle_epoch_contract()
+    await verify_stale_a_in_b_envelope_detected()
 
     # 1. Fixture Q01 R3: 500g, 475 req/s para alvo 500/s, sem fd_limit, sem admissão -> DEVE REPROVAR
     p_q01, f_q01, m_q01, st_q01 = evaluate_scale_thresholds(

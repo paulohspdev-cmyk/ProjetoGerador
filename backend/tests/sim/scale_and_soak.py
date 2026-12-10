@@ -130,7 +130,7 @@ async def run_multi_instance_scale(
                         cfg.local_port,
                         cfg.units,
                         poll_interval_s=poll_interval_s,
-                        epoch_provider=bus.current_epoch,
+                        bus=bus,
                     )
                 )
 
@@ -352,7 +352,7 @@ async def run_soak_test(
                     cfg.local_port,
                     cfg.units,
                     poll_interval_s=poll_interval_s,
-                    epoch_provider=bus.current_epoch,
+                    bus=bus,
                 )
             )
 

@@ -47,10 +47,10 @@ async def _measure_h06_isolation() -> dict:
     m_a = ReverseTcpModem("127.0.0.1", p_a.remote_port, bus_a)
     m_b = ReverseTcpModem("127.0.0.1", p_b.remote_port, bus_b)
     c_a = RapidClient(
-        "127.0.0.1", p_a.remote_port, p_a.local_port, p_a.units, poll_interval_s=0.3, epoch_provider=bus_a.current_epoch
+        "127.0.0.1", p_a.remote_port, p_a.local_port, p_a.units, poll_interval_s=0.3, bus=bus_a
     )
     c_b = RapidClient(
-        "127.0.0.1", p_b.remote_port, p_b.local_port, p_b.units, poll_interval_s=0.2, epoch_provider=bus_b.current_epoch
+        "127.0.0.1", p_b.remote_port, p_b.local_port, p_b.units, poll_interval_s=0.2, bus=bus_b
     )
 
     try:
@@ -113,7 +113,7 @@ async def _measure_h08_sqlite_lock() -> dict:
     ]
     clients = [
         RapidClient(
-            "127.0.0.1", cfg.remote_port, cfg.local_port, cfg.units, poll_interval_s=0.2, epoch_provider=bus.current_epoch
+            "127.0.0.1", cfg.remote_port, cfg.local_port, cfg.units, poll_interval_s=0.2, bus=bus
         )
         for cfg, bus in zip(topo, buses)
     ]

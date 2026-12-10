@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from .protocol import (
     FC_READ_HOLDING,
     FC_READ_INPUT,
+    alloc_global_epoch,
     build_read_pdu,
     build_write_single_pdu,
     encode_mbap,
@@ -48,6 +49,7 @@ class RapidClient:
         register_blocks: list[tuple[int, int, int]] | None = None,
         epoch_provider=None,
         meta_provider=None,
+        bus=None,
     ) -> None:
         self.host = host
         self.remote_port = int(remote_port)
@@ -60,6 +62,7 @@ class RapidClient:
             (FC_READ_HOLDING, 1000, 4),
             (FC_READ_INPUT, 2000, 2),
         ]
+        self._bus = bus
         self._epoch_provider = epoch_provider
         self._meta_provider = meta_provider
         self._last_accepted_epoch: dict[int, int] = {}
@@ -113,9 +116,11 @@ class RapidClient:
             tid = self._next_tid()
             pdu = build_read_pdu(fc, address, count)
             frame = encode_mbap(tid, unit, pdu)
-            epoch_before: int | None = None
-            if self._epoch_provider is not None:
-                epoch_before = int(self._epoch_provider(unit))
+            # Registra a época do pedido pendente ANTES de enviar (nunca deriva da última resposta do Unit!)
+            req_epoch: int | None = None
+            if self._bus is not None and count >= 2:
+                req_epoch = alloc_global_epoch()
+                self._bus.register_outgoing_request(unit, req_epoch, fc, address, count)
             started = time.perf_counter()
             self.stats.requests_sent += 1
             try:
@@ -132,6 +137,9 @@ class RapidClient:
                 self.stats.client_timeouts += 1
                 self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
                 await self._close()
+                # IMPORTANTE: NÃO cancela req_epoch da fila em timeout, pois o pedido A pode ainda
+                # estar em trânsito e ser servido depois; se a resposta de A chegar no envelope de B,
+                # B (expected_epoch != req_epoch de A) detectará STALE/DELAYED EPOCH VIOLATION!
                 return "timeout", elapsed, b""
             except (ConnectionError, OSError, asyncio.IncompleteReadError, ValueError):
                 elapsed = (time.perf_counter() - started) * 1000.0
@@ -151,33 +159,15 @@ class RapidClient:
                     self.stats.violation_samples.append(msg)
                 return "integrity_violation", elapsed, resp_pdu
 
-            expected_epoch: int | None = None
-            if self._epoch_provider is not None:
-                epoch_after = int(self._epoch_provider(unit))
-                # Se a resposta não é exceção e a controladora nem avançou a época para o pedido atual,
-                # qualquer resposta normal recebida é obrigatoriamente de pedido anterior (stale/delayed).
-                is_exception = bool(resp_pdu) and resp_pdu[0] == (fc | 0x80)
-                if not is_exception and epoch_after == epoch_before:
-                    self.stats.integrity_violations += 1
-                    msg = (
-                        f"STALE/UNSOLICITED RESPONSE porta={self.remote_port} unit={unit}: "
-                        f"pedido atual nao avancou epoca ({epoch_before} -> {epoch_after})"
-                    )
-                    if len(self.stats.violation_samples) < 20:
-                        self.stats.violation_samples.append(msg)
-                    return "integrity_violation", elapsed, resp_pdu
-                if not is_exception and self._meta_provider is not None:
-                    meta = self._meta_provider(unit)
-                    if meta is not None and meta != (epoch_after, fc, address, count):
-                        self.stats.integrity_violations += 1
-                        msg = (
-                            f"REQUEST-META MISMATCH porta={self.remote_port} unit={unit}: "
-                            f"esperado={(epoch_after, fc, address, count)} servido={meta}"
-                        )
-                        if len(self.stats.violation_samples) < 20:
-                            self.stats.violation_samples.append(msg)
-                        return "integrity_violation", elapsed, resp_pdu
-                expected_epoch = epoch_after
+            # Se a bridge devolveu exceção 0x0B localmente (ex.: backoff ou modem desconectado)
+            # e o pedido nunca alcançou a controladora, remove req_epoch da fila.
+            is_exception = bool(resp_pdu) and resp_pdu[0] == (fc | 0x80)
+            if is_exception and self._bus is not None and req_epoch is not None:
+                self._bus.cancel_unforwarded_request(unit, req_epoch)
+
+            expected_epoch: int | None = req_epoch
+            if expected_epoch is None and self._epoch_provider is not None:
+                expected_epoch = int(self._epoch_provider(unit))
 
             ok, detail, obs_epoch = verify_oracle_response(
                 self.remote_port,

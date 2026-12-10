@@ -285,8 +285,7 @@ async def run_scale_scenario(
                 cfg.local_port,
                 cfg.units,
                 poll_interval_s=poll_interval_s,
-                epoch_provider=bus.current_epoch,
-                meta_provider=bus.last_served_meta,
+                bus=bus,
             )
             modems.append(modem)
             clients.append(client)
@@ -416,7 +415,7 @@ async def run_fault_injection_suite() -> dict:
         tcp_cfg.local_port,
         tcp_cfg.units,
         request_timeout_s=5.0,
-        epoch_provider=tcp_bus.current_epoch,
+        bus=tcp_bus,
     )
     rtu_client = RapidClient(
         "127.0.0.1",
@@ -424,7 +423,7 @@ async def run_fault_injection_suite() -> dict:
         rtu_cfg.local_port,
         rtu_cfg.units,
         request_timeout_s=5.0,
-        epoch_provider=rtu_bus.current_epoch,
+        bus=rtu_bus,
     )
 
     checks: dict[str, dict] = {}
