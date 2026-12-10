@@ -1705,3 +1705,17 @@ command_states = subprocess.run(
 )
 assert command_states.returncode == 0, command_states.stdout
 print("Estados explícitos do comando na API (RCG-07 FAB-0089 B3/N08): OK")
+
+# RCG-07 FAB-0089 (Q01 B3 / E01 N08): rotas de comando sem "falhou" depois do envio.
+command_routes = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_routes_outcome.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert command_routes.returncode == 0, command_routes.stdout
+print("Rotas de comando sem 'falhou' pós-envio (RCG-07 FAB-0089 B3/N08): OK")
