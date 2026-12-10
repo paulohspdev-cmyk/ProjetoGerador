@@ -585,3 +585,17 @@ asset_sync = subprocess.run(
 )
 assert asset_sync.returncode == 0, asset_sync.stdout
 print("Sync de assets tolerante (RCG-06 B02/A08): OK")
+
+# RCG-06 B02/A08 (rotas): 409 para tag de asset alheio e boot com conflito no banco.
+tag_guard = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "generator_tag_guard.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=300,
+    check=False,
+)
+assert tag_guard.returncode == 0, tag_guard.stdout
+print("Tag de gerador x asset nas rotas (RCG-06 B02/A08): OK")

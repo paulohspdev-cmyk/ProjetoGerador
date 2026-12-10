@@ -12,7 +12,7 @@ import { useGenerators } from "./GeneratorsProvider";
 import { readGeneratorTelemetry } from "./generator-health";
 import { displayGeneratorName, hasFreshMetric, metricNumber } from "./generator-metrics";
 import { hasPositiveMeasurement, isPositiveMeasurement } from "./generator-presence";
-import { useActiveIndustrialAlarms } from "./use-active-alarms";
+import { useActiveIndustrialAlarmsState } from "./use-active-alarms";
 import { VerticalControls, headerMode } from "./vertical-card/VerticalControls";
 import {
   VerticalEngine,
@@ -176,7 +176,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
   const { can } = useAuth();
   const { refresh } = useGenerators();
   const confirmCmd = useCommandGuard();
-  const industrialAlarms = useActiveIndustrialAlarms();
+  const { alarms: industrialAlarms, error: alarmsError } = useActiveIndustrialAlarmsState();
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
   const [commandMessage, setCommandMessage] = useState<CardCommandFeedback | null>(null);
   useEffect(() => {
@@ -523,6 +523,11 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         running={running}
       />
 
+      {alarmsError && (
+        <p role="alert" data-alarms-error="true" className="vref-command-message text-offline">
+          Falha ao consultar alarmes: {alarmsError}
+        </p>
+      )}
       <VerticalTables electricalRows={electricalRows} alarms={alarmRows} />
     </article>
   );
