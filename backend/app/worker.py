@@ -5,7 +5,6 @@ from . import db, industrial_store, ops_store, platform_store, traffic_store
 from .automation_engine import process_rules
 from .config import BRIDGE_STATUS_FILE
 from .data_maintenance import apply_data_retention
-from .rapid import overlay_generators
 from .scheduler_jobs import OPERATIONAL_JOB_KINDS, process_scheduler_jobs
 
 running = True
@@ -28,7 +27,6 @@ def main():
     last_heartbeat = time.monotonic()
     print("[worker] RC Geradores operacional iniciado", flush=True)
     last_automation = 0.0
-    last_industrial = 0.0
     last_traffic = 0.0
     last_retention = 0.0
     while running:
@@ -42,10 +40,8 @@ def main():
             if now - last_traffic >= 30:
                 traffic_store.sample_status_file(BRIDGE_STATUS_FILE)
                 last_traffic = now
-            if now - last_industrial >= 10:
-                generators = overlay_generators(db.list_generators())
-                industrial_store.process_escalations(generators)
-                last_industrial = now
+            # Alarmes e escalonamento: só o worker de alarmes da API (industrial_routes), com a
+            # barreira de geração do escritor (FAB-0071 R5). Este processo não grava alarmes.
             if now - last_automation >= 10:
                 process_rules()
                 last_automation = now

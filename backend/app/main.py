@@ -255,6 +255,7 @@ def health():
         "alarmsWorker": {
             "mode": alarms_worker["mode"],
             "heartbeatAgeSeconds": alarms_worker["heartbeatAgeSeconds"],
+            "lastCommitAgeSeconds": alarms_worker["lastCommitAgeSeconds"],
         },
     }
 

@@ -128,8 +128,12 @@ class EscalationUpdate(BaseModel):
 # UPDATE condicional da linha de geração DENTRO da mesma transação SQLite. A invalidação também
 # é escrita SQLite: um worker invalidado nunca confirma gravação.
 #
-# Prazo de 30 s (ALARMS_DEADLINE_SECONDS): o watchdog (1 s) olha o heartbeat (fim do último
-# ciclo CONCLUÍDO). Acima de deadline - período - watchdog (19 s), o worker é travado: nova
+# Escalonamento (R5): roda neste worker logo DEPOIS do COMMIT guardado, com
+# industrial_store.escalate_active_alarms(), que não escreve alarmes. O worker.py operacional
+# não grava mais alarmes: toda escrita de alarmes passa pela barreira.
+#
+# Prazo de 30 s (ALARMS_DEADLINE_SECONDS): o watchdog (1 s) olha o heartbeat, que só avança
+# depois de um COMMIT de alarmes BEM-SUCEDIDO (ciclo com erro, recusado ou pulado não conta). Acima de deadline - período - watchdog (19 s), o worker é travado: nova
 # geração e novo worker na hora. Threads travadas ainda vivas são limitadas a
 # ALARMS_MAX_ABANDONED; com o teto atingido entra em MODO SEGURO explícito (sem novos workers,
 # log na transição, /api/health com "degraded") até alguma thread abandonada terminar.
@@ -143,16 +147,14 @@ _alarms_stop = threading.Event()
 _alarms_state = {
     "generation": 0, "started": False, "running": False, "heartbeat": 0.0, "lastRunAt": 0.0,
     "lastCycleSeconds": 0.0, "maxCycleSeconds": 0.0, "runs": 0, "commits": 0, "errors": 0,
-    "restarts": 0, "stuck": 0, "overruns": 0, "preservedPending": 0, "skippedPending": 0,
+    "restarts": 0, "stuck": 0, "overruns": 0, "preservedPending": 0,
     "staleRejected": 0, "abandonedAlive": 0, "mode": "stopped", "fence": False, "lastError": "",
+    "lastCommitAt": 0.0, "escalationsQueued": 0, "escalationErrors": 0, "skippedNoFence": 0,
+    "commitMono": 0.0,
 }
 _alarms_threads: dict[str, threading.Thread | None] = {"worker": None, "watchdog": None}
 _abandoned: list[threading.Thread] = []
 _local_generation = {"value": 0}
-
-
-class _StaleWorker(RuntimeError):
-    """Worker com geração antiga (modo sem barreira no store)."""
 
 
 def _stuck_after() -> float:
@@ -166,6 +168,7 @@ def _store_supports_fence() -> bool:
         "preserve_generator_ids" in params
         and "writer_generation" in params
         and callable(getattr(industrial_store, "claim_alarm_writer", None))
+        and callable(getattr(industrial_store, "escalate_active_alarms", None))
     )
 
 
@@ -188,7 +191,25 @@ def _set_mode_locked(mode: str, detail: str = "") -> None:
         print(f"[alarms] worker de alarmes em modo {mode}{': ' + detail if detail else ''}", flush=True)
 
 
-def _refresh_alarms_once(token: int) -> None:
+def _escalate_after_commit(token: int) -> None:
+    """Escala os alarmes já confirmados; só lê alarmes (escreve escalation_runs/notificações)."""
+    escalate = getattr(industrial_store, "escalate_active_alarms", None)
+    if escalate is None or not _current_token(token):
+        return
+    try:
+        queued = int(escalate() or 0)
+        with _alarms_lock:
+            _alarms_state["escalationsQueued"] += queued
+    except Exception as exc:  # noqa: BLE001 - falha de escalonamento não desfaz o commit
+        with _alarms_lock:
+            _alarms_state["escalationErrors"] += 1
+            _alarms_state["lastError"] = f"escalonamento: {type(exc).__name__}: {exc}"
+        print(f"[alarms] falha no escalonamento: {exc}", flush=True)
+
+
+def _refresh_alarms_once(token: int) -> bool:
+    """Um ciclo. Devolve True só quando a gravação de alarmes foi CONFIRMADA (COMMIT)."""
+    committed = False
     with _alarms_lock:
         _alarms_state["running"] = True
     try:
@@ -202,19 +223,20 @@ def _refresh_alarms_once(token: int) -> None:
                 generators, preserve_generator_ids=pending, writer_generation=token
             )
         else:
-            # Store sem barreira (PR de banco ainda não aplicado): modo seguro anterior.
-            if pending:
-                with _alarms_lock:
-                    _alarms_state["skippedPending"] += 1
-                return
-            if not _current_token(token):
-                raise _StaleWorker("worker de alarmes invalidado")
-            industrial_store.refresh_observed_alarms(generators)
+            # Store sem barreira de geração/escalonamento (PR de banco não aplicado): NENHUMA
+            # escrita de alarmes fora da barreira (Q01 R5). Modo seguro explícito e degradado.
+            with _alarms_lock:
+                _alarms_state["skippedNoFence"] += 1
+                _set_mode_locked("seguro", "store sem barreira de geração: alarmes não são gravados")
+            return False
+        committed = True
         with _alarms_lock:
             if _alarms_state["generation"] == token:
                 _alarms_state["commits"] += 1
+                _alarms_state["lastCommitAt"] = time.time()
+                _alarms_state["commitMono"] = time.monotonic()
     except Exception as exc:  # noqa: BLE001 - um ciclo com erro não derruba o worker
-        rejected = type(exc).__name__ in {"AlarmCommitRejected", "_StaleWorker"}
+        rejected = type(exc).__name__ == "AlarmCommitRejected"
         with _alarms_lock:
             if rejected:
                 _alarms_state["staleRejected"] += 1
@@ -231,6 +253,9 @@ def _refresh_alarms_once(token: int) -> None:
                 _alarms_state["running"] = False
                 _alarms_state["lastRunAt"] = time.time()
                 _alarms_state["runs"] += 1
+    if committed:
+        _escalate_after_commit(token)
+    return committed
 
 
 def _alarms_worker(token: int) -> None:
@@ -238,13 +263,14 @@ def _alarms_worker(token: int) -> None:
     min_rest = min(1.0, ALARMS_REFRESH_SECONDS / 2)
     while not _alarms_stop.is_set() and _current_token(token):
         started = time.monotonic()
-        _refresh_alarms_once(token)
+        committed = _refresh_alarms_once(token)
         finished = time.monotonic()
         elapsed = finished - started
         with _alarms_lock:
             if _alarms_state["generation"] != token:
                 return
-            _alarms_state["heartbeat"] = finished
+            if committed:  # heartbeat = último COMMIT bem-sucedido, não fim de ciclo
+                _alarms_state["heartbeat"] = finished
             _alarms_state["lastCycleSeconds"] = round(elapsed, 3)
             _alarms_state["maxCycleSeconds"] = max(_alarms_state["maxCycleSeconds"], round(elapsed, 3))
             if elapsed > ALARMS_REFRESH_SECONDS:
@@ -270,7 +296,7 @@ def _spawn_worker(reason: str) -> bool:
         _alarms_state["generation"] = token
         _alarms_state["running"] = False
         _alarms_state["heartbeat"] = time.monotonic()
-        _alarms_state["fence"] = _store_supports_fence()
+        _alarms_state["fence"] = fence = _store_supports_fence()
         if reason != "startup":
             _alarms_state["restarts"] += 1
             print(f"[alarms] worker de alarmes recriado pelo watchdog: {reason}", flush=True)
@@ -278,7 +304,7 @@ def _spawn_worker(reason: str) -> bool:
             target=_alarms_worker, args=(token,), name=f"rc-alarms-refresh-{token}", daemon=True
         )
         _alarms_threads["worker"] = thread
-        _set_mode_locked("normal")
+        _set_mode_locked("normal" if fence else "seguro", "" if fence else "store sem barreira de geração")
         thread.start()
     return True
 
@@ -313,8 +339,8 @@ def _check_worker() -> None:
             _alarms_state["abandonedAlive"] = len(_abandoned)
             reason = f"ciclo travado há {age:.0f}s"
         else:
-            if _alarms_state["mode"] == "seguro":
-                _set_mode_locked("normal", "heartbeat voltou a avançar")
+            if _alarms_state["mode"] == "seguro" and _alarms_state["fence"]:
+                _set_mode_locked("normal", "heartbeat (COMMIT) voltou a avançar")
             return
     _spawn_worker(reason)
 
@@ -334,6 +360,7 @@ def start_alarms_worker() -> None:
             return
         _alarms_stop.clear()
         _alarms_state["started"] = True
+        _alarms_state["commitMono"] = time.monotonic()  # prazo do 1º COMMIT conta do startup
     _spawn_worker("startup")
     with _alarms_lock:
         watchdog = threading.Thread(target=_alarms_watchdog, name="rc-alarms-watchdog", daemon=True)
@@ -363,10 +390,16 @@ def alarms_worker_status() -> dict:
     status["heartbeatAgeSeconds"] = (
         round(time.monotonic() - status["heartbeat"], 1) if status["heartbeat"] else None
     )
-    status["degraded"] = status["mode"] == "seguro" or (
-        status["started"] and status["heartbeatAgeSeconds"] is not None
-        and status["heartbeatAgeSeconds"] > ALARMS_DEADLINE_SECONDS
+    # Saúde: idade do último COMMIT de alarmes bem-sucedido (desde o startup se ainda não houve).
+    # A troca de worker pelo watchdog NÃO zera esta idade (só zera o prazo do novo worker).
+    status["lastCommitAgeSeconds"] = (
+        round(time.monotonic() - status["commitMono"], 1) if status["commitMono"] else None
     )
+    status["degraded"] = status["mode"] == "seguro" or (
+        status["started"] and status["lastCommitAgeSeconds"] is not None
+        and status["lastCommitAgeSeconds"] > ALARMS_DEADLINE_SECONDS
+    )
+    status.pop("commitMono", None)
     return status
 
 

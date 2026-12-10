@@ -26,7 +26,7 @@ os.environ["RC_ALARMS_REFRESH_SECONDS"] = "1"
 from app import industrial_routes, industrial_store  # noqa: E402
 
 calls = {"starts": [], "mode": "fast", "work": 0.0, "store": "fast", "pending": set()}
-commits, rejected, store_calls = [], [], []
+commits, rejected, store_calls, escalations = [], [], [], []
 release = threading.Event()
 store_release = threading.Event()
 
@@ -73,7 +73,15 @@ def fenced_store(generators, *, preserve_generator_ids=(), writer_generation=Non
         store_calls.append((name, [g["id"] for g in generators], list(preserve_generator_ids)))
         if calls["store"] == "hold":
             store_release.wait(60)  # gravação já admitida, transação aberta
+        if calls["store"] == "fail":
+            raise RuntimeError("database is locked (sintético)")  # rollback, sem COMMIT
         commits.append((name, time.monotonic()))
+    return 0
+
+
+def fake_escalate():
+    """Contrato do PR de banco: só lê alarmes já gravados; nunca grava alarmes."""
+    escalations.append((threading.current_thread().name, time.monotonic()))
     return 0
 
 
@@ -99,6 +107,7 @@ industrial_routes.overlay_generators = fake_overlay
 industrial_routes.db.list_generators = lambda: []
 industrial_store.refresh_observed_alarms = fenced_store
 industrial_store.claim_alarm_writer = fake_claim
+industrial_store.escalate_active_alarms = fake_escalate
 industrial_store.list_alarms = lambda active_only=True: []
 user = {"email": "test@local", "role": "administrador", "name": "test"}
 status = industrial_routes.alarms_worker_status
@@ -112,6 +121,28 @@ assert subprocess.run(
     cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
 ).stdout.split() == ["10.0", "19.0", "30.0", "1.0"]
 assert industrial_routes._store_supports_fence()
+
+# R5: TODA escrita de alarmes passa pela barreira. Varredura do código de produção: fora do
+# store, refresh_observed_alarms só é chamado com writer_generation, e process_escalations
+# (refresh SEM geração) não tem chamador; o worker.py operacional não grava alarmes.
+import ast  # noqa: E402
+
+app_dir = Path(__file__).resolve().parents[1] / "app"
+for source in sorted(app_dir.glob("*.py")):
+    if source.name == "industrial_store.py":
+        continue
+    for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        assert name != "process_escalations", f"{source.name}:{node.lineno} grava alarmes sem geração"
+        if name == "refresh_observed_alarms":
+            kwargs = {k.arg for k in node.keywords}
+            assert "writer_generation" in kwargs, f"{source.name}:{node.lineno} refresh sem geração"
+worker_source = (app_dir / "worker.py").read_text(encoding="utf-8")
+assert "process_escalations" not in worker_source and "refresh_observed_alarms" not in worker_source
+print("Alarmes: toda escrita de alarmes em produção passa pela barreira de geração "
+      "(worker.py não grava alarmes; process_escalations sem chamador): OK")
 
 # 1) Sem NENHUM GET, período fixo medido (0,4 s de trabalho, período 1 s).
 calls["mode"], calls["work"] = "work", 0.4
@@ -185,6 +216,14 @@ assert ids == ["g1", "g2"] and preserved == ["g1"], store_calls[-1]
 calls["pending"] = set()
 print("Alarmes: gerador pendente preservado, os demais gravados no mesmo ciclo: OK")
 
+# 5b) Escalonamento só depois de COMMIT guardado, pelo worker com geração atual.
+n0 = len(commits)
+assert wait_for(lambda: len(commits) > n0 + 1, 5)
+assert escalations, "escalonamento não rodou"
+for esc_name, esc_at in escalations:
+    assert any(c[0] == esc_name and c[1] <= esc_at for c in commits), (esc_name, esc_at)
+print("Alarmes: escalonamento roda no worker guardado logo após cada COMMIT: OK")
+
 # 6) Worker travado: troca por heartbeat dentro do prazo (escala: prazo 3 s, período 0,5 s,
 #    watchdog 0,2 s -> travado após 2,3 s). O antigo destrava depois e NÃO grava.
 industrial_routes.ALARMS_DEADLINE_SECONDS = 3.0
@@ -209,6 +248,34 @@ assert not any(c[0] == hung.name and c[1] > last_commit_before for c in commits)
 print(f"Alarmes: worker travado trocado; maior intervalo sem gravar {gap:.2f}s <= prazo "
       f"{industrial_routes.ALARMS_DEADLINE_SECONDS:.0f}s (escala de 30 s); o antigo destravou e "
       "teve a gravação recusada: OK")
+
+def app_main_health_ok():
+    from app import db as app_db, main as app_main  # noqa: PLC0415
+    app_db.init_db()
+    health = app_main.health()
+    return health["degraded"] == [] and health["alarmsWorker"]["lastCommitAgeSeconds"] < 1.0
+
+
+# 6b) Heartbeat só avança com COMMIT bem-sucedido: ciclos que terminam com erro (rollback) não
+#     contam. A saúde degrada após o prazo sem COMMIT e o watchdog troca o worker.
+c_runs, r0 = status()["runs"], status()["restarts"]
+e_before = len(escalations)
+calls["store"] = "fail"
+assert wait_for(lambda: status()["lastCommitAgeSeconds"] is not None
+                and status()["lastCommitAgeSeconds"] > industrial_routes.ALARMS_DEADLINE_SECONDS, 10), status()
+assert status()["runs"] > c_runs + 2, "ciclos deveriam continuar rodando (sem COMMIT)"
+assert status()["degraded"] and status()["restarts"] > r0, status()
+from app import db as _db6, main as _main6  # noqa: E402
+_db6.init_db()
+assert _main6.health()["degraded"] == ["alarms_worker"]
+time.sleep(0.6)
+assert len(escalations) == e_before, "escalou sem COMMIT"
+calls["store"] = "fast"
+assert wait_for(lambda: not status()["degraded"] and status()["lastCommitAgeSeconds"] < 1.0, 10), status()
+assert app_main_health_ok()
+assert wait_for(lambda: status()["abandonedAlive"] == 0 and len(alive_workers()) == 1, 10), status()
+print("Alarmes: ciclos com rollback não avançam o heartbeat; sem COMMIT por > prazo -> degraded e "
+      "worker trocado; volta ao normal com o próximo COMMIT: OK")
 
 # 7) Teto de threads abandonadas atingido: MODO SEGURO explícito (log, sem novo worker,
 #    health degradado); quando as abandonadas terminam, volta ao normal e grava.
@@ -253,16 +320,18 @@ time.sleep(1.5)
 assert all(c[1] <= stopped["at"] for c in commits), "gravação confirmada após o shutdown"
 print("Alarmes: shutdown durante gravação admitida espera o COMMIT; depois dele nada confirma: OK")
 
-# 9) Store antigo (sem barreira de geração): modo seguro — pendente pula o ciclo e worker travado
-#    não é substituído (evita gravação concorrente).
+# 9) Store antigo (sem barreira de geração/escalonamento): NENHUMA escrita de alarmes (R5),
+#    modo seguro explícito desde o startup e saúde degradada; worker travado não é substituído.
 industrial_store.refresh_observed_alarms = plain_store
 del industrial_store.claim_alarm_writer
 assert not industrial_routes._store_supports_fence()
+n_store = len(store_calls)
 industrial_routes.start_alarms_worker()
-calls["pending"] = {"g1"}
-s0 = status()["skippedPending"]
-assert wait_for(lambda: status()["skippedPending"] > s0, 5)
-calls["pending"] = set()
+assert status()["mode"] == "seguro"
+s0 = status()["skippedNoFence"]
+assert wait_for(lambda: status()["skippedNoFence"] > s0 + 2, 5)
+assert len(store_calls) == n_store, "store sem barreira recebeu escrita de alarmes"
+assert wait_for(lambda: status()["degraded"], 6), status()
 release.clear()
 calls["mode"] = "hang"
 assert wait_for(lambda: status()["running"], 3)
@@ -273,7 +342,9 @@ assert status()["mode"] == "seguro" and status()["degraded"]
 calls["mode"] = "fast"
 release.set()
 industrial_routes.stop_alarms_worker()
-print("Alarmes: store sem barreira de geração = modo seguro (pula pendente, não substitui travado): OK")
+assert len(store_calls) == n_store
+print("Alarmes: store sem barreira de geração = modo seguro sem nenhuma escrita de alarmes, "
+      "degradado e sem substituir travado: OK")
 
 # faulthandler em SIGUSR1 (POSIX): lifespan registra; o sinal despeja as pilhas no stderr.
 if hasattr(signal, "SIGUSR1"):
