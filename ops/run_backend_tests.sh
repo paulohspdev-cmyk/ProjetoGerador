@@ -43,6 +43,7 @@ TESTS=(
   production_hardening.py
   provision_timeout.py
   audit_regressions.py
+  bridge_service_unit.py
 )
 
 for test_file in "${TESTS[@]}"; do
