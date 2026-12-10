@@ -386,23 +386,37 @@ async def run_soak_test(
         total_reqs = sum(c.stats.requests_sent for c in clients)
         total_ok = sum(c.stats.responses_ok for c in clients)
         total_viol = sum(c.stats.integrity_violations for c in clients)
+        status_snapshot = sut.read_status()
+        adm_act = len(status_snapshot.get("admissionPorts", []))
+        offered_target = round(generators / poll_interval_s, 2) if poll_interval_s > 0 else 0.0
 
-        return {
+        result = {
             "scenario": f"soak-{generators}g-{int(duration_s)}s",
+            "is_soak": True,
             "platform": platform.platform(),
             "python": platform.python_version(),
             "unix_control_socket_skipped": sut.unix_control_socket_skipped,
             "generators": generators,
             "ports": len(topology),
             "instances": 1,
+            "admission_ports_configured": len(adm_ports),
+            "admission_ports_active": adm_act,
             "duration_s": duration_s,
             "warmup_s": effective_warmup_s,
+            "poll_interval_s": poll_interval_s,
+            "base_latency_ms": 2.0,
+            "offered_rate_target_req_s": offered_target,
             "seed": seed,
             "fault_events_injected": fault_events,
             "requests_total": total_reqs,
             "responses_ok": total_ok,
             "success_rate_pct": round((total_ok / total_reqs) * 100.0, 2) if total_reqs else 0.0,
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
+            "offered_vs_achieved_ratio": round(
+                ((total_reqs / duration_s) / offered_target), 4
+            )
+            if duration_s > 0 and offered_target > 0
+            else 0.0,
             "integrity_violations": total_viol,
             "rss_growth_pct": rss_growth_pct,
             "rss_growth_passed": rss_growth_pct is not None and rss_growth_pct < 5.0,
@@ -410,6 +424,12 @@ async def run_soak_test(
             "read_latency": summarize_ms(all_latencies),
             "process_metrics": collector.summary(),
         }
+        passed, failures, missing, eval_status = evaluate_scale_thresholds(result)
+        result["thresholds_passed"] = passed
+        result["threshold_failures"] = failures
+        result["missing_metrics"] = missing
+        result["evaluation_status"] = eval_status
+        return result
     finally:
         await asyncio.gather(*(c.stop() for c in clients), return_exceptions=True)
         await asyncio.gather(*(m.stop() for m in modems), return_exceptions=True)

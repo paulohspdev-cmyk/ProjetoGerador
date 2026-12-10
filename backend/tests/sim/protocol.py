@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 
 FC_READ_HOLDING = 3
@@ -83,17 +84,21 @@ def parse_read_response_pdu(pdu: bytes) -> list[int]:
 
 
 def oracle_register_value(remote_port: int, unit: int, address: int, fc: int = FC_READ_HOLDING) -> int:
-    """Assinatura determinística de 16 bits para (porta, unit, fc, endereço)."""
-    high = ((unit & 0x3F) << 2) | (fc & 0x03)
-    low = (address + (remote_port & 0xFF)) & 0xFF
-    return ((high & 0xFF) << 8) | low
+    """Assinatura determinística de 16 bits via SHA-256 sobre contexto completo (sem truncamento 8-bit)."""
+    digest = hashlib.sha256(
+        struct.pack(">HBBH", remote_port & 0xFFFF, unit & 0xFF, fc & 0xFF, address & 0xFFFF)
+    ).digest()
+    return struct.unpack(">H", digest[:2])[0]
 
 
 def _context_mask32(remote_port: int, unit: int, address: int, count: int, fc: int) -> int:
-    """Máscara determinística de 32 bits vinculando (porta, unit, fc, endereço, quantidade)."""
-    hi = oracle_register_value(remote_port, unit, address, fc)
-    lo = oracle_register_value(remote_port, unit, (address + count) & 0xFFFF, fc) ^ ((count & 0xFF) << 8)
-    return ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)
+    """Máscara determinística de 32 bits via SHA-256 sobre o contexto completo sem truncar:
+    porta (16 bits) + unit (8 bits) + fc (8 bits) + endereço (16 bits) + quantidade (16 bits).
+    """
+    digest = hashlib.sha256(
+        struct.pack(">HBBHH", remote_port & 0xFFFF, unit & 0xFF, fc & 0xFF, address & 0xFFFF, count & 0xFFFF)
+    ).digest()
+    return struct.unpack(">I", digest[:4])[0]
 
 
 def oracle_registers(
@@ -243,7 +248,7 @@ def verify_oracle_epoch_contract() -> None:
     )
     assert not ok and "STALE/DELAYED EPOCH" in det, (ok, det)
 
-    # 6. Outro Unit / outro endereço / outro FC mesmo com época idêntica -> DEVE FALHAR
+    # 6. Outro Unit / outra porta (+256) / outro endereço (+256) / outro FC mesmo com época idêntica -> DEVE FALHAR
     pdu_u2 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 2, 1000, 4, FC_READ_HOLDING, epoch=6))
     ok, det, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_u2, expected_epoch=6)
     assert not ok and "ZERO-SWAP VIOLATION" in det, (ok, det)
@@ -251,3 +256,27 @@ def verify_oracle_epoch_contract() -> None:
     pdu_u2_2 = build_read_response_pdu(FC_READ_INPUT, oracle_registers(15001, 2, 2000, 2, FC_READ_INPUT, epoch=6))
     ok, det, _ = verify_oracle_response(15001, 1, 2000, 2, FC_READ_INPUT, pdu_u2_2, expected_epoch=6)
     assert not ok, (ok, det)
+
+    # 7. Q01 R4 anti-colisão de contexto completo (porta +256 = 15257, endereço +256 = 1256, etc.)
+    for test_count in (2, 4):
+        pdu_base = build_read_response_pdu(
+            FC_READ_HOLDING, oracle_registers(15001, 1, 1000, test_count, FC_READ_HOLDING, epoch=6)
+        )
+        # Porta 15257 (+256) e porta 15002 (+1) devem falhar
+        for wrong_port in (15257, 15002, 15513):
+            ok, det, _ = verify_oracle_response(
+                wrong_port, 1, 1000, test_count, FC_READ_HOLDING, pdu_base, expected_epoch=6
+            )
+            assert not ok, f"colisao de porta {wrong_port} count={test_count}: {det}"
+        # Endereço 1256 (+256) e 1001 (+1) devem falhar
+        for wrong_addr in (1256, 1001, 1512):
+            ok, det, _ = verify_oracle_response(
+                15001, 1, wrong_addr, test_count, FC_READ_HOLDING, pdu_base, expected_epoch=6
+            )
+            assert not ok, f"colisao de endereco {wrong_addr} count={test_count}: {det}"
+        # Unit diferente deve falhar
+        ok, det, _ = verify_oracle_response(15001, 2, 1000, test_count, FC_READ_HOLDING, pdu_base, expected_epoch=6)
+        assert not ok, f"colisao de unit count={test_count}: {det}"
+        # FC diferente deve falhar
+        ok, det, _ = verify_oracle_response(15001, 1, 1000, test_count, FC_READ_INPUT, pdu_base, expected_epoch=6)
+        assert not ok, f"colisao de fc count={test_count}: {det}"

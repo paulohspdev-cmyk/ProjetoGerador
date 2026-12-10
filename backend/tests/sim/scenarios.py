@@ -169,14 +169,35 @@ def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str], list[str],
     elif fds_max is not None and fds_max > int(int(fd_limit) * 0.75):
         failures.append(f"open_fds={fds_max} (> 75% de fd_limit={fd_limit})")
 
+    ports = result.get("ports")
     adm_cfg = result.get("admission_ports_configured")
     adm_act = result.get("admission_ports_active")
+    if ports is None or int(ports) <= 0:
+        missing.append("ports ausente ou 0")
     if adm_cfg is None or int(adm_cfg) <= 0:
         missing.append("admission_ports_configured ausente ou 0 (H12 exige admissao ativa)")
     elif adm_act is None:
         missing.append("admission_ports_active ausente")
-    elif int(adm_act) < int(adm_cfg):
-        failures.append(f"admission_ports_active={adm_act} (< configurado {adm_cfg})")
+    else:
+        required_adm = int(ports) if ports is not None and int(ports) > 0 else int(adm_cfg)
+        if int(adm_cfg) < required_adm:
+            failures.append(
+                f"admission_ports_configured={adm_cfg} (< ports do cenario={required_adm}; H12 exige admissao plena)"
+            )
+        if int(adm_act) < required_adm:
+            failures.append(
+                f"admission_ports_active={adm_act} (< ports do cenario={required_adm})"
+            )
+
+    if result.get("is_soak"):
+        dur = float(result.get("duration_s") or 0.0)
+        if dur < 86400.0:
+            missing.append(f"soak duration_s={dur} (< 86400s / 24h exigidos pelo H12)")
+        rss_growth = result.get("rss_growth_pct")
+        if rss_growth is None:
+            missing.append("rss_growth_pct ausente no soak")
+        elif float(rss_growth) >= 5.0:
+            failures.append(f"rss_growth_pct={rss_growth}% (>= 5.0% no soak)")
 
     if failures:
         return False, failures, missing, "FALHOU"

@@ -106,8 +106,8 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
             seed=args.seed,
             checkpoint_file=ckpt,
         )
-        ok = result["integrity_violations"] == 0 and result["rss_growth_passed"] and result["responses_ok"] > 0
-        return (0 if ok else 1), result
+        rc = 0 if result["thresholds_passed"] else 1
+        return rc, result
 
     # self-test: contrato do oráculo 32-bit anti-aliasing + avaliador H12 estrito + smoke + falhas
     verify_oracle_epoch_contract()
@@ -133,10 +133,34 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
     assert not p_q01 and st_q01 == "FALHOU" and any("475" in x for x in f_q01), (p_q01, f_q01, m_q01, st_q01)
     assert any("fd_limit" in x for x in m_q01) and any("admission" in x for x in m_q01), m_q01
 
-    # 2. Sem fd_limit (mesmo com 500/s e admissão ativa) -> DEVE SER NAO_MEDIDO, nunca PASSOU
+    # 2. Sem fd_limit (mesmo com 500/s e 500 admissões ativas) -> DEVE SER NAO_MEDIDO, nunca PASSOU
     p_nofd, f_nofd, m_nofd, st_nofd = evaluate_scale_thresholds(
         {
             "generators": 500,
+            "ports": 500,
+            "requests_total": 5000,
+            "integrity_violations": 0,
+            "success_rate_pct": 100.0,
+            "offered_rate_target_req_s": 500.0,
+            "throughput_req_per_s": 500.0,
+            "admission_ports_configured": 500,
+            "admission_ports_active": 500,
+            "base_latency_ms": 2.0,
+            "read_latency": {"p95_ms": 20.0, "p99_ms": 50.0},
+            "process_metrics": {
+                "cpu_pct_avg": 25.0,
+                "fds_or_handles_max": 2000,
+                "event_loop_lag": {"p95_ms": 5.0, "max_ms": 20.0},
+            },
+        }
+    )
+    assert not p_nofd and st_nofd == "NAO_MEDIDO" and any("fd_limit" in x for x in m_nofd), (p_nofd, f_nofd, m_nofd, st_nofd)
+
+    # 3. Q01 R4: 500 portas com só 4 admissões -> DEVE FALHAR (exige admissões == ports do cenário)
+    p_adm4, f_adm4, _m_adm4, st_adm4 = evaluate_scale_thresholds(
+        {
+            "generators": 500,
+            "ports": 500,
             "requests_total": 5000,
             "integrity_violations": 0,
             "success_rate_pct": 100.0,
@@ -149,23 +173,53 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
             "process_metrics": {
                 "cpu_pct_avg": 25.0,
                 "fds_or_handles_max": 2000,
+                "fd_limit": 16384,
                 "event_loop_lag": {"p95_ms": 5.0, "max_ms": 20.0},
             },
         }
     )
-    assert not p_nofd and st_nofd == "NAO_MEDIDO" and any("fd_limit" in x for x in m_nofd), (p_nofd, f_nofd, m_nofd, st_nofd)
+    assert not p_adm4 and st_adm4 == "FALHOU" and any("ports do cenario=500" in x for x in f_adm4), (p_adm4, f_adm4, st_adm4)
 
-    # 3. Perfil completo dentro de todos os limiares H12 -> PASSOU
+    # 4. Q01 R4: Soak unificado (dry-run < 24h -> NAO_MEDIDO; 24h com RSS >= 5% -> FALHOU; 24h completo -> PASSOU)
+    soak_base = {
+        "is_soak": True,
+        "generators": 500,
+        "ports": 500,
+        "requests_total": 43_200_000,
+        "integrity_violations": 0,
+        "success_rate_pct": 100.0,
+        "offered_rate_target_req_s": 500.0,
+        "throughput_req_per_s": 500.0,
+        "admission_ports_configured": 500,
+        "admission_ports_active": 500,
+        "base_latency_ms": 2.0,
+        "read_latency": {"p95_ms": 20.0, "p99_ms": 50.0},
+        "process_metrics": {
+            "cpu_pct_avg": 25.0,
+            "fds_or_handles_max": 2000,
+            "fd_limit": 16384,
+            "event_loop_lag": {"p95_ms": 5.0, "max_ms": 20.0},
+        },
+    }
+    p_sk_short, _, m_sk_short, st_sk_short = evaluate_scale_thresholds({**soak_base, "duration_s": 12.0, "rss_growth_pct": 0.5})
+    assert not p_sk_short and st_sk_short == "NAO_MEDIDO" and any("86400s" in x for x in m_sk_short), (p_sk_short, st_sk_short, m_sk_short)
+    p_sk_leak, f_sk_leak, _, st_sk_leak = evaluate_scale_thresholds({**soak_base, "duration_s": 86400.0, "rss_growth_pct": 6.2})
+    assert not p_sk_leak and st_sk_leak == "FALHOU" and any("rss_growth_pct" in x for x in f_sk_leak), (p_sk_leak, st_sk_leak, f_sk_leak)
+    p_sk_ok, f_sk_ok, m_sk_ok, st_sk_ok = evaluate_scale_thresholds({**soak_base, "duration_s": 86400.0, "rss_growth_pct": 1.2})
+    assert p_sk_ok and st_sk_ok == "PASSOU" and not f_sk_ok and not m_sk_ok, (p_sk_ok, st_sk_ok, f_sk_ok, m_sk_ok)
+
+    # 5. Perfil completo 500g / 500p / 500 admissões dentro de todos os limiares H12 -> PASSOU
     p_ok, f_ok, m_ok, st_ok = evaluate_scale_thresholds(
         {
             "generators": 500,
+            "ports": 500,
             "requests_total": 5000,
             "integrity_violations": 0,
             "success_rate_pct": 100.0,
             "offered_rate_target_req_s": 500.0,
             "throughput_req_per_s": 500.0,
-            "admission_ports_configured": 4,
-            "admission_ports_active": 4,
+            "admission_ports_configured": 500,
+            "admission_ports_active": 500,
             "base_latency_ms": 2.0,
             "read_latency": {"p95_ms": 20.0, "p99_ms": 50.0},
             "process_metrics": {
