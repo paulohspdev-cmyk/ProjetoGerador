@@ -16,16 +16,16 @@ assert.ok(
   "FAB-0075: ScadaOpsProvider global não deve buscar health/diagnostics",
 );
 
-// 2. overview-dashboard-model: health 30s, alarmes <= 30s (15s base / 30s teto), setUpdatedAt só em sucesso
+// 2. overview-dashboard-model: health/maintenance 30s, alarmes reusando useActiveIndustrialAlarmsState (guarda única 15s), setUpdatedAt só em sucesso
 const ovSrc = readFileSync("frontend/src/features/scada/overview-dashboard-model.ts", "utf8");
 assert.ok(
-  ovSrc.includes("if (inFlightRef.current) return inFlightRef.current;") &&
-    ovSrc.includes("if (alarmsInFlightRef.current) return alarmsInFlightRef.current;") &&
+  ovSrc.includes("useActiveIndustrialAlarmsState(15_000)") &&
+    !ovSrc.includes("industrialApi.alarms.list") &&
+    ovSrc.includes("if (inFlightRef.current) return inFlightRef.current;") &&
     ovSrc.includes("if (anySucceeded) {") &&
-    ovSrc.includes("Math.min(15_000 * 2 ** Math.min(alarmErrorsRef.current, 1), 30_000)") &&
     ovSrc.includes("if (stopped || document.hidden) return;") &&
     ovSrc.includes('document.addEventListener("visibilitychange", onVisibility)'),
-  "FAB-0075/Q01: overview-dashboard-model deve atualizar updatedAt só com sucesso e manter alarmes <= 30 s",
+  "FAB-0075/Q01: overview-dashboard-model deve reusar useActiveIndustrialAlarmsState(15_000) sem polling próprio de alarmes e atualizar updatedAt só em sucesso",
 );
 assert.ok(
   !ovSrc.includes("setInterval("),
