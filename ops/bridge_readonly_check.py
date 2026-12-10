@@ -54,8 +54,46 @@ def reverse_ports(db: Path) -> list[int]:
     return [int(r[0]) for r in rows]
 
 
+_QUOTES = {"'": "'", '"': '"', "`": "`", "[": "]"}
+_STRUCTURAL = "(),;"
+
+
 def norm_sql(sql: str | None) -> str:
-    return " ".join((sql or "").split())
+    """Normaliza espacos SO fora de literais e identificadores citados ('..', "..",
+    `..`, [..], com aspas duplicadas como escape). O conteudo citado fica exato:
+    CHECK (x = 'a b') e CHECK (x = 'a  b') sao diferentes. Literal nao fechado = erro."""
+    text = sql or ""
+    out: list[str] = []
+    i, n = 0, len(text)
+    pending_space = False
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            pending_space = True
+            i += 1
+            continue
+        # Espaco so e significativo entre dois tokens; junto de ( ) , ; nao muda o SQL.
+        if pending_space and out and out[-1][-1] not in _STRUCTURAL and ch not in _STRUCTURAL:
+            out.append(" ")
+        pending_space = False
+        close = _QUOTES.get(ch)
+        if close is None:
+            out.append(ch)
+            i += 1
+            continue
+        j = i + 1
+        while True:
+            if j >= n:
+                raise ValueError(f"literal SQL nao fechado: {text[i:i + 40]!r}")
+            if text[j] == close:
+                if close != "]" and j + 1 < n and text[j + 1] == close:
+                    j += 2  # aspas duplicadas = escape dentro do literal
+                    continue
+                break
+            j += 1
+        out.append(text[i:j + 1])
+        i = j + 1
+    return "".join(out)
 
 
 def schema_fingerprint(db: Path) -> dict:

@@ -108,6 +108,23 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     for label, ddl in incompatible_cases.items():
         verdict, notes = mod.compare_schema(mod.schema_fingerprint(variant(label.replace(" ", "_"), ddl)), mod.schema_fingerprint(snap))
         assert verdict == "INCOMPATIVEL", (label, verdict, notes)
+    # Q01 rev. 06: espacos DENTRO de literais/identificadores citados sao significativos.
+    one = variant("lit1", STD.replace("DEFAULT 1)", "DEFAULT 1, CHECK (transport <> 'a b'))"))
+    two = variant("lit2", STD.replace("DEFAULT 1)", "DEFAULT 1, CHECK (transport <> 'a  b'))"))
+    assert mod.compare_schema(mod.schema_fingerprint(two), mod.schema_fingerprint(one))[0] == "INCOMPATIVEL"
+    q1 = variant("q1", STD.replace("DEFAULT 'reverse_tcp'", "DEFAULT 'it''s  x'"))
+    q2 = variant("q2", STD.replace("DEFAULT 'reverse_tcp'", "DEFAULT 'it''s x'"))
+    assert mod.compare_schema(mod.schema_fingerprint(q2), mod.schema_fingerprint(q1))[0] == "INCOMPATIVEL"
+    # Espacos FORA de literais continuam irrelevantes.
+    spaced = variant("spaced", STD.replace(", ", ",\n      ").replace("(id", "(  id"))
+    assert mod.compare_schema(mod.schema_fingerprint(spaced), mod.schema_fingerprint(snap))[0] == "IGUAL"
+    assert mod.norm_sql("CREATE  TABLE [a  b] (\"c  d\" TEXT DEFAULT 'x  y',  `e  f` INT)") == \
+        "CREATE TABLE [a  b](\"c  d\" TEXT DEFAULT 'x  y',`e  f` INT)"
+    try:
+        mod.norm_sql("CHECK (x = 'aberto")
+        raise AssertionError("literal nao fechado deveria falhar")
+    except ValueError:
+        pass
     changed_index = variant("ix", STD)
     con = sqlite3.connect(changed_index)
     con.executescript("DROP INDEX ix_port; CREATE INDEX ix_port ON generators(listen_port, enabled);")
