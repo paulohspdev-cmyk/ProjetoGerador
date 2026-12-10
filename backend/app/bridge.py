@@ -212,6 +212,14 @@ def _write_journal_markers(*, db_marker: bool, file_marker: bool, reason: str) -
 
 
 def _valid_command_entry(key, value) -> bool:
+    """Schema estrito (revisão Q01 13). Qualquer exceção na validação = inválido (Q01 rev.18)."""
+    try:
+        return _valid_command_entry_checked(key, value)
+    except Exception:
+        return False
+
+
+def _valid_command_entry_checked(key, value) -> bool:
     """Schema estrito (revisão Q01 13): só pendências abertas, com enum fechado."""
     if not isinstance(key, str) or not key or not isinstance(value, dict):
         return False
@@ -347,6 +355,20 @@ def _command_state_cli(argv: list[str]) -> int:
 
 
 def _load_command_outcomes() -> dict[str, dict]:
+    """Falha fechada total (Q01 rev.18): qualquer exceção inesperada na leitura/validação do
+    diário vira CommandStateUnreadable (todos os comandos bloqueados, com alerta)."""
+    try:
+        return _load_command_outcomes_unchecked()
+    except CommandStateUnreadable:
+        raise
+    except Exception as exc:
+        raise CommandStateUnreadable(
+            f"falha inesperada ao ler/validar o diário de pendências ({type(exc).__name__}: {exc}); "
+            "todos os comandos bloqueados até intervenção"
+        ) from exc
+
+
+def _load_command_outcomes_unchecked() -> dict[str, dict]:
     """Relê o diário de pendências (fonte da verdade) a cada consulta. Falha FECHADA.
 
     - diário presente: JSON + schema/enum estritos; qualquer desvio = CommandStateUnreadable;

@@ -430,6 +430,12 @@ variants = {
     "sem identidade": {k: v for k, v in good.items() if k != "identity"},
     "identidade com unit texto": {**good, "identity": {**identity, "unit": "1"}},
     "executor desconhecido": {**good, "identity": {**identity, "executor": "x"}},
+    # Q01 rev.18: tipos não hashable não podem virar exceção fora do bloqueio.
+    "state lista": {**good, "state": ["indeterminate"]},
+    "state dict": {**good, "state": {"x": 1}},
+    "action lista": {**good, "action": ["start"]},
+    "action dict": {**good, "action": {"start": True}},
+    "executor lista": {**good, "identity": {**identity, "executor": ["ig200_privileged"]}},
 }
 for label, entry in variants.items():
     content = json.dumps({IG200["id"]: entry}, allow_nan=True)
@@ -442,6 +448,34 @@ real_file.write_text(json.dumps({IG200["id"]: good}), encoding="utf-8")
 r = call()
 assert r["resendBlocked"] is True and "terminou indeterminate" in r["error"], r  # válido: bloqueio normal
 print(f"Schema/enum estritos ({len(variants)} desvios): todos bloqueiam com o arquivo preservado: OK")
+
+# Q01 rev.18: qualquer exceção na leitura/validação (aqui RecursionError do json com aninhamento
+# profundo, e uma exceção injetada no validador) = bloqueio de todos, arquivo preservado.
+deep = "[" * 100000 + "]" * 100000
+real_file.write_text(deep, encoding="utf-8")
+calls.clear()
+r = call()
+assert r["resendBlocked"] is True and calls == [], r
+assert real_file.read_text(encoding="utf-8") == deep
+real_file.write_text(json.dumps({IG200["id"]: good}), encoding="utf-8")
+real_checked = bridge._valid_command_entry_checked
+real_load = bridge._load_command_outcomes_unchecked
+
+
+def boom(*args, **kwargs):
+    raise TypeError("falha inesperada injetada")
+
+
+bridge._valid_command_entry_checked = boom
+r = call()
+assert r["resendBlocked"] is True and "fora do schema/enum" in r["error"] and calls == [], r
+bridge._valid_command_entry_checked = real_checked
+bridge._load_command_outcomes_unchecked = boom
+r = call()
+bridge._load_command_outcomes_unchecked = real_load
+assert r["resendBlocked"] is True and "falha inesperada" in r["error"] and calls == [], r
+print("Exceção inesperada na leitura/validação do diário (aninhamento profundo, TypeError "
+      "injetado): bloqueio de todos, arquivo preservado: OK")
 
 # 18) Decisão M01 / Q01 rev.15: diário AUSENTE = todos bloqueados, SEMPRE — inclusive a perda
 # conjunta (diário + sentinela + registro no banco), indistinguível de 1ª instalação. A bridge nunca
