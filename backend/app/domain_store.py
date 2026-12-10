@@ -155,127 +155,197 @@ def _manufacturer(generator: dict, catalog: dict | None) -> str:
     return kind or "Generic"
 
 
-def sync_legacy_generators() -> int:
-    """Espelha geradores existentes no domínio v3 de forma idempotente."""
+# Linhas que o último sync não conseguiu espelhar (diagnóstico; RCG-06 B02/A08).
+LAST_SYNC_SKIPPED: list[dict] = []
+
+
+def _conflicting_asset_for_tag(conn, tag: str, generator_id: str | None) -> dict | None:
+    """Asset que já usa a tag e não é o espelho deste gerador (comparação sem caixa)."""
+    row = conn.execute(
+        "SELECT id, tag, legacy_generator_id FROM assets "
+        "WHERE tag=? COLLATE NOCASE AND (legacy_generator_id IS NULL OR legacy_generator_id<>?)",
+        (str(tag or "").strip(), str(generator_id or "")),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def ensure_generator_tag_available(tag: str, generator_id: str | None = None) -> None:
+    """Recusa criar/renomear gerador com a tag de um asset alheio (RCG-06 B02).
+
+    ``assets.tag`` é UNIQUE: sem esta checagem o espelho do gerador estoura no sync.
+    """
+    init_domain_db()
+    with db.connect() as conn:
+        conflict = _conflicting_asset_for_tag(conn, tag, generator_id)
+    if conflict:
+        raise ValueError(
+            f"Tag {str(tag).strip().upper()} já é usada pelo asset {conflict['id']}; "
+            "escolha outra tag para o gerador ou renomeie o asset"
+        )
+
+
+def sync_legacy_generators(require_generator_id: str | None = None) -> int:
+    """Espelha geradores existentes no domínio v3 de forma idempotente.
+
+    Cada gerador é espelhado num SAVEPOINT próprio: uma linha que não pode ser
+    espelhada (tag em uso por asset avulso, conexão inválida, catálogo ilegível)
+    é registrada em ``LAST_SYNC_SKIPPED``, logada e pulada, sem abortar as demais
+    nem o boot da API (RCG-06 B02/A08).
+
+    ``require_generator_id``: fluxos transacionais (reconfiguração) que dependem do
+    espelho de UM gerador recebem ``ValueError`` se justamente ele foi pulado, para
+    manter o rollback; as demais linhas continuam tolerantes.
+    """
     init_domain_db()
     generators = db.list_generators()
     count = 0
     now = _now()
+    skipped: list[dict] = []
 
     with db.connect() as conn:
         for generator in generators:
-            catalog = catalog_for_model(generator.get("controller_model") or "")
-            pack = pack_for_model(generator.get("controller_model") or "")
-            asset_id = f"asset-{generator['id']}"
-            controller_id = f"ctrl-{generator['id']}"
-            connection_id = f"conn-{generator['id']}"
-            manufacturer = _manufacturer(generator, catalog)
-            family = str((catalog or {}).get("family") or (pack or {}).get("family") or "")
-            model = str(generator.get("controller_model") or "").strip()
-            pack_id = (pack or {}).get("packId")
-            pack_lifecycle = (pack or {}).get("lifecycle")
-            state = str((pack or {}).get("status") or (catalog or {}).get("catalogStatus") or "inventory_only")
-
-            conn.execute(
-                """
-                INSERT INTO assets(id,tag,name,kind,site,site_id,customer,legacy_generator_id,enabled,metadata_json,created_at,updated_at)
-                VALUES (?,?,?,?,?,NULL,?,?,?,'{}',?,?)
-                ON CONFLICT(legacy_generator_id) DO UPDATE SET
-                    tag=excluded.tag,
-                    name=excluded.name,
-                    kind='genset',
-                    site=excluded.site,
-                    customer=excluded.customer,
-                    enabled=excluded.enabled,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    asset_id,
-                    generator["tag"],
-                    generator.get("name") or generator["tag"],
-                    "genset",
-                    generator.get("site") or "",
-                    generator.get("customer") or "",
-                    generator["id"],
-                    1 if generator.get("enabled", True) else 0,
-                    now,
-                    now,
-                ),
-            )
-            asset = conn.execute("SELECT id FROM assets WHERE legacy_generator_id=?", (generator["id"],)).fetchone()
-            if not asset:
+            conn.execute("SAVEPOINT sync_generator")
+            try:
+                mirrored = _sync_one_generator(conn, generator, now)
+            except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT sync_generator")
+                conn.execute("RELEASE SAVEPOINT sync_generator")
+                reason = f"{type(exc).__name__}: {exc}"
+                skipped.append({"generatorId": generator.get("id"), "tag": generator.get("tag"), "reason": reason})
+                print(
+                    f"[domain-sync] gerador {generator.get('id')} ({generator.get('tag')}) "
+                    f"não espelhado no domínio v3: {reason}",
+                    flush=True,
+                )
                 continue
-            asset_id = asset["id"]
-
-            conn.execute(
-                """
-                INSERT INTO controller_instances(id,asset_id,manufacturer,family,model,firmware,pack_id,pack_lifecycle,state,enabled,metadata_json,created_at,updated_at)
-                VALUES (?,?,?,?,?,'',?,?,?,?, '{}',?,?)
-                ON CONFLICT(id) DO UPDATE SET
-                    asset_id=excluded.asset_id,
-                    manufacturer=excluded.manufacturer,
-                    family=excluded.family,
-                    model=excluded.model,
-                    pack_id=excluded.pack_id,
-                    pack_lifecycle=excluded.pack_lifecycle,
-                    state=excluded.state,
-                    enabled=excluded.enabled,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    controller_id,
-                    asset_id,
-                    manufacturer,
-                    family,
-                    model,
-                    pack_id,
-                    pack_lifecycle,
-                    state,
-                    1 if generator.get("enabled", True) else 0,
-                    now,
-                    now,
-                ),
-            )
-            connection_record = _validate_connection_identity(
-                conn,
-                {
-                    "transport": generator.get("transport") or "reverse_tcp",
-                    "host": generator.get("host") or "",
-                    "listen_port": int(generator.get("listen_port") or 0),
-                    "modbus_unit": int(generator.get("modbus_unit") or 1),
-                    "rapid_device_num": generator.get("rapid_device_num"),
-                },
-                exclude_id=connection_id,
-            )
-            conn.execute(
-                """
-                INSERT INTO controller_connections(id,controller_id,name,transport,host,listen_port,modbus_unit,rapid_device_num,enabled,config_json,created_at,updated_at)
-                VALUES (?,?,'Principal',?,?,?,?,?,?,'{}',?,?)
-                ON CONFLICT(id) DO UPDATE SET
-                    controller_id=excluded.controller_id,
-                    transport=excluded.transport,
-                    host=excluded.host,
-                    listen_port=excluded.listen_port,
-                    modbus_unit=excluded.modbus_unit,
-                    rapid_device_num=excluded.rapid_device_num,
-                    enabled=excluded.enabled,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    connection_id,
-                    controller_id,
-                    connection_record["transport"],
-                    connection_record["host"],
-                    connection_record["listen_port"],
-                    connection_record["modbus_unit"],
-                    connection_record["rapid_device_num"],
-                    1 if generator.get("enabled", True) else 0,
-                    now,
-                    now,
-                ),
-            )
-            count += 1
+            conn.execute("RELEASE SAVEPOINT sync_generator")
+            if mirrored:
+                count += 1
+    LAST_SYNC_SKIPPED[:] = skipped
+    if require_generator_id is not None:
+        for item in skipped:
+            if item["generatorId"] == require_generator_id:
+                raise ValueError(f"Espelho do gerador no domínio v3 falhou: {item['reason']}")
     return count
+
+
+def _sync_one_generator(conn, generator: dict, now: int) -> bool:
+    conflict = _conflicting_asset_for_tag(conn, generator["tag"], generator["id"])
+    if conflict:
+        raise ValueError(
+            f"tag {str(generator['tag']).upper()} já usada pelo asset {conflict['id']}"
+        )
+    catalog = catalog_for_model(generator.get("controller_model") or "")
+    pack = pack_for_model(generator.get("controller_model") or "")
+    asset_id = f"asset-{generator['id']}"
+    controller_id = f"ctrl-{generator['id']}"
+    connection_id = f"conn-{generator['id']}"
+    manufacturer = _manufacturer(generator, catalog)
+    family = str((catalog or {}).get("family") or (pack or {}).get("family") or "")
+    model = str(generator.get("controller_model") or "").strip()
+    pack_id = (pack or {}).get("packId")
+    pack_lifecycle = (pack or {}).get("lifecycle")
+    state = str((pack or {}).get("status") or (catalog or {}).get("catalogStatus") or "inventory_only")
+
+    conn.execute(
+        """
+        INSERT INTO assets(id,tag,name,kind,site,site_id,customer,legacy_generator_id,enabled,metadata_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,NULL,?,?,?,'{}',?,?)
+        ON CONFLICT(legacy_generator_id) DO UPDATE SET
+            tag=excluded.tag,
+            name=excluded.name,
+            kind='genset',
+            site=excluded.site,
+            customer=excluded.customer,
+            enabled=excluded.enabled,
+            updated_at=excluded.updated_at
+        """,
+        (
+            asset_id,
+            generator["tag"],
+            generator.get("name") or generator["tag"],
+            "genset",
+            generator.get("site") or "",
+            generator.get("customer") or "",
+            generator["id"],
+            1 if generator.get("enabled", True) else 0,
+            now,
+            now,
+        ),
+    )
+    asset = conn.execute("SELECT id FROM assets WHERE legacy_generator_id=?", (generator["id"],)).fetchone()
+    if not asset:
+        return False
+    asset_id = asset["id"]
+
+    conn.execute(
+        """
+        INSERT INTO controller_instances(id,asset_id,manufacturer,family,model,firmware,pack_id,pack_lifecycle,state,enabled,metadata_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,'',?,?,?,?, '{}',?,?)
+        ON CONFLICT(id) DO UPDATE SET
+            asset_id=excluded.asset_id,
+            manufacturer=excluded.manufacturer,
+            family=excluded.family,
+            model=excluded.model,
+            pack_id=excluded.pack_id,
+            pack_lifecycle=excluded.pack_lifecycle,
+            state=excluded.state,
+            enabled=excluded.enabled,
+            updated_at=excluded.updated_at
+        """,
+        (
+            controller_id,
+            asset_id,
+            manufacturer,
+            family,
+            model,
+            pack_id,
+            pack_lifecycle,
+            state,
+            1 if generator.get("enabled", True) else 0,
+            now,
+            now,
+        ),
+    )
+    connection_record = _validate_connection_identity(
+        conn,
+        {
+            "transport": generator.get("transport") or "reverse_tcp",
+            "host": generator.get("host") or "",
+            "listen_port": int(generator.get("listen_port") or 0),
+            "modbus_unit": int(generator.get("modbus_unit") or 1),
+            "rapid_device_num": generator.get("rapid_device_num"),
+        },
+        exclude_id=connection_id,
+    )
+    conn.execute(
+        """
+        INSERT INTO controller_connections(id,controller_id,name,transport,host,listen_port,modbus_unit,rapid_device_num,enabled,config_json,created_at,updated_at)
+        VALUES (?,?,'Principal',?,?,?,?,?,?,'{}',?,?)
+        ON CONFLICT(id) DO UPDATE SET
+            controller_id=excluded.controller_id,
+            transport=excluded.transport,
+            host=excluded.host,
+            listen_port=excluded.listen_port,
+            modbus_unit=excluded.modbus_unit,
+            rapid_device_num=excluded.rapid_device_num,
+            enabled=excluded.enabled,
+            updated_at=excluded.updated_at
+        """,
+        (
+            connection_id,
+            controller_id,
+            connection_record["transport"],
+            connection_record["host"],
+            connection_record["listen_port"],
+            connection_record["modbus_unit"],
+            connection_record["rapid_device_num"],
+            1 if generator.get("enabled", True) else 0,
+            now,
+            now,
+        ),
+    )
+    return True
 
 
 def remove_legacy_generator(generator_id: str) -> None:
