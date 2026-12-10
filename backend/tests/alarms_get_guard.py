@@ -21,28 +21,64 @@ os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "alarms-guard.db")
 os.environ["RC_ENABLE_IG200_CONTROL"] = "0"
 os.environ["RC_RAPID_LOCAL_OFFSET"] = "10000"
 
+os.environ["RC_ALARMS_REFRESH_SECONDS"] = "1"
+
 from app import industrial_routes, industrial_store  # noqa: E402
 
-calls = {"overlay": 0, "refresh_threads": set()}
+calls = {"overlay": 0, "refresh": [], "mode": "slow"}
 
 
-def slow_overlay(generators):
+def fake_overlay(generators):
     calls["overlay"] += 1
-    time.sleep(2.0)  # reader .NET lento
+    if calls["mode"] == "slow":
+        time.sleep(2.0)  # reader .NET lento
+    elif calls["mode"] == "boom":
+        raise RuntimeError("overlay sintética falhou")
+    elif calls["mode"] == "hang":
+        time.sleep(3600)  # ciclo travado
     return list(generators)
 
 
 def recording_refresh(generators):
-    calls["refresh_threads"].add(threading.current_thread().name)
+    calls["refresh"].append((threading.current_thread().name, time.monotonic()))
     return 0
 
 
-industrial_routes.overlay_generators = slow_overlay
+def wait_for(cond, seconds):
+    deadline = time.monotonic() + seconds
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return cond()
+
+
+industrial_routes.overlay_generators = fake_overlay
 industrial_routes.db.list_generators = lambda: []
 industrial_store.refresh_observed_alarms = recording_refresh
 industrial_store.list_alarms = lambda active_only=True: []
 user = {"email": "test@local", "role": "administrador", "name": "test"}
 
+# 0) Garantia de <= 30 s: o intervalo é limitado a 30 s mesmo se configurado acima.
+assert industrial_routes.ALARMS_REFRESH_SECONDS == 1.0
+assert subprocess.run(
+    [sys.executable, "-c", "import os; os.environ['RC_ALARMS_REFRESH_SECONDS']='600'\n"
+     "from app import industrial_routes as r; print(r.ALARMS_REFRESH_SECONDS)"],
+    cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
+).stdout.strip() == "30.0"
+
+# 1) Sem NENHUM GET: o worker iniciado no startup atualiza sozinho, em intervalo fixo.
+calls["mode"] = "fast"
+started = time.monotonic()
+industrial_routes.start_alarms_worker()
+industrial_routes.start_alarms_worker()  # idempotente
+assert wait_for(lambda: len(calls["refresh"]) >= 3, 10), calls["refresh"]
+first = calls["refresh"][0][1] - started
+gaps = [b[1] - a[1] for a, b in zip(calls["refresh"], calls["refresh"][1:])]
+assert first < 1.0 and all(0.8 <= g <= 2.5 for g in gaps[:2]), (first, gaps)
+assert all(name.startswith("rc-alarms-refresh-") for name, _ in calls["refresh"])
+print(f"Alarmes sem GET: 1º refresh em {first:.2f}s, intervalos {[round(g, 2) for g in gaps[:2]]}: OK")
+
+# 2) GET só lê: 30 GETs concorrentes com overlay lenta não esperam o refresh.
+calls["mode"] = "slow"
 n = 30
 durations = [0.0] * n
 barrier = threading.Barrier(n)
@@ -50,9 +86,9 @@ barrier = threading.Barrier(n)
 
 def worker(i):
     barrier.wait()
-    started = time.monotonic()
+    t0 = time.monotonic()
     assert industrial_routes.alarms(True, user=user) == []
-    durations[i] = time.monotonic() - started
+    durations[i] = time.monotonic() - t0
 
 
 threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
@@ -61,20 +97,44 @@ for thread in threads:
 for thread in threads:
     thread.join(30)
 assert max(durations) < 0.3, f"GET de alarmes esperou overlay/escrita: {max(durations):.2f}s"
-deadline = time.monotonic() + 5
-while industrial_routes._alarms_refresh_state["running"] and time.monotonic() < deadline:
-    time.sleep(0.05)
-assert calls["overlay"] == 1, f"overlay deveria rodar 1x (single-flight): {calls['overlay']}"
-assert calls["refresh_threads"] == {"rc-alarms-refresh"}, "escrita só na thread de fundo"
-print(f"Alarmes: 30 GETs concorrentes em {max(durations) * 1000:.0f} ms; 1 refresh em fundo: OK")
+print(f"Alarmes: 30 GETs concorrentes em {max(durations) * 1000:.0f} ms (overlay lenta em fundo): OK")
 
-# Throttle: dentro do intervalo mínimo não agenda de novo; depois agenda.
-industrial_routes.ALARMS_REFRESH_MIN_SECONDS = 0.5
-industrial_routes.overlay_generators = lambda generators: list(generators)
-assert industrial_routes.schedule_alarms_refresh() is False
-time.sleep(0.6)
-assert industrial_routes.schedule_alarms_refresh() is True
-print("Alarmes: throttle do refresh de fundo: OK")
+# 3) Erro no ciclo: 'running' volta a False (finally) e o worker continua.
+calls["mode"] = "boom"
+errors_before = industrial_routes.alarms_worker_status()["errors"]
+assert wait_for(lambda: industrial_routes.alarms_worker_status()["errors"] >= errors_before + 2, 10)
+calls["mode"] = "fast"
+n_before = len(calls["refresh"])
+assert wait_for(lambda: len(calls["refresh"]) > n_before, 5), "worker seguiu após erro"
+status = industrial_routes.alarms_worker_status()
+assert wait_for(lambda: not industrial_routes.alarms_worker_status()["running"], 3)
+print(f"Alarmes: erro no ciclo não prende 'running' nem para o worker ({status['errors']} erros): OK")
+
+# 4) Watchdog: thread morta é recriada sem nenhum GET.
+gen_before = industrial_routes.alarms_worker_status()["generation"]
+old_worker = industrial_routes._alarms_threads["worker"]
+with industrial_routes._alarms_lock:
+    industrial_routes._alarms_state["generation"] += 1  # faz o worker atual sair do laço
+assert wait_for(lambda: not old_worker.is_alive(), 5), "worker antigo não saiu"
+n_before = len(calls["refresh"])
+assert wait_for(lambda: len(calls["refresh"]) > n_before, 5), "watchdog não recriou o worker"
+status = industrial_routes.alarms_worker_status()
+assert status["restarts"] >= 1 and status["generation"] > gen_before + 1, status
+print(f"Alarmes: watchdog recriou worker parado (restarts={status['restarts']}): OK")
+
+# 5) Watchdog: ciclo travado (heartbeat velho) -> novo worker segue atualizando.
+industrial_routes.ALARMS_REFRESH_SECONDS = 0.2  # limiar de travamento = max(30 s, 3x)
+calls["mode"] = "hang"
+assert wait_for(lambda: industrial_routes.alarms_worker_status()["running"], 5)
+calls["mode"] = "fast"
+with industrial_routes._alarms_lock:
+    industrial_routes._alarms_state["heartbeat"] -= 31  # simula 31 s sem progresso
+restarts_before = industrial_routes.alarms_worker_status()["restarts"]
+n_before = len(calls["refresh"])
+assert wait_for(lambda: len(calls["refresh"]) > n_before, 5), "travamento não foi contornado"
+assert industrial_routes.alarms_worker_status()["restarts"] > restarts_before
+print("Alarmes: watchdog contornou ciclo travado: OK")
+industrial_routes.stop_alarms_worker()
 
 # faulthandler em SIGUSR1 (POSIX): lifespan registra; o sinal despeja as pilhas no stderr.
 if hasattr(signal, "SIGUSR1"):

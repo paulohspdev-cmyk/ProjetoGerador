@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import faulthandler
 import logging
+import os
 import signal
 import sqlite3
 import time
@@ -9,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import db, domain_store, ibcom_web, ops_store, platform_store, transport_store
+from . import db, domain_store, ibcom_web, industrial_routes, ops_store, platform_store, transport_store
 from .auth import (
     authenticate,
     can,
@@ -93,9 +94,13 @@ async def lifespan(app: FastAPI):
     elif db.count_users() == 0:
         print("[api] AVISO: nenhum usuário cadastrado e RC_ADMIN_PASSWORD não foi definido", flush=True)
     ibcom_web.start_background(db.list_generators)
+    # Incidente FAB-0071: alarmes observados atualizados em fundo, sem depender de GET.
+    if os.environ.get("RC_ALARMS_WORKER", "1") != "0":
+        industrial_routes.start_alarms_worker()
     try:
         yield
     finally:
+        industrial_routes.stop_alarms_worker()
         ibcom_web.stop_background()
 
 
