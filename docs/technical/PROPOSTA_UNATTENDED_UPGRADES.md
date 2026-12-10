@@ -52,8 +52,11 @@ RandomizedDelaySec=0
 ```
 
 - 06:00 UTC = 03:00 local. Mantem a instalacao diaria num horario previsivel, de baixa operacao.
-- Com o 3.1, a instalacao nao reinicia a producao.
-- O systemd reexec do proprio pacote systemd nao reinicia servicos. Os reinicios observados vieram do needrestart.
+- O 3.1 governa **so os reinicios feitos pelo needrestart**. Ele nao impede:
+  - o `postinst` de um pacote que reinicia o proprio servico (ex.: nginx);
+  - um `daemon-reexec` do systemd atualizado.
+- Os reinicios de bridge e Rapid de 04, 08 e 10/12 coincidem com o ciclo do `apt-daily-upgrade` e com o needrestart (FAB-0086). A atribuicao a cada mecanismo **nao foi medida** separadamente.
+- Antes do aceite (P5), repetir um ciclo de atualizacao em ambiente isolado e autorizado, com a configuracao proposta. Registrar qualquer reinicio de `rc-geradores-*` ou `scada*6` e o mecanismo que o causou.
 
 ### 3.3 Janela semanal de reinicio controlado
 
@@ -61,7 +64,13 @@ RandomizedDelaySec=0
 - Procedimento, executado pelo E02 com autorizacao vigente:
   1. `needrestart -b -r l` lista os pendentes.
   2. Se houver pendentes: backup curto (env, db e sha).
-  3. Reiniciar o Rapid e depois a bridge, na ordem da unit (a bridge e servidor das 250xx).
+  3. Reinicio coordenado (a bridge e o servidor das 250xx e a unit a ordena antes do Rapid):
+     1. Parar o Rapid (`systemctl stop scadacomm6`).
+     2. Parar a bridge (`systemctl stop rc-geradores-bridge`).
+     3. Iniciar a bridge (`systemctl start rc-geradores-bridge`).
+     4. Validar os listeners: todas as 150xx e 250xx esperadas em `ss -lnt` (ou `ops/vm-smoke.sh`).
+     5. So entao iniciar o Rapid (`systemctl start scadacomm6`).
+     - Nao iniciar o Rapid antes da bridge: ele ficaria reconectando a portas fechadas.
   4. Verificar: 24 listeners, modems reconectados, linhas do Rapid Normal e os geradores que estavam online voltam em 5-10 min.
   5. Registrar.
 - Kernel novo: reboot so na janela, com o mesmo roteiro.
@@ -84,15 +93,26 @@ O risco esta no reinicio, nao na instalacao, e ele fica coberto pelo 3.1. Um pro
   - Mitigacao: em vulnerabilidade critica, antecipar a janela, com o diretor avisado.
 - **Atualizacao com mudanca de ABI:** uma mudanca de ABI em pacote de que o servico depende pode fazer o servico falhar so no proximo reinicio.
   - Por isso a janela tem verificacao e rollback.
-- O `systemd` atualizado faz `daemon-reexec` sem reiniciar servicos. Aceitavel.
+- O `systemd` atualizado faz `daemon-reexec`. Isso nao deveria reiniciar servicos, mas fica a confirmar no ensaio isolado do 3.2.
+- **Limite do filtro:** o 3.1 nao cobre reinicios por `postinst` de pacote nem por outra etapa da atualizacao. P5 continua **nao medido** ate o ensaio isolado.
 
 ## 5. Rollback
 
+Remover **somente** os arquivos que esta proposta cria (lista explicita). O diretorio `apt-daily-upgrade.timer.d/` e outros drop-ins existentes ficam intactos.
+
 ```sh
-rm /etc/needrestart/conf.d/50-rc-geradores.conf
-rm -r /etc/systemd/system/apt-daily-upgrade.timer.d/
+for f in \
+  /etc/needrestart/conf.d/50-rc-geradores.conf \
+  /etc/systemd/system/apt-daily-upgrade.timer.d/50-rc-geradores.conf; do
+  rm -f -- "$f"
+done
+rmdir --ignore-fail-on-non-empty /etc/systemd/system/apt-daily-upgrade.timer.d 2>/dev/null || true
 systemctl daemon-reload
+systemctl list-timers apt-daily-upgrade.timer   # volta ao horario do pacote
 ```
+
+- Antes de instalar: guardar `ls -la` dos dois diretorios no backup da janela, para conferir que o rollback nao removeu nada alheio.
+- O `rmdir` so remove o diretorio se estiver vazio, ou seja, se a proposta o criou e nao havia outro drop-in.
 
 ## 6. Como aplicar (quando autorizado)
 
