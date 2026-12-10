@@ -156,6 +156,14 @@ COMMAND_PIPELINE_MARGIN_SECONDS = 15.0
 # responde "em andamento" e a bridge conclui o comando (sem cancelar) e registra o evento.
 # Pior caso total: conexão (3 s) + pausa BaseBox (0,75 s) + orçamento.
 COMMAND_CONNECT_SECONDS = 3.0
+# RCG-07 FAB-0089 (B3/N08): prazo do pedido. A bridge recusa como "expired" (nada escrito) um
+# pedido que ela só conseguiu processar depois disso.
+COMMAND_REQUEST_TTL_SECONDS = 15.0
+# Estados explícitos (commandState). "state" continua o campo legado da UI:
+# confirmed | rejected | in_progress ("não repita": enviado, indeterminado ou expirado).
+COMMAND_STAGES = ("requested", "authorized", "sent", "protocol_accepted", "feedback_confirmed")
+COMMAND_TERMINAL_STATES = frozenset({"confirmed", "rejected", "indeterminate", "expired"})
+COMMAND_UNRESOLVED_STATES = frozenset({"sent", "indeterminate", "expired"})
 # Teto rígido (revisão Q01 R2): 45 s do POST no frontend - 3 s de transporte - 3 s de conexão
 # - 0,75 s de pausa BaseBox = 38,25 s; fixado em 35 s. O ambiente só pode REDUZIR a espera.
 COMMAND_RESPONSE_BUDGET_MAX_SECONDS = 35.0
@@ -194,19 +202,27 @@ async def _send_socket_command(socket_path: Path, payload: dict, timeout: float 
             )
         except TimeoutError as exc:
             raise TimeoutError("Bridge de controle não aceitou a conexão em 3 s; comando não enviado") from exc
-        writer.write((json.dumps(payload) + "\n").encode("utf-8"))
-        await writer.drain()
+        # RCG-07 FAB-0089 (B3/N08): a partir daqui o pedido pode ter chegado à bridge. Qualquer
+        # falha (conexão fechada, resposta ilegível) é "enviado, resultado desconhecido", nunca
+        # "falhou": o operador não pode ser induzido a repetir.
         try:
+            writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await writer.drain()
             raw = await asyncio.wait_for(reader.readline(), timeout=max(3.0, timeout))
         except TimeoutError as exc:
             raise CommandPendingError(
                 f"Comando enviado à bridge; confirmação não recebida em {max(3.0, timeout):g} s"
             ) from exc
+        except (ConnectionError, OSError) as exc:
+            raise CommandPendingError(f"Conexão com a bridge caiu após o envio do comando: {exc}") from exc
         if not raw:
-            raise ConnectionError("Bridge encerrou a conexão sem resposta")
-        result = json.loads(raw.decode("utf-8"))
+            raise CommandPendingError("Bridge encerrou a conexão sem resposta após o envio do comando")
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise CommandPendingError("Resposta ilegível da bridge após o envio do comando") from exc
         if not isinstance(result, dict):
-            raise ValueError("Resposta inválida da bridge")
+            raise CommandPendingError("Resposta inválida da bridge após o envio do comando")
         return result
     finally:
         if writer is not None:
@@ -233,6 +249,7 @@ async def _send_or_pending(payload: dict, wait_seconds: float) -> dict:
             "feedback_confirmed": False,
             "action": payload.get("action"),
             "state": "in_progress",
+            "commandState": "sent",
             "reason": (
                 f"{str(payload.get('action') or '').upper()} em andamento: {exc}. "
                 "Confira o estado do gerador antes de repetir o comando."
@@ -373,6 +390,7 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
         "action": action,
         "executor": executor,
         "confirm": "REMOTE_CONTROL_CONFIRMED",
+        "deadline": time.time() + COMMAND_REQUEST_TTL_SECONDS,
     }
     if executor in {"comap_privileged", "ignt_basebox_privileged", "il4_amf25_privileged", "icnt_privileged"}:
         payload["generator_id"] = str(generator.get("id") or "")
@@ -388,20 +406,20 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
             ibcom_web.resume_after_control(str(generator.get("id") or ""), delay_seconds=2)
     else:
         result = await _send_or_pending(payload, wait_seconds)
-    if result.get("state") == "in_progress":
-        return {
-            **result,
-            "contract": {
-                "schema": 4,
-                "executor": executor,
-                "action": action,
-                "timeoutSeconds": int(timeout),
-                "feedback": contract.get("feedback") or {},
-            },
-        }
+    command_state = classify_command_result(result)
+    stages = ["requested", "authorized"]
+    for stage in result.get("stages") or ["sent"]:
+        if stage in COMMAND_STAGES and stage not in stages:
+            stages.append(stage)
+    if command_state == "confirmed":
+        for stage in ("protocol_accepted", "feedback_confirmed"):
+            if stage not in stages:
+                stages.append(stage)
     return {
         **result,
-        "ok": bool(result.get("accepted") and result.get("feedback_confirmed")),
+        "ok": command_state == "confirmed",
+        "commandState": command_state,
+        "stages": stages,
         "contract": {
             "schema": 4,
             "executor": executor,
@@ -409,9 +427,26 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
             "timeoutSeconds": int(timeout),
             "feedback": contract.get("feedback") or {},
         },
+        # Campo legado da UI: in_progress = "não repita; confira o estado do gerador".
         "state": (
-            "confirmed" if result.get("accepted") and result.get("feedback_confirmed")
-            else "failed" if result.get("accepted")
-            else "rejected"
+            "confirmed" if command_state == "confirmed"
+            else "rejected" if command_state == "rejected"
+            else "in_progress"
         ),
     }
+
+
+def classify_command_result(result: dict) -> str:
+    """Estado explícito do comando a partir da resposta da bridge (RCG-07 FAB-0089 B3/N08).
+
+    Bridge nova informa "state"; bridge antiga (sem o campo) é classificada pelo que respondeu.
+    Aceito sem feedback NUNCA é "falhou": é expired (feedback não veio no prazo).
+    """
+    explicit = str(result.get("commandState") or result.get("state") or "")
+    if explicit in COMMAND_TERMINAL_STATES or explicit == "sent":
+        return explicit
+    if explicit == "in_progress":
+        return "sent"
+    if result.get("accepted"):
+        return "confirmed" if result.get("feedback_confirmed") else "expired"
+    return "rejected"
