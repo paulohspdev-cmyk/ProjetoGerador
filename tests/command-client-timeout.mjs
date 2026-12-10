@@ -37,10 +37,14 @@ for (const action of ["start", "stop"]) {
     readFileSync("controllers/production/comap/inteligen-200/manifest.json", "utf8"),
   );
   assert.ok(
-    timeout >= (pack.commands[action].timeoutSeconds + 5) * 1000,
-    "HTTP deadline must exceed executor deadline and connection margin",
+    timeout >= (pack.commands[action].timeoutSeconds + 15 + 5) * 1000,
+    "HTTP deadline must exceed executor deadline, pipeline margin (15s) and connection margin",
   );
   assert.equal(result.state, "failed");
   assert.equal(result.ok, false, "client must preserve unconfirmed result");
 }
+assert.ok(
+  source.includes('"in_progress"'),
+  "CommandResult.state must include 'in_progress' from backend A04",
+);
 console.log("Command client timeout and response regression: OK");
