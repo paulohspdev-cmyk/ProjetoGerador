@@ -83,4 +83,39 @@ cl.pack_for_model(names[0])
 assert cl.pack_cache_stats["rebuilds"] == rebuilds + 2, "invalidate força nova varredura"
 cl._controller_pack_inventory = real_inventory
 print("Manifesto alterado: detectado após o TTL (não antes); invalidate força varredura: OK")
+
+# Q01 rev.35: miss concorrente = single-flight. 8 e 16 threads sincronizadas por barreira logo
+# após o TTL vencer (varredura lenta para alargar a corrida) fazem UMA varredura; todas recebem
+# o mesmo pack.
+import threading  # noqa: E402
+
+cl.PACK_INVENTORY_TTL = 5.0
+
+
+def slow_inventory():
+    time.sleep(0.1)
+    return real_inventory()
+
+
+cl._controller_pack_inventory = slow_inventory
+for threads in (8, 16):
+    cl.invalidate_controller_packs_cache()
+    scans_before = cl.pack_cache_stats["inventoryScans"]
+    barrier = threading.Barrier(threads)
+    results = []
+
+    def worker():
+        barrier.wait()
+        results.append(cl.pack_for_model(names[0]))
+
+    pool = [threading.Thread(target=worker) for _ in range(threads)]
+    for t_ in pool:
+        t_.start()
+    for t_ in pool:
+        t_.join(10)
+    scans = cl.pack_cache_stats["inventoryScans"] - scans_before
+    assert scans == 1, (threads, scans)
+    assert len(results) == threads and all(r is results[0] and r is not None for r in results), results
+    print(f"{threads} threads sincronizadas no miss após o TTL: {scans} varredura, mesmo pack: OK")
+cl._controller_pack_inventory = real_inventory
 print("RC Geradores pack_for_model em cache (RCG-07 Setor 4.5 / N02): OK")

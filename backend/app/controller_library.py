@@ -246,6 +246,9 @@ try:
 except ValueError:
     PACK_INVENTORY_TTL = 5.0
 _PACKS_CHECKED_AT: float | None = None
+# Single-flight (Q01 rev.35): só uma thread varre o inventário; as demais esperam neste lock e,
+# na dupla checagem, usam o resultado dela (1 varredura por TTL mesmo com N threads no miss).
+_PACKS_SCAN_LOCK = threading.Lock()
 _PACKS_INDEX: dict[str, dict] | None = None
 pack_cache_stats = {"inventoryScans": 0, "rebuilds": 0, "lookups": 0}
 
@@ -270,17 +273,28 @@ def _controller_pack_inventory() -> list[tuple[str, Path, int, int]]:
 
 
 def list_controller_packs() -> list[dict]:
-    global _PACKS_CACHE_SIGNATURE, _PACKS_CACHE_VALUE, _PACKS_CHECKED_AT, _PACKS_INDEX
-
-    now = time.monotonic()
-    with _PACKS_CACHE_LOCK:
-        if (
+    def fresh() -> bool:
+        return (
             _PACKS_CACHE_VALUE is not None
             and _PACKS_CHECKED_AT is not None
-            and now - _PACKS_CHECKED_AT < PACK_INVENTORY_TTL
-        ):
-            return _PACKS_CACHE_VALUE
+            and time.monotonic() - _PACKS_CHECKED_AT < PACK_INVENTORY_TTL
+        )
 
+    with _PACKS_CACHE_LOCK:
+        if fresh():
+            return _PACKS_CACHE_VALUE
+    with _PACKS_SCAN_LOCK:
+        return _scan_controller_packs_locked(fresh)
+
+
+def _scan_controller_packs_locked(fresh) -> list[dict]:
+    """Chamada só com _PACKS_SCAN_LOCK: dupla checagem e, se ainda vencido, uma varredura."""
+    global _PACKS_CACHE_SIGNATURE, _PACKS_CACHE_VALUE, _PACKS_CHECKED_AT, _PACKS_INDEX
+
+    with _PACKS_CACHE_LOCK:
+        if fresh():  # outra thread varreu enquanto esperávamos
+            return _PACKS_CACHE_VALUE
+    now = time.monotonic()
     inventory = _controller_pack_inventory()
     pack_cache_stats["inventoryScans"] += 1
     signature = tuple(
@@ -288,21 +302,24 @@ def list_controller_packs() -> list[dict]:
         for lifecycle, path, mtime_ns, size in inventory
     )
 
-    with _PACKS_CACHE_LOCK:
-        _PACKS_CHECKED_AT = now
-        if _PACKS_CACHE_VALUE is not None and signature == _PACKS_CACHE_SIGNATURE:
+    if _PACKS_CACHE_VALUE is not None and signature == _PACKS_CACHE_SIGNATURE:
+        with _PACKS_CACHE_LOCK:
+            _PACKS_CHECKED_AT = now
             return _PACKS_CACHE_VALUE
 
-        result = [_read_manifest(path, lifecycle) for lifecycle, path, _mtime, _size in inventory]
-        index: dict[str, dict] = {}
-        for pack in result:
-            for name in (pack.get("model"), *(pack.get("aliases") or [])):
-                key = _norm(name)
-                if key and key not in index:  # 1º na ordem do inventário vence, como antes
-                    index[key] = pack
+    # Leitura dos manifestos fora do lock do cache: consultas com cache válido não esperam.
+    result = [_read_manifest(path, lifecycle) for lifecycle, path, _mtime, _size in inventory]
+    index: dict[str, dict] = {}
+    for pack in result:
+        for name in (pack.get("model"), *(pack.get("aliases") or [])):
+            key = _norm(name)
+            if key and key not in index:  # 1º na ordem do inventário vence, como antes
+                index[key] = pack
+    with _PACKS_CACHE_LOCK:
         _PACKS_CACHE_SIGNATURE = signature
         _PACKS_CACHE_VALUE = result
         _PACKS_INDEX = index
+        _PACKS_CHECKED_AT = now
         pack_cache_stats["rebuilds"] += 1
         return result
 
@@ -671,7 +688,8 @@ def pack_for_model(model: str) -> dict | None:
         return None
     pack_cache_stats["lookups"] += 1
     list_controller_packs()  # revalida o inventário (no máximo 1x por PACK_INVENTORY_TTL)
-    index = _PACKS_INDEX or {}
+    with _PACKS_CACHE_LOCK:
+        index = _PACKS_INDEX or {}
     return index.get(wanted)
 
 
