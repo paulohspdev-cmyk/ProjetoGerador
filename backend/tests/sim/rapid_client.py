@@ -1,0 +1,211 @@
+"""Cliente tipo Rapid SCADA (porta local 250xx) com oráculo zero-swap."""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+import time
+from dataclasses import dataclass, field
+
+from .protocol import (
+    FC_READ_HOLDING,
+    FC_READ_INPUT,
+    build_read_pdu,
+    build_write_single_pdu,
+    encode_mbap,
+    verify_oracle_response,
+)
+
+
+@dataclass
+class RapidPortStats:
+    requests_sent: int = 0
+    responses_ok: int = 0
+    exceptions_0b: int = 0
+    exceptions_other: int = 0
+    client_timeouts: int = 0
+    connection_errors: int = 0
+    integrity_violations: int = 0
+    violation_samples: list[str] = field(default_factory=list)
+    latencies_ms: list[float] = field(default_factory=list)
+    per_unit_ok: dict[int, int] = field(default_factory=dict)
+    per_unit_err: dict[int, int] = field(default_factory=dict)
+    last_ok_at_by_unit: dict[int, float] = field(default_factory=dict)
+
+
+class RapidClient:
+    """Emula uma linha ScadaComm consultando a porta local ``local_port`` (250xx)."""
+
+    def __init__(
+        self,
+        host: str,
+        remote_port: int,
+        local_port: int,
+        units: list[int],
+        *,
+        poll_interval_s: float = 0.5,
+        request_timeout_s: float = 6.0,
+        register_blocks: list[tuple[int, int, int]] | None = None,
+    ) -> None:
+        self.host = host
+        self.remote_port = int(remote_port)
+        self.local_port = int(local_port)
+        self.units = [int(u) for u in units]
+        self.poll_interval_s = float(poll_interval_s)
+        self.request_timeout_s = float(request_timeout_s)
+        # Lista de (fc, start_addr, count)
+        self.register_blocks = register_blocks or [
+            (FC_READ_HOLDING, 1000, 4),
+            (FC_READ_INPUT, 2000, 2),
+        ]
+        self.stats = RapidPortStats()
+        self._running = False
+        self._task: asyncio.Task | None = None
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._io_lock = asyncio.Lock()
+        self._tid = 1
+
+    def _next_tid(self) -> int:
+        tid = self._tid
+        self._tid = 1 if tid >= 65535 else tid + 1
+        return tid
+
+    async def _ensure_connected(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if self._writer is not None and not self._writer.is_closing() and self._reader is not None:
+            return self._reader, self._writer
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.local_port),
+            timeout=3.0,
+        )
+        return self._reader, self._writer
+
+    async def _close(self) -> None:
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer is not None:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), 0.5)
+            except Exception:
+                pass
+
+    async def read_once(
+        self,
+        unit: int,
+        fc: int = FC_READ_HOLDING,
+        address: int = 1000,
+        count: int = 4,
+    ) -> tuple[str, float, bytes]:
+        """Executa 1 transação MBAP na porta local e valida contra o oráculo zero-swap.
+
+        Retorna ``(status, latency_ms, response_pdu)``, onde status é
+        ``"ok"``, ``"exception:0x0b"``, ``"exception:0x.."``, ``"timeout"``,
+        ``"conn_error"`` ou ``"integrity_violation"``.
+        """
+        async with self._io_lock:
+            tid = self._next_tid()
+            pdu = build_read_pdu(fc, address, count)
+            frame = encode_mbap(tid, unit, pdu)
+            started = time.perf_counter()
+            self.stats.requests_sent += 1
+            try:
+                reader, writer = await self._ensure_connected()
+                writer.write(frame)
+                await writer.drain()
+                header = await asyncio.wait_for(reader.readexactly(7), self.request_timeout_s)
+                resp_tid, proto, length, resp_unit = struct.unpack(">HHHB", header)
+                if proto != 0 or length < 2 or length > 260:
+                    raise ValueError(f"MBAP local inválido: proto={proto} length={length}")
+                resp_pdu = await asyncio.wait_for(reader.readexactly(length - 1), self.request_timeout_s)
+            except TimeoutError:
+                elapsed = (time.perf_counter() - started) * 1000.0
+                self.stats.client_timeouts += 1
+                self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
+                await self._close()
+                return "timeout", elapsed, b""
+            except (ConnectionError, OSError, asyncio.IncompleteReadError, ValueError):
+                elapsed = (time.perf_counter() - started) * 1000.0
+                self.stats.connection_errors += 1
+                self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
+                await self._close()
+                return "conn_error", elapsed, b""
+
+            elapsed = (time.perf_counter() - started) * 1000.0
+            if resp_tid != tid or resp_unit != unit:
+                self.stats.integrity_violations += 1
+                msg = (
+                    f"MBAP header mismatch porta={self.remote_port}: "
+                    f"esperado=(tid={tid},unit={unit}) recebido=(tid={resp_tid},unit={resp_unit})"
+                )
+                if len(self.stats.violation_samples) < 20:
+                    self.stats.violation_samples.append(msg)
+                return "integrity_violation", elapsed, resp_pdu
+
+            ok, detail = verify_oracle_response(self.remote_port, unit, address, count, fc, resp_pdu)
+            if not ok:
+                self.stats.integrity_violations += 1
+                if len(self.stats.violation_samples) < 20:
+                    self.stats.violation_samples.append(detail)
+                return "integrity_violation", elapsed, resp_pdu
+
+            if detail == "ok":
+                self.stats.responses_ok += 1
+                self.stats.latencies_ms.append(elapsed)
+                self.stats.per_unit_ok[unit] = self.stats.per_unit_ok.get(unit, 0) + 1
+                self.stats.last_ok_at_by_unit[unit] = time.monotonic()
+                return "ok", elapsed, resp_pdu
+
+            if detail == "exception:0x0b":
+                self.stats.exceptions_0b += 1
+                self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
+                return detail, elapsed, resp_pdu
+
+            self.stats.exceptions_other += 1
+            return detail, elapsed, resp_pdu
+
+    async def probe_write_blocked(self, unit: int) -> tuple[bool, bytes]:
+        """Envia FC06 na porta local 250xx e verifica se a bridge bloqueia com Exception 0x01."""
+        async with self._io_lock:
+            tid = self._next_tid()
+            pdu = build_write_single_pdu(4209, 1)
+            frame = encode_mbap(tid, unit, pdu)
+            reader, writer = await self._ensure_connected()
+            writer.write(frame)
+            await writer.drain()
+            header = await asyncio.wait_for(reader.readexactly(7), self.request_timeout_s)
+            _resp_tid, _proto, length, _resp_unit = struct.unpack(">HHHB", header)
+            resp_pdu = await asyncio.wait_for(reader.readexactly(length - 1), self.request_timeout_s)
+            return resp_pdu == bytes([0x86, 0x01]), resp_pdu
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._poll_loop(), name=f"rapid-{self.local_port}")
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._task = None
+        await self._close()
+
+    async def _poll_loop(self) -> None:
+        block_idx = 0
+        while self._running:
+            cycle_start = time.monotonic()
+            fc, addr, count = self.register_blocks[block_idx % len(self.register_blocks)]
+            block_idx += 1
+            for unit in self.units:
+                if not self._running:
+                    break
+                await self.read_once(unit, fc, addr, count)
+            elapsed = time.monotonic() - cycle_start
+            sleep_for = max(0.01, self.poll_interval_s - elapsed)
+            await asyncio.sleep(sleep_for)
