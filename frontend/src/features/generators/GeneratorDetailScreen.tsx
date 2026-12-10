@@ -7,6 +7,11 @@ import { rcApi, type IndustrialCommandAction } from "@/lib/api";
 import { industrialApi, type MaintenancePlan } from "@/lib/industrial-api";
 
 import { useGenerators } from "./GeneratorsProvider";
+import {
+  IN_PROGRESS_COOLDOWN_MS,
+  setCommandCooldown,
+  useCommandCooldown,
+} from "./command-cooldown";
 import { buildGeneratorDetailModel } from "./detail/generator-detail-model";
 import { GeneratorDetailProfessionalLower } from "./detail/GeneratorDetailProfessionalLower";
 import { GeneratorDetailProfessionalTop } from "./detail/GeneratorDetailProfessionalTop";
@@ -17,6 +22,8 @@ export type CommandBanner = {
   tone: "success" | "warning" | "error";
   text: string;
 };
+
+export { IN_PROGRESS_COOLDOWN_MS };
 
 export function classifyCommandBanner(
   label: string,
@@ -32,6 +39,13 @@ export function classifyCommandBanner(
     result.rpm_after != null
       ? ` · RPM após comando: ${Math.round(result.rpm_after)} · sincronizando telemetria`
       : " · aguardando sincronização da telemetria";
+  if (result.state === "in_progress") {
+    const base = result.reason || `Comando ${label} em andamento, aguarde — não repita o comando`;
+    return {
+      tone: "warning",
+      text: `${base}${rpmConfirmation}`,
+    };
+  }
   const failed = result.ok === false || result.state === "failed" || result.state === "rejected";
   const confirmed = !failed && result.ok === true && result.feedback_confirmed === true;
   if (confirmed) {
@@ -62,6 +76,7 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const [maintenanceError, setMaintenanceError] = useState("");
 
   const model = useMemo(() => buildGeneratorDetailModel(gen), [gen]);
+  const inProgressCooldown = useCommandCooldown(gen.id, model.runningKnown, model.running);
   const { events, eventError, trends, trendErrors, trendsLoading, configuredTrendMetrics } =
     useGeneratorDetailData(gen);
 
@@ -91,6 +106,7 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const configured = gen.enabled !== false && gen.status !== "nao_configurado";
   const operationallyReachable = !gen.telemetryStale && gen.status !== "offline";
   const canAction = (action: IndustrialCommandAction) => {
+    if (inProgressCooldown !== null) return false;
     const base =
       can("operate") && configured && operationallyReachable && gen.capabilities?.[action] === true;
     if (!base) return false;
@@ -99,6 +115,7 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     return true;
   };
   const blockReason = (action: IndustrialCommandAction, label: string): string | null => {
+    if (inProgressCooldown !== null) return "Comando em andamento, aguarde — não repita o comando.";
     if (!can("operate")) return "Seu perfil não possui permissão para operar o gerador.";
     if (!configured) return "Gerador não está configurado ou está desativado.";
     if (!operationallyReachable) return "Gerador sem comunicação ou com telemetria desatualizada.";
@@ -128,7 +145,15 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     setMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
-      setMessage(classifyCommandBanner(label, result));
+      const banner = classifyCommandBanner(label, result);
+      if (result.state === "in_progress") {
+        setCommandCooldown(gen.id, {
+          action,
+          expectedRunning: action === "start" ? true : action === "stop" ? false : null,
+          message: banner.text,
+        });
+      }
+      setMessage(banner);
       await refresh();
     } catch (error) {
       setMessage({
@@ -140,30 +165,36 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     }
   };
 
+  const visibleMessage =
+    message ??
+    (inProgressCooldown ? { tone: "warning" as const, text: inProgressCooldown.message } : null);
+
   const bannerToneClass =
-    message?.tone === "error"
+    visibleMessage?.tone === "error"
       ? "border-offline/50 bg-offline/15 text-offline"
-      : message?.tone === "warning"
+      : visibleMessage?.tone === "warning"
         ? "border-alert/50 bg-alert/15 text-alert"
         : "border-online/50 bg-online/15 text-online";
 
   return (
     <article className="gen-detail-professional gen-detail-fit scroll-slim relative min-h-0 min-w-0 flex-1 overflow-hidden">
-      {message && (
+      {visibleMessage && (
         <div
-          role={message.tone === "error" ? "alert" : "status"}
-          data-command-tone={message.tone}
+          role={visibleMessage.tone === "error" ? "alert" : "status"}
+          data-command-tone={visibleMessage.tone}
           className={`absolute right-3 top-3 z-20 flex max-w-md items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${bannerToneClass}`}
         >
-          <span>{message.text}</span>
-          <button
-            type="button"
-            onClick={() => setMessage(null)}
-            aria-label="Fechar"
-            className="grid size-7 place-items-center rounded-md hover:bg-white/5"
-          >
-            ×
-          </button>
+          <span>{visibleMessage.text}</span>
+          {message && (
+            <button
+              type="button"
+              onClick={() => setMessage(null)}
+              aria-label="Fechar"
+              className="grid size-7 place-items-center rounded-md hover:bg-white/5"
+            >
+              ×
+            </button>
+          )}
         </div>
       )}
 
