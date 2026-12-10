@@ -185,13 +185,17 @@ COMMAND_RESPONSE_BUDGET_SECONDS = _command_response_budget(
 )
 
 
+class CommandNotSentError(ConnectionError, TimeoutError):
+    """Falha ANTES de qualquer byte do pedido sair para a bridge: nada pode ter sido escrito."""
+
+
 class CommandPendingError(TimeoutError):
     """Comando entregue à bridge, mas a resposta não chegou no prazo (estado incerto)."""
 
 
 async def _send_socket_command(socket_path: Path, payload: dict, timeout: float = 20.0) -> dict:
     if not socket_path.exists():
-        raise ConnectionError(f"Socket de controle indisponível: {socket_path}")
+        raise CommandNotSentError(f"Socket de controle indisponível: {socket_path}; comando não enviado")
 
     reader = writer = None
     try:
@@ -201,7 +205,11 @@ async def _send_socket_command(socket_path: Path, payload: dict, timeout: float 
                 timeout=COMMAND_CONNECT_SECONDS,
             )
         except TimeoutError as exc:
-            raise TimeoutError("Bridge de controle não aceitou a conexão em 3 s; comando não enviado") from exc
+            raise CommandNotSentError(
+                "Bridge de controle não aceitou a conexão em 3 s; comando não enviado"
+            ) from exc
+        except OSError as exc:
+            raise CommandNotSentError(f"Bridge de controle recusou a conexão ({exc}); comando não enviado") from exc
         # RCG-07 FAB-0089 (B3/N08): a partir daqui o pedido pode ter chegado à bridge. Qualquer
         # falha (conexão fechada, resposta ilegível) é "enviado, resultado desconhecido", nunca
         # "falhou": o operador não pode ser induzido a repetir.
@@ -213,8 +221,14 @@ async def _send_socket_command(socket_path: Path, payload: dict, timeout: float 
             raise CommandPendingError(
                 f"Comando enviado à bridge; confirmação não recebida em {max(3.0, timeout):g} s"
             ) from exc
-        except (ConnectionError, OSError) as exc:
-            raise CommandPendingError(f"Conexão com a bridge caiu após o envio do comando: {exc}") from exc
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Inclui ConnectionError/OSError e o ValueError de StreamReader.readline() para linha
+            # acima do limite (revisão Q01 05): depois do write nada é "falhou".
+            raise CommandPendingError(
+                f"Falha ao ler a resposta da bridge após o envio do comando: {type(exc).__name__}: {exc}"
+            ) from exc
         if not raw:
             raise CommandPendingError("Bridge encerrou a conexão sem resposta após o envio do comando")
         try:
@@ -242,7 +256,11 @@ async def _send_or_pending(payload: dict, wait_seconds: float) -> dict:
     """
     try:
         return await _send_socket_command(Path(CONTROL_SOCKET), payload, timeout=wait_seconds)
-    except CommandPendingError as exc:
+    except CommandNotSentError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # CommandPendingError e qualquer falha depois do envio
         return {
             "ok": False,
             "accepted": True,
@@ -403,7 +421,10 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
             await asyncio.sleep(0.75)
             result = await _send_or_pending(payload, wait_seconds)
         finally:
-            ibcom_web.resume_after_control(str(generator.get("id") or ""), delay_seconds=2)
+            try:
+                ibcom_web.resume_after_control(str(generator.get("id") or ""), delay_seconds=2)
+            except Exception:
+                pass  # retomar o IB-COM nunca muda o estado do comando já despachado
     else:
         result = await _send_or_pending(payload, wait_seconds)
     command_state = classify_command_result(result)
@@ -439,14 +460,21 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
 def classify_command_result(result: dict) -> str:
     """Estado explícito do comando a partir da resposta da bridge (RCG-07 FAB-0089 B3/N08).
 
-    Bridge nova informa "state"; bridge antiga (sem o campo) é classificada pelo que respondeu.
-    Aceito sem feedback NUNCA é "falhou": é expired (feedback não veio no prazo).
+    Sucesso ("confirmed") SÓ com accepted e feedback_confirmed verdadeiros, mesmo que a bridge
+    declare outra coisa (revisão Q01 05): aceito sem feedback = expired; "confirmed" incoerente
+    sem aceite = indeterminate. Bridge antiga (sem "state") é classificada pelo que respondeu.
     """
     explicit = str(result.get("commandState") or result.get("state") or "")
-    if explicit in COMMAND_TERMINAL_STATES or explicit == "sent":
-        return explicit
+    accepted = result.get("accepted") is True
+    feedback = result.get("feedback_confirmed") is True
+    if explicit == "confirmed" or (not explicit and accepted):
+        if accepted and feedback:
+            return "confirmed"
+        return "expired" if accepted else "indeterminate"
     if explicit == "in_progress":
         return "sent"
-    if result.get("accepted"):
-        return "confirmed" if result.get("feedback_confirmed") else "expired"
+    if explicit in COMMAND_TERMINAL_STATES or explicit == "sent":
+        return explicit
+    if explicit:
+        return "indeterminate"  # estado desconhecido nunca é lido como recusa
     return "rejected"

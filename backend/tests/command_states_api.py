@@ -30,7 +30,7 @@ IG200 = {
     "modbus_unit": 1, "rapid_device_num": 200,
 }
 sent_payloads = []
-scenario = {"reply": b"", "drain_error": None, "connect_timeout": False}
+scenario = {"reply": b"", "drain_error": None, "connect_timeout": False, "refused": False}
 
 
 class FakeWriter:
@@ -51,6 +51,8 @@ class FakeWriter:
 async def fake_open_unix_connection(path):
     if scenario["connect_timeout"]:
         raise TimeoutError()
+    if scenario["refused"]:
+        raise ConnectionRefusedError(111, "Connection refused")
     reader = asyncio.StreamReader()
     if scenario["reply"]:
         reader.feed_data(scenario["reply"])
@@ -61,8 +63,8 @@ async def fake_open_unix_connection(path):
 control.asyncio.open_unix_connection = fake_open_unix_connection
 
 
-def run(reply=b"", drain_error=None, connect_timeout=False) -> dict:
-    scenario.update(reply=reply, drain_error=drain_error, connect_timeout=connect_timeout)
+def run(reply=b"", drain_error=None, connect_timeout=False, refused=False) -> dict:
+    scenario.update(reply=reply, drain_error=drain_error, connect_timeout=connect_timeout, refused=refused)
     return asyncio.run(control.send_homologated_command(IG200, "start"))
 
 
@@ -123,4 +125,32 @@ calls_before = len(sent_payloads)
 run(reply=b"")
 assert len(sent_payloads) == calls_before + 1
 print("Pedido com deadline e 1 envio por chamada (sem repetição automática): OK")
+
+# 9) Revisão Q01 05: linha de resposta acima do limite do StreamReader DEPOIS do envio.
+before = len(sent_payloads)
+r = run(reply=b"x" * 70000 + b"\n")
+assert r["commandState"] == "sent" and r["state"] == "in_progress" and len(sent_payloads) == before + 1, r
+print("Linha de resposta acima do limite após o envio: commandState=sent (não escapa como erro): OK")
+
+# 10) Conexão recusada: não enviado (erro que a rota trata como recusa pré-envio).
+before = len(sent_payloads)
+try:
+    run(refused=True)
+    raise AssertionError("conexão recusada deveria falhar")
+except control.CommandNotSentError as exc:
+    assert "não enviado" in str(exc) and isinstance(exc, ConnectionError) and isinstance(exc, TimeoutError)
+assert len(sent_payloads) == before
+print("Conexão recusada: CommandNotSentError, nada enviado: OK")
+
+# 11) Sucesso só com aceite E feedback; estado explícito incoerente nunca vira sucesso.
+classify = control.classify_command_result
+assert classify({"state": "confirmed", "accepted": False, "feedback_confirmed": False}) == "indeterminate"
+assert classify({"state": "confirmed", "accepted": True, "feedback_confirmed": False}) == "expired"
+assert classify({"state": "confirmed", "accepted": True, "feedback_confirmed": "true"}) == "expired"
+assert classify({"state": "confirmed", "accepted": True, "feedback_confirmed": True}) == "confirmed"
+assert classify({"state": "valor-novo", "accepted": False}) == "indeterminate"
+assert classify({"accepted": False}) == "rejected"
+r = run(reply=bridge_reply(ok=True, state="confirmed", accepted=False, feedback_confirmed=False))
+assert r["commandState"] == "indeterminate" and r["ok"] is False and r["state"] == "in_progress", r
+print("'confirmed' sem aceite/feedback = indeterminate/expired; estado desconhecido = indeterminate: OK")
 print("RC Geradores estados explícitos do comando na API (FAB-0089 B3/N08): OK")
