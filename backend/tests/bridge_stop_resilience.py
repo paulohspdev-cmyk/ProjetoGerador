@@ -255,3 +255,19 @@ async def main():
 
 asyncio.run(main())
 print("RC Geradores bridge stop/isolamento por porta (B01/A06): OK")
+
+# RCG-07 FAB-0091(d): sd_notify READY/WATCHDOG/STOPPING (processo separado: monkeypatch do main).
+import subprocess as _sd_subprocess  # noqa: E402
+import sys as _sd_sys  # noqa: E402
+
+_sd = _sd_subprocess.run(
+    [_sd_sys.executable, str(Path(__file__).resolve().parent / "bridge_sd_notify.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=_sd_subprocess.PIPE,
+    stderr=_sd_subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert _sd.returncode == 0, _sd.stdout
+print("sd_notify da bridge (RCG-07 FAB-0091 d): OK")
