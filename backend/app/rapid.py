@@ -36,6 +36,9 @@ _reader_launches = 0
 # instante real da amostra (fim do reader), nunca o instante em que o cache foi servido.
 RAPID_SAMPLE_MAX_AGE = max(1.0, float(os.environ.get("RC_RAPID_SAMPLE_MAX_AGE_SECONDS", "15")))
 READER_BUSY_ERROR = "Motor de telemetria em consulta; sem dado ainda"
+# Q01 R3 #293: 1ª verificação do coletor ainda em curso (cold start) = estado pendente, não
+# falha: não comprova frescor, mas também não pode virar stale/COMM_LOSS.
+COLLECTOR_PENDING_ERROR = "Verificação do coletor Rapid em andamento; frescor não comprovado"
 
 
 def _collector_error():
@@ -48,7 +51,7 @@ def _collector_error():
         if _collector_cache["at"] and (now - _collector_cache["at"] < 1.0 or _collector_inflight):
             return _collector_cache["error"]
         if _collector_inflight:  # 1ª consulta ainda em curso: não espera o systemctl
-            return "Verificação do coletor Rapid em andamento; frescor não comprovado"
+            return COLLECTOR_PENDING_ERROR
         _collector_inflight = True
     try:
         proc = subprocess.run(
@@ -984,6 +987,9 @@ def _overlay_generators(generators):
     if read_error == READER_BUSY_ERROR:
         read_error = ""  # sem amostra ainda: tratado por gerador como "pendente", não erro
     collection_error = _collector_error()
+    collector_pending = collection_error == COLLECTOR_PENDING_ERROR
+    if collector_pending:
+        collection_error = ""  # sem verificação concluída ainda: pendente em todo gerador
     result = []
 
     for generator, binding in zip(generators, matched):
@@ -1194,20 +1200,23 @@ def _overlay_generators(generators):
             if "cnl" in cfg
         )
         if (
-            not covered
+            (not covered or collector_pending)
             and not (read_error or collection_error or device_error)
             and health.get("transport") != "disconnected"
         ):
-            # Nenhuma amostra dos canais deste gerador ainda (cold start ou binding novo).
-            # Não é perda de comunicação nem leitura sem dados: fica pendente, sem valores
-            # e sem renovar frescor (lastTelemetryAt = último snapshot comprovado, se houver).
+            # Nenhuma amostra dos canais deste gerador ainda (cold start ou binding novo), ou
+            # 1ª verificação do coletor em curso. Não é perda de comunicação nem leitura sem
+            # dados: fica pendente, sem valores e sem renovar frescor (lastTelemetryAt = último
+            # snapshot comprovado, se houver).
             health.update({"controller": "unknown", "telemetry": "pending"})
             _stale_values, _stale_defined, stale_at = last_known()
             row = _frontend_generator(
                 generator,
                 {},
                 "connected" if health.get("transport") == "connected" else "unknown",
-                "Aguardando primeira amostra do motor de telemetria",
+                "Aguardando verificação do coletor Rapid"
+                if collector_pending
+                else "Aguardando primeira amostra do motor de telemetria",
                 defined=[],
                 configured_metrics=configured,
                 binding_present=True,

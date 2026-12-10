@@ -226,11 +226,57 @@ db.save_telemetry_snapshot = original_save_db
 print("Líder filtrado + consulta ampla: reader lê todos os bindings, sem amostra = pendente "
       "(não stale), amostra por canal, sem COMM_LOSS falso no alarme; frescor pela idade: OK")
 
+# 2d) Q01 R3: cold start CONCORRENTE em produção (production_mode=True): reader e systemctl
+#     lentos, 20 overlays simultâneas. Nenhuma linha pode sair stale/offline (COMM_LOSS) antes
+#     da primeira leitura: sem amostra ou sem verificação do coletor = pendente.
+db.save_telemetry_snapshot = lambda gid, values, defined=None, **kw: None
+rapid.production_mode = lambda: True
+real_device_at = rapid._device_collection_at
+rapid._device_collection_at = lambda generator: (int(time.time()), "")  # sessão Normal
+with rapid._cache_lock:
+    rapid._channel_store.clear()
+    rapid._cache.update(at=0.0, channels={}, error="", requested=set())
+with rapid._collector_lock:
+    rapid._collector_cache.update(at=0.0, error="")
+systemctl_before = launches["systemctl"]
+rows, _durations = concurrent(lambda: rapid.overlay_generators([g1, g2]), n=20)
+flat = [row for batch in rows for row in batch]
+assert launches["systemctl"] == systemctl_before + 1, launches
+assert not any(row["telemetryStale"] for row in flat), [
+    (row["id"], row["status"], row["lastError"]) for row in flat if row["telemetryStale"]]
+assert all(row["status"] != "offline" for row in flat)
+assert all(row.get("telemetryPending") or row["status"] == "online" for row in flat)
+pending_msgs = {row["lastError"] for row in flat if row.get("telemetryPending")}
+assert pending_msgs <= {"Aguardando verificação do coletor Rapid",
+                        "Aguardando primeira amostra do motor de telemetria"}, pending_msgs
+assert any("coletor" in msg for msg in pending_msgs), pending_msgs
+warm = {row["id"]: row for row in rapid.overlay_generators([g1, g2])}
+assert all(warm[g]["status"] == "online" and not warm[g].get("telemetryPending") for g in warm), warm
+# Coletor realmente inativo continua falha fechada (stale), não pendente.
+rapid.subprocess.run = lambda cmd, *a, **k: (
+    subprocess.CompletedProcess(cmd, 3, "inactive\n", "") if cmd[0] == "systemctl" else fake_run(cmd, *a, **k))
+with rapid._collector_lock:
+    rapid._collector_cache.update(at=0.0, error="")
+down = rapid.overlay_generators([g1])[0]
+assert down["telemetryStale"] is True and "Coletor Rapid indisponível" in down["lastError"], down["lastError"]
+rapid.subprocess.run = fake_run
+rapid._device_collection_at = real_device_at
+rapid.production_mode = lambda: False
+with rapid._collector_lock:
+    rapid._collector_cache.update(at=0.0, error="")
+time.sleep(0.2)
+with rapid._snapshot_cv:
+    rapid._snapshot_pending.clear()
+db.save_telemetry_snapshot = original_save_db
+print(f"Cold start concorrente em produção: {len(flat)} linhas, 1 systemctl, nenhuma stale/offline "
+      f"(pendentes: {sorted(pending_msgs)}); coletor inativo segue stale: OK")
+
 # 3) _collector_error: systemctl lento não enfileira os GETs.
 rapid.production_mode = lambda: True
 rapid._collector_cache.update(at=0.0, error="")
+systemctl_before = launches["systemctl"]
 _, durations = concurrent(rapid._collector_error, n=20)
-assert launches["systemctl"] == 1, launches
+assert launches["systemctl"] == systemctl_before + 1, launches
 assert sorted(durations)[-2] < 0.3, f"GETs esperaram o systemctl: {sorted(durations)[-2]:.2f}s"
 rapid.production_mode = lambda: False
 print("Convoy _collector_error: 1 systemctl, demais GETs sem espera: OK")
