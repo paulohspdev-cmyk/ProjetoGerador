@@ -68,8 +68,11 @@ RandomizedDelaySec=0
      1. Parar o Rapid (`systemctl stop scadacomm6`).
      2. Parar a bridge (`systemctl stop rc-geradores-bridge`).
      3. Iniciar a bridge (`systemctl start rc-geradores-bridge`).
-     4. Validar os listeners: todas as 150xx e 250xx esperadas em `ss -lnt` (ou `ops/vm-smoke.sh`).
+     4. Validar **so os listeners da bridge**, sem depender do Rapid. O `ops/vm-smoke.sh` NAO serve aqui: ele reprova com o `scadacomm6` parado.
+        - Para cada porta reverse do inventario (`listen_port`), a 150xx e a 250xx correspondente (+`RC_RAPID_LOCAL_OFFSET`) aparecem em `ss -Hlnt`.
+        - `systemctl is-active rc-geradores-bridge` = `active`, com `NRestarts` igual ao lido antes da janela.
      5. So entao iniciar o Rapid (`systemctl start scadacomm6`).
+     6. Smoke completo depois do Rapid ativo: `ops/vm-smoke.sh` e as verificacoes do item 4 abaixo.
      - Nao iniciar o Rapid antes da bridge: ele ficaria reconectando a portas fechadas.
   4. Verificar: 24 listeners, modems reconectados, linhas do Rapid Normal e os geradores que estavam online voltam em 5-10 min.
   5. Registrar.
@@ -112,6 +115,12 @@ systemctl list-timers apt-daily-upgrade.timer   # volta ao horario do pacote
 ```
 
 - Antes de instalar: guardar `ls -la` dos dois diretorios no backup da janela, para conferir que o rollback nao removeu nada alheio.
+- **Nunca sobrescrever.** Se algum dos dois caminhos ja existir antes da instalacao, ele nao e desta proposta:
+  - **parar** a instalacao;
+  - guardar o conteudo no backup da janela;
+  - levar ao M01.
+  
+  Com isso, o rollback por lista explicita so remove arquivos que a propria proposta criou.
 - O `rmdir` so remove o diretorio se estiver vazio, ou seja, se a proposta o criou e nao havia outro drop-in.
 
 ## 6. Como aplicar (quando autorizado)
