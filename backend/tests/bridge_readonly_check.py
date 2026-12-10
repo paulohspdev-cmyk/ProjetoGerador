@@ -8,6 +8,7 @@ inventario de portas vindo do banco e comparacao de esquema para o rollback.
 from __future__ import annotations
 
 import ast
+import os
 import hashlib
 import importlib.util
 import sqlite3
@@ -248,6 +249,82 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     r = cli(changed)
     assert r.returncode == 1 and "ESQUEMA INCOMPATIVEL" in r.stdout, r
     assert digest(live) == before and digest(snap) == digest(snap)
+
+# 3d. Diario de pendencias de comando (E01): 1a instalacao x perda, somente leitura.
+with tempfile.TemporaryDirectory(prefix="rc-journal-") as tmp:
+    base = Path(tmp)
+    dbj = base / "j.db"
+    con = sqlite3.connect(dbj)
+    con.executescript(
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, actor TEXT, action TEXT NOT NULL);"
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, message TEXT NOT NULL, created_at INTEGER NOT NULL);"
+    )
+    con.close()
+    journal = base / "command-state.json"
+    sentinel = base / "command-state.json.initialized"
+    NOW_J = 1_800_000_000
+
+    def state() -> str:
+        before = digest(dbj)
+        verdict, facts = mod.journal_state(journal, dbj, now=NOW_J)
+        assert digest(dbj) == before, "journal alterou o banco"
+        return verdict
+
+    def sql(stmt: str) -> None:
+        c = sqlite3.connect(dbj)
+        c.execute(stmt)
+        c.commit()
+        c.close()
+
+    assert state() == "PRIMEIRA_INSTALACAO"
+    journal.write_text("{}", encoding="utf-8")
+    assert state() == "OK"
+    for broken in ("[]", "{", "NaN", '{"a": NaN}'):
+        journal.write_text(broken, encoding="utf-8")
+        assert state() == "ILEGIVEL", broken
+    journal.unlink()
+    sentinel.write_text("", encoding="utf-8")
+    assert state() == "PERDA_SUSPEITA", "sentinela sem diario"
+    sentinel.unlink()
+    sql(f"INSERT INTO audit_log (created_at, actor, action) VALUES ({NOW_J - 10 * 86400}, 'cli', 'command_state_journal_initialized')")
+    assert state() == "PERDA_SUSPEITA", "registro de init sem diario"
+    sql("DELETE FROM audit_log")
+    # Historico de comando ANTIGO (fora das 72 h) ainda impede tratar como 1a instalacao.
+    sql(f"INSERT INTO events (message, created_at) VALUES ('Controle remoto: start G-1', {NOW_J - 30 * 86400})")
+    assert state() == "PERDA_SUSPEITA", "historico de comando sem diario"
+    sql("DELETE FROM events")
+    sql(f"INSERT INTO audit_log (created_at, actor, action) VALUES ({NOW_J - 3600}, 'api', 'command_start')")
+    assert state() == "PERDA_SUSPEITA"
+    sql("DELETE FROM audit_log")
+    assert state() == "PRIMEIRA_INSTALACAO"
+    r = subprocess.run([sys.executable, str(SCRIPT), "journal", "--journal", str(journal), "--db", str(dbj)],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "DIARIO PRIMEIRA_INSTALACAO" in r.stdout, r
+    journal.write_text("{}", encoding="utf-8")
+    r = subprocess.run([sys.executable, str(SCRIPT), "journal", "--journal", str(journal), "--db", str(dbj)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and "DIARIO OK" in r.stdout, r
+
+# Caminhos vindos do EnvironmentFile (so as 3 chaves de caminho; segredos ignorados).
+with tempfile.TemporaryDirectory(prefix="rc-envp-") as tmp:
+    envf = Path(tmp, "rc.env")
+    envf.write_text("RC_SECRET_TOKEN=nao-pode-aparecer\nexport RC_DATA_DIR='/srv/rc'\nRC_DB_FILE=/srv/rc/x.db\n# RC_COMMAND_STATE_FILE=/x\n", encoding="utf-8")
+    saved = {k: os.environ.pop(k, None) for k in mod.PATH_KEYS}
+    try:
+        paths = mod.env_paths(envf)
+        assert paths == {"RC_DATA_DIR": "/srv/rc", "RC_DB_FILE": "/srv/rc/x.db"}, paths
+        j, d = mod.default_journal_and_db(envf)
+        assert j.as_posix() == "/srv/rc/command-state.json" and d.as_posix() == "/srv/rc/x.db", (j, d)
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+# O runbook traz a 1a instalacao e a perda do diario.
+rb = " ".join(RUNBOOK.read_text(encoding="utf-8").replace("\\\n", " ").split())
+for needed in ("command-state init --confirm", "--force-after-loss", "bridge_readonly_check.py journal",
+               "PRIMEIRA_INSTALACAO", "PERDA_SUSPEITA", "nunca em upgrade"):
+    assert needed in rb, f"runbook sem: {needed}"
 
 # 4. Parse do ss (portas vindas do inventario, nao de faixas fixas).
 ss_listen = ("LISTEN 0      4096   0.0.0.0:15001   0.0.0.0:*\nLISTEN 0  4096  127.0.0.1:25001  0.0.0.0:*\n"

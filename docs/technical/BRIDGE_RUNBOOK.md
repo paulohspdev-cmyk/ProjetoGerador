@@ -67,6 +67,41 @@ Atencao:
 - O deploy executa o `deploy_release_v2.sh` **ja instalado** na VM. Uma mudanca no proprio script so vale a partir do release seguinte.
 - Uma unit com `LimitNOFILE` novo so vale depois do restart da bridge. Como o release muda a unit, a regra de deploy reinicia a bridge.
 
+## 2A. Diario de pendencias de comando: so na 1a instalacao
+
+O diario (`/var/lib/rc-geradores/command-state.json`, codigo do E01) guarda os comandos sem resultado conhecido.
+
+- **Sem diario, a bridge bloqueia TODOS os comandos.**
+- Ela nunca cria o diario sozinha: uma perda e indistinguivel de uma instalacao nova.
+- A criacao e um ato explicito, feito **somente na 1a instalacao, e nunca em upgrade**. Em upgrade o diario ja existe e e preservado.
+
+1. Classificar, somente leitura:
+
+   ```sh
+   sudo /opt/rc-geradores/backend/.venv/bin/python /opt/rc-geradores/ops/bridge_readonly_check.py journal
+   ```
+
+   | Resultado | Significado | Acao |
+   |---|---|---|
+   | `DIARIO OK` | Diario presente | Nada a fazer. **Nao** rodar `init`. |
+   | `DIARIO PRIMEIRA_INSTALACAO` | Sem diario, sem sentinela, sem registro de init e sem nenhum evento de comando no banco | Passo 2 |
+   | `DIARIO PERDA_SUSPEITA` ou `DIARIO ILEGIVEL` | Ha historico de comando ou marcador, mas o diario sumiu ou esta ilegivel | **Nao** e 1a instalacao. Ir para a secao 5. |
+
+2. So com `PRIMEIRA_INSTALACAO`, numa 1a instalacao autorizada: criar o diario vazio como usuario do servico, com o env de producao, sem expor segredos na linha de comando.
+
+   ```sh
+   sudo systemd-run --quiet --wait --pipe --collect --uid=rcgeradores --gid=rcgeradores \
+     -p EnvironmentFile=/etc/rc-geradores.env -p WorkingDirectory=/opt/rc-geradores/backend \
+     /opt/rc-geradores/backend/.venv/bin/python -m app.bridge command-state init --confirm
+   ```
+
+   - Saida 0: `diario de pendencias inicializado em ...`.
+   - Saida 2: `RECUSADO: ...` (diario ja existe, ou houve atividade de comando recente). **Nao insistir**: ir para a secao 5.
+   - O comando grava, nesta ordem: o registro no `audit_log` (`command_state_journal_initialized`), a sentinela `command-state.json.initialized` e o diario `{}`.
+3. Rodar o `journal` de novo, que deve dar `DIARIO OK`. **Nao testar comando em gerador real.**
+
+**1a instalacao:** depois do deploy, executar a secao 2A (diario de pendencias). Em upgrade, so conferir o `journal`, que deve dar `DIARIO OK`.
+
 ## 3. Verificacao pos-deploy (somente leitura)
 
 Executar logo apos o deploy e de novo apos 15 minutos:
@@ -82,7 +117,7 @@ O `check` compara com o **release esperado**. Apos um rollback, passe o SHA ante
 |---|---|---|
 | 1 | `deployed-commit` | Comeca com o SHA esperado |
 | 2 | `systemctl show` | `active/running` |
-| 3 | `Restart`, `LimitNOFILE` e `Before=scadacomm6` carregados | Iguais aos da unit do release instalado |
+| 3 | `Restart`, `LimitNOFILE`, `Type`, `NotifyAccess` e `Before=scadacomm6` carregados | Iguais aos da unit do release instalado (`Type=notify`: a partida so conclui com READY) |
 | 4 | `/proc/<PID>/limits` | Soft NOFILE efetivo igual ao da unit |
 | 5 | `/proc/<PID>/fd` | No maximo 75% do soft limit |
 | 6 | Portas reverse do inventario (SQLite `mode=ro`) | 150xx e 250xx (+`RC_RAPID_LOCAL_OFFSET`) em `ss -Hlnt` |
@@ -221,10 +256,47 @@ sudo systemctl restart rc-geradores-bridge
 - RCG-06: `/var/backups/rcg06-deploy2-20261210T153345Z` (conferido intacto em FAB-0086).
 - RCG-07: bundle de `c8bd070` em `56-BACKUP-E-RECUPERACAO/RCG07-PONTO-RECUPERACAO` (FAB-0084).
 
-## 5. Nao fazer
+## 5. Incidente: diario de pendencias perdido ou ilegivel
+
+**Sintoma:** todos os comandos sao recusados com `diario de pendencias ausente`, `ilegivel`, `corrompido` ou `fora do schema`. Ou o `journal` (secao 2A) da `PERDA_SUSPEITA` ou `ILEGIVEL`.
+
+Isso e falha fechada e intencional: a bridge nao sabe se algum comando ficou sem resultado.
+
+1. **Nao inicializar de imediato.** Nao enviar comandos. A leitura continua normal.
+2. **Preservar evidencias** em `/var/lib/rc-geradores/backups/diario-AAAAMMDD-HHMMSS/`:
+   - copia do diario (se existir, mesmo ilegivel) e da sentinela;
+   - `journalctl -u rc-geradores-bridge --since '-7 days'`;
+   - saida do `bridge_readonly_check.py journal`.
+3. **Investigar a causa:** restauracao de banco ou disco, remocao manual, disco cheio ou falha de escrita.
+   - Se houver backup integro e recente do diario, restaura-lo e a opcao preferida. Restaurar e escrita: exige autorizacao.
+4. **Conferir o estado real de cada gerador** com evento de comando no periodo:
+   - o `journal` mostra a contagem; listar pelo `audit_log`/`events`, somente leitura;
+   - conferir pelo painel ou em campo, por quem tem autorizacao;
+   - nenhum comando pendente pode ficar sem estado conhecido.
+5. **Autorizacao:** M01, com registro do diretor. Executar so depois dela.
+6. Se o diario existir mas estiver ilegivel: move-lo para a pasta de evidencias. O `init` recusa diario existente.
+7. Inicializar com justificativa (>= 10 caracteres), que fica no `audit_log`:
+
+   ```sh
+   sudo systemd-run --quiet --wait --pipe --collect --uid=rcgeradores --gid=rcgeradores \
+     -p EnvironmentFile=/etc/rc-geradores.env -p WorkingDirectory=/opt/rc-geradores/backend \
+     /opt/rc-geradores/backend/.venv/bin/python -m app.bridge command-state init --confirm \
+     --force-after-loss "INC-AAAAMMDD: diario perdido em <causa>; estado de <geradores> conferido por <quem> em <data>"
+   ```
+
+8. Verificar: o `journal` da `DIARIO OK`, e o log da bridge deixa de recusar comandos por diario. **Nao testar comando em gerador real.**
+9. Registrar no relatorio: causa, evidencias, geradores conferidos, autorizacao e a justificativa usada.
+
+**Nunca:**
+- usar `--force-after-loss` para "destravar" sem os passos 2-5;
+- apagar a sentinela ou o registro de init;
+- editar o diario a mao sem autorizacao.
+
+## 6. Nao fazer
 
 - `systemctl restart scadacomm6` para "ajudar" a reconexao: ele reconecta sozinho em 2 s.
 - Editar o SQLite, o BaseDAT ou o XML do Rapid a mao.
 - `kill -9` na bridge: use `systemctl restart`. O `TimeoutStopSec=30` ja limita a parada.
 - Repetir restart da bridge em sequencia: cada um derruba todos os modems.
 - Testar comando em gerador para "provar" o deploy.
+- Rodar `command-state init` em upgrade, ou para destravar comandos sem o procedimento da secao 5.
