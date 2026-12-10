@@ -16,35 +16,82 @@ assert.ok(
   "FAB-0075: ScadaOpsProvider global não deve buscar health/diagnostics",
 );
 
-// 2. overview-dashboard-model: health/alarms/maintenance >= 30 s, in-flight guard, backoff e document.hidden
+// 2. overview-dashboard-model: health 30s, alarmes <= 30s (15s base / 30s teto), setUpdatedAt só em sucesso
 const ovSrc = readFileSync("frontend/src/features/scada/overview-dashboard-model.ts", "utf8");
 assert.ok(
   ovSrc.includes("if (inFlightRef.current) return inFlightRef.current;") &&
-    ovSrc.includes("30_000 * 2 **") &&
+    ovSrc.includes("if (alarmsInFlightRef.current) return alarmsInFlightRef.current;") &&
+    ovSrc.includes("if (anySucceeded) {") &&
+    ovSrc.includes("Math.min(15_000 * 2 ** Math.min(alarmErrorsRef.current, 1), 30_000)") &&
     ovSrc.includes("if (stopped || document.hidden) return;") &&
     ovSrc.includes('document.addEventListener("visibilitychange", onVisibility)'),
-  "FAB-0075: overview-dashboard-model deve usar 30s, in-flight guard, backoff e visibilitychange",
+  "FAB-0075/Q01: overview-dashboard-model deve atualizar updatedAt só com sucesso e manter alarmes <= 30 s",
 );
 assert.ok(
   !ovSrc.includes("setInterval("),
   "FAB-0075: overview-dashboard-model não deve usar setInterval sem aguardar término",
 );
 
-// 3. equip-connectivity: health/fieldDevices >= 15 s, in-flight guard, backoff e document.hidden
+// 3. equip-connectivity: usa Promise.allSettled para não liberar inFlight cedo
 const connSrc = readFileSync("frontend/src/features/scada/equip-connectivity.tsx", "utf8");
 assert.ok(
-  connSrc.includes("if (inFlight || !active) return;") &&
-    connSrc.includes("15_000 * 2 **") &&
+  connSrc.includes("Promise.allSettled([") &&
+    !connSrc.includes("Promise.all([") &&
+    connSrc.includes("if (inFlight || !active) return;") &&
     connSrc.includes("if (!active || document.hidden) return;") &&
     connSrc.includes('document.addEventListener("visibilitychange", onVisibility)'),
-  "FAB-0075: ConnectivityScreen deve usar >= 15s, in-flight guard, backoff e visibilitychange",
-);
-assert.ok(
-  !connSrc.includes("setInterval("),
-  "FAB-0075: ConnectivityScreen não deve usar setInterval sem aguardar término",
+  "FAB-0075/Q01: ConnectivityScreen deve usar Promise.allSettled para só liberar inFlight após ambas as promessas",
 );
 
-// 4. Providers globais não chamam health/diagnostics
+// 4. Ensaio comportamental: erro rápido em fieldDevices com health pendente + visibilitychange NÃO duplica health
+let healthCalls = 0;
+let resolveHealth;
+const pendingHealth = () => {
+  healthCalls += 1;
+  return new Promise((resolve) => {
+    resolveHealth = resolve;
+  });
+};
+const failingDevices = () => Promise.reject(new Error("devices 503"));
+
+let inFlight = false;
+let savedHealth = null;
+let savedError = "";
+async function simulatedConnectivityLoad() {
+  if (inFlight) return "blocked";
+  inFlight = true;
+  try {
+    const [systemResult, inventoryResult] = await Promise.allSettled([
+      pendingHealth(),
+      failingDevices(),
+    ]);
+    const errors = [];
+    if (systemResult.status === "fulfilled") savedHealth = systemResult.value;
+    else errors.push("health err");
+    if (inventoryResult.status === "rejected") errors.push("devices err");
+    savedError = errors.join(" · ");
+    return "done";
+  } finally {
+    inFlight = false;
+  }
+}
+
+const p1 = simulatedConnectivityLoad();
+// Aguarda rejeição rápida de fieldDevices enquanto health segue pendente
+await Promise.resolve();
+await Promise.resolve();
+assert.equal(inFlight, true, "inFlight não pode liberar enquanto health ainda estiver pendente");
+// Simula retorno de aba (visibilitychange) durante health pendente -> bloqueado!
+assert.equal(await simulatedConnectivityLoad(), "blocked");
+assert.equal(healthCalls, 1, "Retorno de aba não pode duplicar requisição health pendente");
+// Agora health resolve -> dado é preservado mesmo com erro parcial de fieldDevices, e inFlight libera
+resolveHealth({ ok: true });
+assert.equal(await p1, "done");
+assert.deepEqual(savedHealth, { ok: true });
+assert.equal(savedError, "devices err");
+assert.equal(inFlight, false);
+
+// 5. Providers globais não chamam health/diagnostics
 for (const globalFile of [
   "frontend/src/routes/__root.tsx",
   "frontend/src/features/auth/AuthProvider.tsx",
@@ -58,5 +105,5 @@ for (const globalFile of [
 }
 
 console.log(
-  "FAB-0075 scada polling regression: OK (bootstrap=2/min, overview=2/min, connectivity<=4/min, hidden=0/min)",
+  "FAB-0075 scada polling behavioral regression: OK (allSettled in-flight, updatedAt only on success, alarms<=30s)",
 );

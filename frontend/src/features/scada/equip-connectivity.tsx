@@ -82,20 +82,30 @@ export function ConnectivityScreen() {
       if (inFlight || !active) return;
       inFlight = true;
       try {
-        const [system, inventory] = await Promise.all([
+        const [systemResult, inventoryResult] = await Promise.allSettled([
           rcApi.system.health(),
           rcApi.fieldDevices.list(),
         ]);
-        if (active) {
-          consecutiveErrors = 0;
-          setHealth(system as ProductDiagnostics);
-          setDevices(inventory);
-          setError("");
+        if (!active) return;
+
+        const errors: string[] = [];
+        if (systemResult.status === "fulfilled") {
+          setHealth(systemResult.value as ProductDiagnostics);
+        } else {
+          errors.push(errText(systemResult.reason));
         }
-      } catch (loadError) {
-        if (active) {
+        if (inventoryResult.status === "fulfilled") {
+          setDevices(inventoryResult.value);
+        } else {
+          errors.push(errText(inventoryResult.reason));
+        }
+
+        if (errors.length === 0) {
+          consecutiveErrors = 0;
+          setError("");
+        } else {
           consecutiveErrors += 1;
-          setError(errText(loadError));
+          setError(errors.join(" · "));
         }
       } finally {
         inFlight = false;
