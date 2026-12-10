@@ -304,6 +304,45 @@ async def verify_63999_wrap_never_reuses_unresolved_address() -> None:
         await server.wait_closed()
 
 
+def verify_wire_map_eviction_preserves_unresolved_epoch() -> None:
+    """Regressão Q01 R12: com o mapa cheio e A antigo pendente, evicção só remove chaves RESOLVIDAS,
+    NUNCA sobrescreve nem reinsere A com a época nova de B; sem chave resolvida, recusa explicitamente.
+    """
+    from .protocol import FC_READ_INPUT, build_read_response_pdu, oracle_registers, verify_oracle_response
+
+    bus = ModbusBusSimulator(15995, [1], framing="modbus_tcp", base_latency_ms=0.0)
+    bus._max_wire_entries = 4
+
+    # A (addr 1000, epoch 101) fica NÃO resolvida
+    bus.bind_wire_request(1, FC_READ_INPUT, 1000, 2, 101)
+    # Preenche os outros 3 slots com chaves resolvidas
+    for idx, ep in enumerate((102, 103, 104), start=1):
+        bus.bind_wire_request(1, FC_READ_INPUT, 1000 + idx, 2, ep)
+        bus.mark_wire_request_resolved(1, FC_READ_INPUT, 1000 + idx, 2)
+
+    # Inserir B (addr 1004, epoch 202) dispara evicção: deve evictar 1001 (resolvida) e preservar A=101!
+    bus.bind_wire_request(1, FC_READ_INPUT, 1004, 2, 202)
+    ep_a_after = bus._epoch_for_wire_request(1, FC_READ_INPUT, 1000, 2)
+    assert ep_a_after == 101, f"A foi sobrescrita pela época de B! esperado=101 obtido={ep_a_after}"
+    assert bus._epoch_for_wire_request(1, FC_READ_INPUT, 1004, 2) == 202
+
+    # PDU de A (count=2) NUNCA pode ser aceita como B (expected_epoch=202)
+    pdu_a = build_read_response_pdu(
+        FC_READ_INPUT, oracle_registers(15995, 1, 1000, 2, FC_READ_INPUT, epoch=ep_a_after)
+    )
+    ok_ab, det_ab, _ = verify_oracle_response(15995, 1, 1004, 2, FC_READ_INPUT, pdu_a, expected_epoch=202)
+    assert not ok_ab and "STALE/DELAYED EPOCH" in det_ab, (ok_ab, det_ab)
+
+    # Mapa 100% cheio apenas com chaves NÃO resolvidas -> deve recusar explicitamente
+    bus.bind_wire_request(1, FC_READ_INPUT, 1005, 2, 203)  # evicta 1002
+    bus.bind_wire_request(1, FC_READ_INPUT, 1006, 2, 204)  # evicta 1003; agora 1000, 1004, 1005, 1006 todas pendentes!
+    try:
+        bus.bind_wire_request(1, FC_READ_INPUT, 1007, 2, 205)
+        raise AssertionError("mapa cheio apenas com chaves pendentes deveria recusar")
+    except RuntimeError as exc:
+        assert "WIRE_MAP_EXHAUSTED_UNRESOLVED" in str(exc), str(exc)
+
+
 async def _run(args: argparse.Namespace) -> tuple[int, dict]:
     if args.mode == "compare":
         if not args.baseline or not args.candidate:
@@ -369,6 +408,7 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
 
     # self-test: contrato 32-bit + Q01 R7 + Q01 R9 + Q01 R10 + Q01 R11 (wrap 63.999 + esgotamento + fronteira TCP)
     verify_oracle_epoch_contract()
+    verify_wire_map_eviction_preserves_unresolved_epoch()
     await verify_stale_a_in_b_envelope_detected()
     await verify_stale_a_after_0x0b_in_b_envelope_detected()
     await verify_dropped_a_after_0x0b_allows_b_and_c_clean()

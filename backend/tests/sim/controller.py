@@ -89,15 +89,19 @@ class ModbusBusSimulator:
             raise RuntimeError(
                 f"WIRE_KEY_STILL_UNRESOLVED: endereco {address} (unit={unit}, fc={fc}) ainda nao resolvido"
             )
+        # Se o mapa atingiu o limite e a nova chave não está presente, evicta APENAS uma chave já RESOLVIDA.
+        # Nunca remove, sobrescreve nem reinsere chave em _unresolved_keys!
+        if key not in self._wire_epoch_map and len(self._wire_epoch_map) >= self._max_wire_entries:
+            evict_key = next((k for k in self._wire_epoch_map if k not in self._unresolved_keys), None)
+            if evict_key is None:
+                raise RuntimeError(
+                    f"WIRE_MAP_EXHAUSTED_UNRESOLVED: mapa cheio ({self._max_wire_entries}) "
+                    "apenas com chaves pendentes/expiradas"
+                )
+            del self._wire_epoch_map[evict_key]
         self._wire_epoch_map[key] = int(epoch)
         self._wire_epoch_map.move_to_end(key)
         self._unresolved_keys.add(key)
-        while len(self._wire_epoch_map) > self._max_wire_entries:
-            oldest_key, _ = self._wire_epoch_map.popitem(last=False)
-            if oldest_key in self._unresolved_keys:
-                # Mantém chaves não resolvidas protegidas no mapa até uma fronteira TCP
-                self._wire_epoch_map[oldest_key] = int(epoch)
-                break
 
     def mark_wire_request_resolved(self, unit: int, fc: int, address: int, count: int) -> None:
         """Libera um endereço após o cliente receber resposta válida ou resposta tardia daquele pedido."""
