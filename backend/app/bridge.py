@@ -182,11 +182,33 @@ def _command_state_marker() -> Path:
     return COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".initialized")
 
 
+_journal_db_marker_confirmed = False
+
+
 def _journal_initialized_in_db() -> bool:
+    """Registro de inicialização no audit_log (append-only; confirmado uma vez, fica em cache)."""
+    global _journal_db_marker_confirmed
+    if _journal_db_marker_confirmed:
+        return True
     with db.connect() as conn:
-        return conn.execute(
+        found = conn.execute(
             "SELECT 1 FROM audit_log WHERE action=? LIMIT 1", (COMMAND_STATE_INIT_AUDIT_ACTION,)
         ).fetchone() is not None
+    _journal_db_marker_confirmed = found
+    return found
+
+
+def _write_journal_markers(*, db_marker: bool, file_marker: bool, reason: str) -> None:
+    """Grava os marcadores que faltam (banco primeiro, depois sentinela). Falha propaga."""
+    global _journal_db_marker_confirmed
+    if not db_marker:
+        db.add_audit("bridge", COMMAND_STATE_INIT_AUDIT_ACTION, "bridge", str(COMMAND_STATE_FILE), reason)
+        _journal_db_marker_confirmed = True
+    if not file_marker:
+        COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _command_state_marker().write_text(
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), encoding="utf-8"
+        )
 
 
 def _valid_command_entry(key, value) -> bool:
@@ -220,14 +242,10 @@ def _valid_command_entry(key, value) -> bool:
 
 
 def _initialize_command_journal() -> None:
-    """Só na 1ª instalação: marcadores (banco + sentinela) e diário vazio. Qualquer falha bloqueia."""
-    db.add_audit(
-        "bridge", COMMAND_STATE_INIT_AUDIT_ACTION, "bridge", str(COMMAND_STATE_FILE),
-        "diário de pendências de comando criado (1ª instalação)",
-    )
-    COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _command_state_marker().write_text(
-        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), encoding="utf-8"
+    """Só na 1ª instalação confirmada: marcadores (banco + sentinela) e depois o diário vazio."""
+    _write_journal_markers(
+        db_marker=False, file_marker=False,
+        reason="diário de pendências de comando criado (1ª instalação)",
     )
     tmp = COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".tmp")
     tmp.write_text("{}", encoding="utf-8")
@@ -239,7 +257,8 @@ def _load_command_outcomes() -> dict[str, dict]:
     """Relê o diário de pendências (fonte da verdade) a cada consulta. Falha FECHADA.
 
     - diário presente: JSON + schema/enum estritos; qualquer desvio = CommandStateUnreadable;
-    - diário ausente sem nenhum marcador (banco e sentinela): 1ª instalação -> cria vazio;
+      válido sem marcadores (upgrade) = adotado, marcadores gravados antes de liberar;
+    - diário ausente sem nenhum marcador e banco confirmando 1ª instalação: cria vazio;
     - diário ausente com marcador presente: PERDA (revisão Q01 13) -> CommandStateUnreadable;
     - marcador no banco não consultável: CommandStateUnreadable.
     Em qualquer CommandStateUnreadable TODOS os comandos ficam bloqueados, com alerta, e o
@@ -288,6 +307,22 @@ def _load_command_outcomes() -> dict[str, dict]:
                 f"estado de comandos fora do schema/enum ({COMMAND_STATE_FILE}); todos os "
                 "comandos bloqueados até intervenção"
             )
+        # Revisão Q01 14 (upgrade): diário válido sem marcadores é ADOTADO; os marcadores que
+        # faltam são gravados ANTES de o controle ser liberado. Falha ao gravar = bloqueio.
+        try:
+            file_marker = _command_state_marker().exists()
+            db_marker = _journal_initialized_in_db()
+            if not (file_marker and db_marker):
+                _write_journal_markers(
+                    db_marker=db_marker, file_marker=file_marker,
+                    reason=f"diário de pendências existente adotado ({len(data)} pendência(s))",
+                )
+                log(f"diário de pendências adotado com {len(data)} pendência(s); marcadores gravados")
+        except Exception as exc:
+            raise CommandStateUnreadable(
+                f"marcadores do diário de pendências não puderam ser confirmados/gravados ({exc}); "
+                "todos os comandos bloqueados até intervenção"
+            ) from exc
     _command_outcomes.clear()
     _command_outcomes.update(data)
     return _command_outcomes

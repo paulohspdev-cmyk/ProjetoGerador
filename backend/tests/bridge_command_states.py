@@ -456,6 +456,7 @@ r = call()  # sentinela sumiu também, mas o registro no banco continua: ainda �
 assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
 with db.connect() as conn:
     conn.execute("DELETE FROM audit_log WHERE action=?", (bridge.COMMAND_STATE_INIT_AUDIT_ACTION,))
+bridge._journal_db_marker_confirmed = False  # processo novo (o cache do marcador some)
 bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
 r = call()  # nenhum marcador: 1ª instalação legítima -> diário vazio + marcadores
 assert r["state"] == "confirmed" and calls == ["start"], r
@@ -463,4 +464,52 @@ assert json.loads(real_file.read_text(encoding="utf-8")) == {} and marker.exists
 assert bridge._journal_initialized_in_db()
 print("Diário desaparecido com marcador (sentinela ou banco) = perda, todos bloqueados; só sem "
       "nenhum marcador cria diário vazio: OK")
+
+# 19) Revisão Q01 14 — cenário EXATO de upgrade: diário válido com pendência, de uma versão sem
+# marcadores. A 1ª chamada ADOTA o diário (marcadores gravados antes de liberar) e bloqueia pela
+# pendência; removido só o diário, a próxima chamada é PERDA (não inicializa vazio nem escreve).
+def wipe_markers():
+    with db.connect() as conn:
+        conn.execute("DELETE FROM audit_log WHERE action=?", (bridge.COMMAND_STATE_INIT_AUDIT_ACTION,))
+    bridge._command_state_marker().unlink(missing_ok=True)
+    bridge._journal_db_marker_confirmed = False
+
+
+wipe_markers()
+pending_entry = {"state": "indeterminate", "action": "start", "at": int(time.time()),
+                 "identity": bridge.command_identity("ig200_privileged", IG200, 15001, 1)}
+real_file.write_text(json.dumps({IG200["id"]: pending_entry}), encoding="utf-8")
+calls.clear()
+r = call()
+assert r["resendBlocked"] is True and "terminou indeterminate" in r["error"] and calls == [], r
+assert bridge._command_state_marker().exists()
+bridge._journal_db_marker_confirmed = False
+assert bridge._journal_initialized_in_db()
+real_file.unlink()
+r = call()
+assert r["resendBlocked"] is True and "DESAPARECEU" in r["error"] and calls == [], r
+assert not real_file.exists()
+print("Upgrade: diário válido sem marcadores adotado (marcadores gravados antes de liberar); "
+      "removido o diário depois disso = perda, sem inicializar vazio: OK")
+
+# 20) Adoção que não consegue gravar o marcador no banco: bloqueio, diário intacto.
+wipe_markers()
+real_file.write_text("{}", encoding="utf-8")
+real_add_audit = bridge.db.add_audit
+
+
+def audit_down(*args, **kwargs):
+    raise RuntimeError("database is locked")
+
+
+bridge.db.add_audit = audit_down
+r = call()
+bridge.db.add_audit = real_add_audit
+assert r["resendBlocked"] is True and "marcadores" in r["error"] and calls == [], r
+assert real_file.read_text(encoding="utf-8") == "{}" and not bridge._command_state_marker().exists()
+r = call()  # banco de volta: adota e libera
+assert r["state"] == "confirmed" and calls == ["start"], r
+assert bridge._command_state_marker().exists() and bridge._journal_initialized_in_db()
+print("Adoção sem conseguir gravar marcador no banco: bloqueio; com o banco de volta, adota e "
+      "libera: OK")
 print("RC Geradores estados explícitos do comando na bridge (FAB-0089 B3/N08): OK")
