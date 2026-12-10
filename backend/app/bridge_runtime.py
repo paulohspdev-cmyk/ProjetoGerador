@@ -1583,6 +1583,9 @@ def _status_generators(enabled: list[dict]) -> dict[int, list[dict]]:
             "remoteFraming": None,
         }
         try:
+            if not 1 <= port <= 65535:
+                entry["configuredListenPort"] = str(generator.get("listen_port"))
+                raise ValueError(f"listen_port inválido: {generator.get('listen_port')!r}")
             entry["unit"] = int(generator.get("modbus_unit") or 1)
             entry["remoteFraming"] = _remote_framing_for_generator(generator)
         except Exception as exc:
@@ -1590,6 +1593,15 @@ def _status_generators(enabled: list[dict]) -> dict[int, list[dict]]:
             status_stats["generatorErrors"] = status_stats.get("generatorErrors", 0) + 1
         by_port.setdefault(port, []).append(entry)
     return by_port
+
+
+def _admission_status(port: int, item) -> dict:
+    try:
+        return item.snapshot()
+    except Exception as exc:
+        # Q01 rev.38: snapshot quebrado de UMA porta de admissão não derruba o status inteiro.
+        status_stats["portErrors"] = status_stats.get("portErrors", 0) + 1
+        return {"port": port, "statusError": f"{type(exc).__name__}: {exc}"}
 
 
 def _port_status(port: int, item, by_port: dict[int, list[dict]]) -> dict:
@@ -1653,7 +1665,7 @@ def _status_payload(by_port: dict[int, list[dict]]) -> dict:
             "ig4ProdAllowlist": sorted(ig4_prod.allowlist()),
         },
         "admissionPorts": [
-            item.snapshot() for _, item in sorted(admission_ports.items())
+            _admission_status(port, item) for port, item in sorted(admission_ports.items())
         ],
         "ports": [_port_status(port, item, by_port) for port, item in sorted(bridge.bridges.items())],
         # L02: gerador sem listener (pack inválido, framing misto, allowlist) continua visível.
@@ -1885,18 +1897,15 @@ _last_status_generators: dict[int, list[dict]] = {}
 
 def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict]]]:
     """Banco, bindings e packs — roda numa thread (Setor 4.4: nada disso no event loop)."""
-    enabled = [
-        g
-        for g in db.list_generators()
-        if g.get("enabled")
-        and g.get("transport") == "reverse_tcp"
-        and 1 <= _listen_port(g) <= 65535
-    ]
+    reverse = [g for g in db.list_generators() if g.get("enabled") and g.get("transport") == "reverse_tcp"]
+    enabled = [g for g in reverse if 1 <= _listen_port(g) <= 65535]
+    # Q01 rev.38: gerador com listen_port inválido fica fora do plano, mas NÃO some do status.
+    invalid_port = [g for g in reverse if not 1 <= _listen_port(g) <= 65535]
 
     by_port: dict[int, list[dict]] = {}
     for generator in enabled:
         by_port.setdefault(int(generator["listen_port"]), []).append(generator)
-    status_generators = _status_generators(enabled)
+    status_generators = _status_generators(enabled + invalid_port)
 
     wanted: dict[int, str] = {}
     for port, generators in sorted(by_port.items()):

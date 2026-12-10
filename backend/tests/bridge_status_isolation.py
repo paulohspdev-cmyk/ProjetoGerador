@@ -71,6 +71,10 @@ async def main():
     bad = [g for g in st["unlistenedGenerators"] if g["generatorId"] == "g3"]
     assert bad and "framing-inexistente" in bad[0]["statusError"], st["unlistenedGenerators"]
     assert st["statusPublisher"]["generatorErrors"] >= 1
+    # Q01 rev.38 (1): listen_port inválido NÃO some do status: aparece com o motivo.
+    torto = [g for g in st["unlistenedGenerators"] if g["generatorId"] == "g4"]
+    assert torto and "listen_port inválido" in torto[0]["statusError"], st["unlistenedGenerators"]
+    assert torto[0]["configuredListenPort"] == "abc", torto
     print("Pack inválido + listen_port torto: status publicado, portas boas ativas, gerador ruim "
           "visível com statusError: OK")
 
@@ -89,6 +93,28 @@ async def main():
     assert st["statusPublisher"]["portErrors"] >= 1
     bridge.bridges[17312].snapshot = real_snapshot
     print("Snapshot de uma porta lançando: só ela marcada, a outra completa: OK")
+
+    # Q01 rev.38 (2): snapshot quebrado de UMA porta de admissão também fica isolado.
+    class AdmissionOk:
+        def snapshot(self):
+            return {"port": 17321, "waiting": 0}
+
+    class AdmissionBroken:
+        def snapshot(self):
+            raise RuntimeError("admissão quebrada")
+
+    rt.admission_ports[17321] = AdmissionOk()
+    rt.admission_ports[17322] = AdmissionBroken()
+    errors_before = rt.status_stats["errors"]
+    await rt.publish_status(rt._last_status_generators)
+    rt.admission_ports.pop(17321)
+    rt.admission_ports.pop(17322)
+    assert rt.status_stats["errors"] == errors_before, rt.status_stats["lastError"]
+    st = read_status()
+    adm = {a["port"]: a for a in st["admissionPorts"]}
+    assert adm[17321] == {"port": 17321, "waiting": 0} and "admissão quebrada" in adm[17322]["statusError"], adm
+    assert {17311, 17312} <= {p["remotePort"] for p in st["ports"]}
+    print("Snapshot de uma porta de admissão lançando: só ela marcada, status publicado: OK")
 
     # (3) reconciliação inteira falhando: o status não congela.
     bridge.RECONCILE_SECONDS = 0.2
