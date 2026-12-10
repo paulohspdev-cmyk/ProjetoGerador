@@ -856,6 +856,26 @@ class BridgePort:
         self.connection_count = 0
         self.timeouts = 0
         self.errors = 0
+        # RCG-07 N03: bytes não solicitados (heartbeat/registro do modem) entre transações.
+        self.unsolicited_bytes = 0
+        self.unsolicited_events = 0
+        self.framing_losses = 0
+
+    async def _discard_unsolicited(self, reader) -> None:
+        """Descarta, sem derrubar a sessão, o que chegou antes do envio (nada foi pedido)."""
+        pending = len(getattr(reader, "_buffer", b"") or b"")
+        if not pending:
+            return
+        data = await reader.read(pending)  # já está no buffer: não bloqueia
+        if not data:
+            return
+        self.unsolicited_bytes += len(data)
+        self.unsolicited_events += 1
+        if self.unsolicited_events == 1 or self.unsolicited_events % 100 == 0:
+            log(
+                f"porta {self.remote_port}: {len(data)} bytes não solicitados descartados antes do "
+                f"envio (total {self.unsolicited_events} ocorrências / {self.unsolicited_bytes} bytes)"
+            )
 
     def alloc_tid(self):
         tid = self.next_tid
@@ -888,6 +908,9 @@ class BridgePort:
             "reconnections": max(0, self.connection_count - 1),
             "timeouts": self.timeouts,
             "errors": self.errors,
+            "unsolicitedBytes": self.unsolicited_bytes,
+            "unsolicitedEvents": self.unsolicited_events,
+            "framingLosses": self.framing_losses,
         }
 
     async def start(self):
@@ -1008,6 +1031,9 @@ class BridgePort:
             self.last_rx_at = int(time.time())
             tid, proto, length, unit = struct.unpack(">HHHB", header)
             if proto != 0 or length < 2 or length > 254:
+                # Bytes de formato desconhecido no meio da transação: enquadramento perdido;
+                # só esta sessão é invalidada (o chamador a encerra).
+                self.framing_losses += 1
                 raise ValueError(f"MBAP remoto inválido: tid={tid} proto={proto} length={length} unit={unit}")
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -1039,6 +1065,8 @@ class BridgePort:
         remote_tid = self.alloc_tid()
         frame = mbap(remote_tid, unit, pdu)
         try:
+            await self._discard_unsolicited(reader)
+            self._require_session(reader, writer, generation)
             writer.write(frame)
             await writer.drain()
             self.bytes_tx += len(frame)

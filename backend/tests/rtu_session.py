@@ -395,3 +395,12 @@ _n5 = _b1_subprocess.run(
 )
 assert _n5.returncode == 0, _n5.stdout
 print("Reconexão MBAP: 1º dado em <= 2 s (RCG-07 N05/L01): OK")
+
+# RCG-07 N03: bytes não solicitados no MBAP (processo separado).
+_n3 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "mbap_unsolicited_bytes.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _n3.returncode == 0, _n3.stdout
+print("Bytes não solicitados no MBAP descartados com contador (RCG-07 N03): OK")
