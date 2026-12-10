@@ -589,8 +589,21 @@ def delete_escalation_policy(item_id: str, actor: str) -> bool:
 
 
 def process_escalations(generators: list[dict]) -> int:
+    """Legado: atualiza alarmes SEM barreira de geração e escala. Produção usa o worker de
+    alarmes da API (refresh com ``writer_generation``) seguido de ``escalate_active_alarms``."""
     init_industrial_db()
     refresh_observed_alarms(generators)
+    return escalate_active_alarms()
+
+
+def escalate_active_alarms() -> int:
+    """Escala os alarmes ativos JÁ gravados, sem escrever em ``alarms`` (Q01 R5 FAB-0071).
+
+    Só lê alarmes e grava ``escalation_runs``/notificações; toda escrita de alarmes fica com
+    ``refresh_observed_alarms(writer_generation=...)`` (barreira do PR #300). Chamado pelo
+    worker de alarmes depois de um COMMIT guardado.
+    """
+    init_industrial_db()
     alarms = [item for item in list_alarms(True) if not item.get("acked_at")]
     policies = [item for item in list_escalation_policies() if item.get("enabled")]
     now = _now()
