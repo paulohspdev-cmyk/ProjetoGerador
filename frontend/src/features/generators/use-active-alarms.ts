@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { useAuth } from "@/features/auth/AuthProvider";
 import { industrialApi, type IndustrialAlarm } from "@/lib/industrial-api";
 
 export type ActiveAlarmsSnapshot = {
@@ -9,6 +10,8 @@ export type ActiveAlarmsSnapshot = {
 
 let cachedAlarms: IndustrialAlarm[] | null = null;
 let cachedError: string | null = null;
+let cacheGeneration = 0;
+let activeSessionUserId: string | null = null;
 let inflight: Promise<ActiveAlarmsSnapshot> | null = null;
 let sharedTimer: number | null = null;
 let sharedIntervalMs = 15000;
@@ -25,18 +28,27 @@ function notifyAll() {
 }
 
 export function resetActiveAlarmsCache() {
+  cacheGeneration += 1;
   cachedAlarms = null;
   cachedError = null;
   inflight = null;
   notifyAll();
 }
 
-async function loadActiveAlarms(force = false): Promise<ActiveAlarmsSnapshot> {
+export function syncActiveAlarmsSession(userId: string | null) {
+  if (userId === activeSessionUserId) return;
+  activeSessionUserId = userId;
+  resetActiveAlarmsCache();
+}
+
+export async function loadActiveAlarms(force = false): Promise<ActiveAlarmsSnapshot> {
   if (!force && cachedAlarms !== null && cachedError === null) return currentSnapshot();
   if (!inflight) {
-    inflight = industrialApi.alarms
+    const gen = cacheGeneration;
+    const req = industrialApi.alarms
       .list(true)
       .then((rows) => {
+        if (gen !== cacheGeneration) return currentSnapshot();
         cachedAlarms = rows.filter((row) => row.active);
         cachedError = null;
         const snap = currentSnapshot();
@@ -44,6 +56,7 @@ async function loadActiveAlarms(force = false): Promise<ActiveAlarmsSnapshot> {
         return snap;
       })
       .catch((err) => {
+        if (gen !== cacheGeneration) return currentSnapshot();
         cachedError =
           err instanceof Error ? err.message : "Falha ao consultar alarmes industriais ativos.";
         const snap = currentSnapshot();
@@ -51,13 +64,15 @@ async function loadActiveAlarms(force = false): Promise<ActiveAlarmsSnapshot> {
         return snap;
       })
       .finally(() => {
-        inflight = null;
+        if (inflight === req) inflight = null;
       });
+    inflight = req;
   }
   return inflight;
 }
 
 function onUnauthorized() {
+  activeSessionUserId = null;
   resetActiveAlarmsCache();
 }
 
@@ -98,11 +113,18 @@ function stopSharedPollingIfIdle() {
     }
     listenersAttached = false;
   }
+  resetActiveAlarmsCache();
 }
 
 /** Shared active industrial alarms state (single timer and single fetch across all mounted cards). */
 export function useActiveIndustrialAlarmsState(pollMs = 15000): ActiveAlarmsSnapshot {
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
   const [snapshot, setSnapshot] = useState<ActiveAlarmsSnapshot>(currentSnapshot);
+
+  useEffect(() => {
+    syncActiveAlarmsSession(userId);
+  }, [userId]);
 
   useEffect(() => {
     let alive = true;
@@ -110,15 +132,18 @@ export function useActiveIndustrialAlarmsState(pollMs = 15000): ActiveAlarmsSnap
       if (alive) setSnapshot(next);
     };
     listeners.add(onUpdate);
-    startSharedPolling(pollMs);
-    void loadActiveAlarms();
+    if (userId) {
+      syncActiveAlarmsSession(userId);
+      startSharedPolling(pollMs);
+      void loadActiveAlarms();
+    }
 
     return () => {
       alive = false;
       listeners.delete(onUpdate);
       stopSharedPollingIfIdle();
     };
-  }, [pollMs]);
+  }, [pollMs, userId]);
 
   return snapshot;
 }
