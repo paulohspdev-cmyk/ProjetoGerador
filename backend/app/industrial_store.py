@@ -172,13 +172,32 @@ def _current_metric_keys(generator: dict | None) -> set[str]:
     return set(metrics)
 
 
-def refresh_observed_alarms(generators: list[dict]) -> int:
+class AlarmCommitRejected(RuntimeError):
+    """commit_guard recusou a gravação: a transação foi revertida."""
+
+
+def refresh_observed_alarms(
+    generators: list[dict],
+    *,
+    preserve_generator_ids=(),
+    commit_guard=None,
+) -> int:
     """Persiste somente condições que a API/Rapid consegue comprovar.
 
     Alarmes nativos detalhados entram pela mesma estrutura somente quando um
     Controller Pack homologar seus códigos ou bitfields.
+
+    RCG-06 FAB-0071:
+    - ``preserve_generator_ids``: geradores sem observação comprovada neste ciclo (ex.:
+      telemetria pendente). Não geram alarme novo e seus alarmes ativos NÃO são limpos; os
+      demais geradores são aplicados normalmente.
+    - ``commit_guard``: chamado DENTRO da transação (após BEGIN IMMEDIATE e todas as escritas),
+      imediatamente antes do commit. Se devolver False, tudo é revertido e
+      AlarmCommitRejected é levantada (ex.: worker substituído não grava observação obsoleta).
     """
     init_industrial_db()
+    preserved = {str(gid) for gid in (preserve_generator_ids or ()) if gid}
+    generators = [g for g in generators if str(g.get("id") or "") not in preserved]
     desired: dict[str, dict] = {}
     for generator in generators:
         gid = str(generator.get("id") or "")
@@ -254,10 +273,15 @@ def refresh_observed_alarms(generators: list[dict]) -> int:
         for key, previous in existing.items():
             if key in desired or not bool(previous["active"]):
                 continue
+            if str(previous.get("generator_id") or "") in preserved:
+                continue  # sem observação comprovada: mantém o último estado
             conn.execute("UPDATE industrial_alarms SET active=0,cleared_at=?,last_seen=? WHERE alarm_key=?", (now, now, key))
             _insert_event(conn, previous.get("generator_id"), previous.get("asset_id"), previous["source"],
                           "alarm_cleared", "info", previous.get("code") or "", previous.get("message") or key)
             changed += 1
+        if commit_guard is not None and not commit_guard():
+            # Exceção dentro do `with db.connect()`: não há commit; close() reverte tudo.
+            raise AlarmCommitRejected("gravação de alarmes recusada pelo commit_guard")
     return changed
 
 
