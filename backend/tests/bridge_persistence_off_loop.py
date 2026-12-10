@@ -112,6 +112,9 @@ async def injection(seconds: float) -> dict:
     async def reconciler():
         while not stop.is_set():
             await rt.reconcile_once()
+            # sd_notify (integração f23dbba): portas configuradas lidas do banco numa thread.
+            rt.sd_notify_stats["ready"] = True
+            await rt.sd_report_degraded_async()
             await asyncio.sleep(0.5)
 
     ready = threading.Event()

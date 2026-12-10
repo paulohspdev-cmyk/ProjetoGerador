@@ -17,6 +17,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import socket
 import struct
 import time
 from collections import defaultdict, deque
@@ -1690,17 +1691,153 @@ def prune_all_attempts(now: float | None = None) -> int:
     return removed
 
 
-async def reconcile_reverse_tcp():
+async def reconcile_reverse_tcp(*, first_pass_done: bool = False):
     while True:
-        try:
-            await reconcile_once()
-        except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
-            bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
+        if first_pass_done:
+            first_pass_done = False
+        else:
+            try:
+                await reconcile_once()
+            except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
+                bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
+            else:
+                await sd_report_degraded_async()
         try:
             prune_all_attempts()  # manutenção a cada passada, independente de tráfego
         except Exception as exc:
             bridge.log(f"poda de tentativas falhou: {type(exc).__name__}: {exc}")
         await asyncio.sleep(bridge.RECONCILE_SECONDS)
+
+
+# RCG-07 FAB-0091(d) (contrato com E02, unit Type=notify, NotifyAccess=main, WatchdogSec=30):
+# protocolo sd_notify por datagrama AF_UNIX em $NOTIFY_SOCKET (caminho ou @abstrato), sem
+# dependência nova. READY=1 depois de abertos o socket de controle, o socket IG4 LAB e os listeners
+# da 1ª reconciliação; WATCHDOG=1 enviado por uma task DO PRÓPRIO event loop (loop congelado =
+# sem pings = systemd reinicia); STOPPING=1 no encerramento. Sem NOTIFY_SOCKET: nada é enviado.
+SD_WATCHDOG_MAX_INTERVAL_SECONDS = 10.0
+sd_notify_stats = {
+    "sent": 0, "errors": 0, "watchdogPings": 0, "ready": False,
+    "readyBlocked": None, "degradedPorts": [], "degradedAlerts": 0,
+}
+
+
+def sd_configured_ports() -> set[int]:
+    """Portas que a configuração pede: reverse TCP habilitado + portas de admissão."""
+    ports = set(ADMISSION_PORTS)
+    for g in db.list_generators():
+        try:
+            port = int(g.get("listen_port") or 0)
+        except (TypeError, ValueError):
+            continue
+        if g.get("enabled") and g.get("transport") == "reverse_tcp" and 1 <= port <= 65535:
+            ports.add(port)
+    return ports
+
+
+def sd_active_ports() -> set[int]:
+    return set(bridge.bridges) | set(admission_ports)
+
+
+def sd_readiness(first_pass_ok: bool, configured: set[int] | None = None) -> tuple[bool, str, list[int]]:
+    """Decisão M01 (Q01 rev.17), preservando o isolamento por porta do A06:
+    (a) 1ª reconciliação falhou -> sem READY (systemd reinicia por TimeoutStartSec);
+    (b) portas configuradas > 0 e 0 listeners ativos -> sem READY;
+    (c) parte das portas sem listener -> READY + STATUS=degraded:<portas> + alerta/métrica.
+    """
+    if not first_pass_ok:
+        return False, "reconciliação inicial falhou", []
+    if configured is None:  # chamadores do loop passam as portas lidas numa thread (Setor 4.4)
+        configured = sd_configured_ports()
+    active = sd_active_ports() & configured
+    missing = sorted(configured - active)
+    if configured and not active:
+        return False, f"{len(configured)} porta(s) configurada(s) e 0 listeners ativos", missing
+    if missing:
+        return True, "degraded:" + ",".join(str(p) for p in missing), missing
+    return True, f"bridge pronta: {len(active)} porta(s)", []
+
+
+def _sd_set_degraded(missing: list[int]) -> bool:
+    changed = missing != sd_notify_stats["degradedPorts"]
+    sd_notify_stats["degradedPorts"] = list(missing)
+    if changed and missing:
+        sd_notify_stats["degradedAlerts"] += 1
+        bridge.log(f"ALERTA bridge degradada: portas sem listener {missing}")
+    return changed
+
+
+async def sd_report_degraded_async() -> None:
+    """Versão do loop: a leitura do banco (portas configuradas) vai para uma thread (H08)."""
+    if not sd_notify_stats["ready"]:
+        return
+    try:
+        configured = await asyncio.to_thread(sd_configured_ports)
+    except Exception as exc:
+        bridge.log(f"verificação de portas degradadas falhou: {type(exc).__name__}: {exc}")
+        return
+    sd_report_degraded(configured)
+
+
+def sd_report_degraded(configured: set[int] | None = None) -> None:
+    """Após o READY: atualiza STATUS quando o conjunto de portas degradadas muda."""
+    if not sd_notify_stats["ready"]:
+        return
+    try:
+        ok, status, missing = sd_readiness(True, configured)
+    except Exception as exc:
+        bridge.log(f"verificação de portas degradadas falhou: {type(exc).__name__}: {exc}")
+        return
+    if _sd_set_degraded(missing):
+        sd_notify(f"STATUS={status}")
+
+
+def _sd_notify_address(raw: str | None):
+    raw = str(raw or "")
+    if raw.startswith("@"):
+        return "\0" + raw[1:]
+    if raw.startswith("/"):
+        return raw
+    return None
+
+
+def sd_notify(message: str) -> bool:
+    address = _sd_notify_address(os.environ.get("NOTIFY_SOCKET"))
+    if address is None or not hasattr(socket, "AF_UNIX"):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)  # nunca bloqueia o event loop
+            sock.connect(address)
+            sock.send(message.encode("utf-8"))
+        sd_notify_stats["sent"] += 1
+        return True
+    except OSError as exc:
+        sd_notify_stats["errors"] += 1
+        bridge.log(f"sd_notify falhou ({message.split('=')[0]}): {type(exc).__name__}: {exc}")
+        return False
+
+
+def sd_watchdog_interval() -> float | None:
+    """Intervalo dos pings: min(WATCHDOG_USEC/3, 10 s). None se o watchdog não é deste processo."""
+    if _sd_notify_address(os.environ.get("NOTIFY_SOCKET")) is None:
+        return None
+    pid = os.environ.get("WATCHDOG_PID")
+    if pid and pid.strip() != str(os.getpid()):
+        return None
+    try:
+        usec = int(os.environ.get("WATCHDOG_USEC") or 0)
+    except ValueError:
+        usec = 0
+    if usec <= 0:
+        return SD_WATCHDOG_MAX_INTERVAL_SECONDS
+    return max(0.5, min(usec / 3_000_000, SD_WATCHDOG_MAX_INTERVAL_SECONDS))
+
+
+async def sd_watchdog_loop(interval: float) -> None:
+    while True:
+        if sd_notify("WATCHDOG=1"):
+            sd_notify_stats["watchdogPings"] += 1
+        await asyncio.sleep(interval)
 
 
 def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict]]]:
@@ -1820,9 +1957,35 @@ async def main():
     )
     await bridge.start_control_server()
     await start_ig4_lab_control_server()
+    watchdog_task = None
     try:
-        await reconcile_reverse_tcp()
+        first_pass_ok = True
+        try:
+            await reconcile_once()  # 1ª passada: abre os listeners remotos/locais
+        except Exception as exc:  # RCG-06 A06: segue; as próximas passadas tentam de novo
+            first_pass_ok = False
+            bridge.log(f"reconciliação inicial falhou; seguindo: {type(exc).__name__}: {exc}")
+        try:
+            configured = await asyncio.to_thread(sd_configured_ports) if first_pass_ok else None
+            ready, status, missing = sd_readiness(first_pass_ok, configured)
+        except Exception as exc:
+            ready, status, missing = False, f"verificação de prontidão falhou: {exc}", []
+        if ready:
+            _sd_set_degraded(missing)
+            sd_notify_stats["ready"] = sd_notify(f"READY=1\nSTATUS={status}")
+            interval = sd_watchdog_interval()
+            if interval is not None:
+                watchdog_task = asyncio.create_task(sd_watchdog_loop(interval), name="sd-watchdog")
+        else:
+            # Sem READY nem WATCHDOG: sob systemd a unit é reiniciada por TimeoutStartSec.
+            sd_notify_stats["readyBlocked"] = status
+            bridge.log(f"ALERTA READY não enviado: {status}")
+            sd_notify(f"STATUS=não pronta: {status}")
+        await reconcile_reverse_tcp(first_pass_done=True)
     finally:
+        sd_notify("STOPPING=1")
+        if watchdog_task is not None:
+            watchdog_task.cancel()
         await stop_ig4_lab_control_server()
         await bridge.stop_control_server()
         await asyncio.gather(
