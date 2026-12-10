@@ -9,19 +9,26 @@ type ServerEntry = {
   fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
 };
 
-let serverEntryPromise: Promise<ServerEntry> | undefined;
-
-async function getServerEntry(): Promise<ServerEntry> {
-  if (!serverEntryPromise) {
-    serverEntryPromise = import("@tanstack/react-start/server-entry")
-      .then((m) => (m.default ?? m) as ServerEntry)
-      .catch((error) => {
-        serverEntryPromise = undefined;
+// Limpa a referência local quando o carregamento do entry falha (erros transitórios de loader/bundle).
+// Nota: em ESM nativo do Node, uma falha de *avaliação* já cacheada pelo grafo de módulos para o
+// mesmo especificador exige reinício do processo; ainda assim a resposta HTTP 500 controlada é preservada.
+export function createServerEntryLoader(
+  load: () => Promise<ServerEntry> = () =>
+    import("@tanstack/react-start/server-entry").then((m) => (m.default ?? m) as ServerEntry),
+) {
+  let cached: Promise<ServerEntry> | undefined;
+  return () => {
+    if (!cached) {
+      cached = load().catch((error) => {
+        cached = undefined;
         throw error;
       });
-  }
-  return serverEntryPromise;
+    }
+    return cached;
+  };
 }
+
+const getServerEntry = createServerEntryLoader();
 
 // h3 swallows in-handler throws into a normal 500 Response with body
 // {"unhandled":true,"message":"HTTPError"} — try/catch alone never fires for those.
@@ -136,17 +143,21 @@ function catastrophicErrorResponse() {
   );
 }
 
-export default {
-  async fetch(request: Request, env: unknown, ctx: unknown) {
-    try {
-      const handler = await getServerEntry();
-      const response = await handler.fetch(request, env, ctx);
-      const normalized = await normalizeCatastrophicSsrResponse(response);
-      const compatible = await serveRetainedAssetFallback(request, normalized);
-      return withDeploymentSafeCacheHeaders(compatible);
-    } catch (error) {
-      console.error(error);
-      return catastrophicErrorResponse();
-    }
-  },
-};
+export function createServerHandler(loadEntry: () => Promise<ServerEntry> = getServerEntry) {
+  return {
+    async fetch(request: Request, env: unknown, ctx: unknown) {
+      try {
+        const handler = await loadEntry();
+        const response = await handler.fetch(request, env, ctx);
+        const normalized = await normalizeCatastrophicSsrResponse(response);
+        const compatible = await serveRetainedAssetFallback(request, normalized);
+        return withDeploymentSafeCacheHeaders(compatible);
+      } catch (error) {
+        console.error(error);
+        return catastrophicErrorResponse();
+      }
+    },
+  };
+}
+
+export default createServerHandler();
