@@ -1,4 +1,4 @@
-"""Codec Modbus TCP (MBAP) e Modbus RTU (+ CRC16) + oráculo 1:1 com época por pedido."""
+"""Codec Modbus TCP (MBAP) e Modbus RTU (+ CRC16) + oráculo EXATO 1:1 com época 32-bit anti-aliasing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ FC_READ_HOLDING = 3
 FC_READ_INPUT = 4
 FC_WRITE_SINGLE = 6
 READ_FUNCTIONS = {FC_READ_HOLDING, FC_READ_INPUT}
+
+# Capacidade sem wrap: 2^32 - 1 = 4.294.967.295 pedidos por Unit (~49,7 dias contínuos a 1.000 req/s;
+# mais de 49x superior a um soak de 24 h a 1.000 req/s = 86.400.000 pedidos).
+MAX_ORACLE_EPOCH = 0xFFFFFFFF
 
 
 def crc16_modbus(data: bytes) -> int:
@@ -85,6 +89,13 @@ def oracle_register_value(remote_port: int, unit: int, address: int, fc: int = F
     return ((high & 0xFF) << 8) | low
 
 
+def _context_mask32(remote_port: int, unit: int, address: int, count: int, fc: int) -> int:
+    """Máscara determinística de 32 bits vinculando (porta, unit, fc, endereço, quantidade)."""
+    hi = oracle_register_value(remote_port, unit, address, fc)
+    lo = oracle_register_value(remote_port, unit, (address + count) & 0xFFFF, fc) ^ ((count & 0xFF) << 8)
+    return ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)
+
+
 def oracle_registers(
     remote_port: int,
     unit: int,
@@ -94,18 +105,24 @@ def oracle_registers(
     *,
     epoch: int | None = None,
 ) -> list[int]:
-    """Gera registradores com época monotônica por pedido (casamento 1:1).
+    """Gera registradores com época 32-bit anti-aliasing (casamento EXATO 1:1).
 
-    Quando ``epoch`` é informado e ``count >= 2``, ``reg[0]`` carrega ``epoch & 0xFFFF``
-    e ``reg[1:]`` carregam a assinatura ``(porta, unit, fc, endereço)``.
-    Para ``count == 1``, ``reg[0]`` codifica ``(unit << 10) | (epoch & 0x3FF)``.
+    Quando ``epoch`` é informado:
+    - Exige ``count >= 2`` (1 registrador de 16 bits não suporta época anti-aliasing em soak 24 h);
+    - Exige ``1 <= epoch <= MAX_ORACLE_EPOCH`` (sem wrap silencioso);
+    - ``reg[0..1]`` carregam ``epoch ^ mask32(porta, unit, addr, count, fc)`` (32 bits completos);
+    - ``reg[2:]`` carregam a assinatura explícita ``oracle_register_value`` de cada registrador.
     """
     if epoch is None:
         return [oracle_register_value(remote_port, unit, address + idx, fc) for idx in range(count)]
-    if count == 1:
-        return [(((unit & 0x3F) << 10) | (epoch & 0x3FF)) & 0xFFFF]
-    regs = [epoch & 0xFFFF]
-    for idx in range(1, count):
+    if count < 2:
+        raise ValueError("oráculo de época 32-bit exige count >= 2 registradores para impedir aliasing")
+    if not (1 <= int(epoch) <= MAX_ORACLE_EPOCH):
+        raise ValueError(f"época fora da faixa 32-bit sem wrap: {epoch}")
+
+    encoded = int(epoch) ^ _context_mask32(remote_port, unit, address, count, fc)
+    regs = [(encoded >> 16) & 0xFFFF, encoded & 0xFFFF]
+    for idx in range(2, count):
         regs.append(oracle_register_value(remote_port, unit, address + idx, fc))
     return regs
 
@@ -123,10 +140,10 @@ def verify_oracle_response(
     """Valida a integridade EXATA 1:1 da resposta recebida pelo cliente Rapid.
 
     Retorna ``(ok, detail, observed_epoch)``.
-    Quando ``expected_epoch`` é informado, a resposta só é válida se ``observed_epoch``
-    casar EXATAMENTE com ``expected_epoch`` (a época do pedido pendente atual).
-    Qualquer época menor (inclusive época inédita de pedido anterior que deu timeout)
-    ou diferente é reprovada como ``STALE/DELAYED EPOCH VIOLATION``.
+    Quando ``expected_epoch`` é informado:
+    - Exige ``count >= 2`` e ``1 <= expected_epoch <= MAX_ORACLE_EPOCH``;
+    - Decodifica a época 32-bit completa usando a máscara do contexto ``(porta, unit, addr, count, fc)``;
+    - Exige ``observed_epoch == expected_epoch`` (sem módulo 10-bit nem 16-bit -> zero aliasing!).
     """
     if not pdu:
         return False, "PDU vazio", None
@@ -154,61 +171,83 @@ def verify_oracle_response(
             )
         return True, "ok", None
 
-    # Modo casamento EXATO 1:1
-    if count == 1:
-        obs_unit = (regs[0] >> 10) & 0x3F
-        obs_epoch = regs[0] & 0x3FF
-        exp_mod = expected_epoch & 0x3FF
-        if obs_unit != (unit & 0x3F):
-            return False, f"ZERO-SWAP VIOLATION unit esperado={unit} recebido={obs_unit}", obs_epoch
-        if obs_epoch != exp_mod:
+    if count < 2:
+        raise ValueError("oráculo de época 32-bit exige count >= 2 registradores para impedir aliasing")
+    if not (1 <= int(expected_epoch) <= MAX_ORACLE_EPOCH):
+        raise ValueError(f"expected_epoch fora da faixa 32-bit sem wrap: {expected_epoch}")
+
+    if count > 2:
+        expected_tail = [oracle_register_value(remote_port, unit, address + idx, fc) for idx in range(2, count)]
+        if regs[2:] != expected_tail:
             return (
                 False,
-                f"STALE/DELAYED EPOCH VIOLATION porta={remote_port} unit={unit} "
-                f"obs_epoch={obs_epoch} != expected_epoch={exp_mod}",
-                obs_epoch,
+                f"ZERO-SWAP VIOLATION porta={remote_port} unit={unit} addr={address} "
+                f"esperado_tail={[hex(x) for x in expected_tail[:3]]} recebido_tail={[hex(x) for x in regs[2:5]]}",
+                None,
             )
-        return True, "ok", obs_epoch
 
-    obs_epoch = regs[0]
-    expected_tail = [oracle_register_value(remote_port, unit, address + idx, fc) for idx in range(1, count)]
-    if regs[1:] != expected_tail:
-        return (
-            False,
-            f"ZERO-SWAP VIOLATION porta={remote_port} unit={unit} addr={address} "
-            f"esperado_tail={[hex(x) for x in expected_tail[:3]]} recebido_tail={[hex(x) for x in regs[1:4]]}",
-            obs_epoch,
-        )
-    exp_mod = expected_epoch & 0xFFFF
-    if obs_epoch != exp_mod:
+    encoded = ((regs[0] & 0xFFFF) << 16) | (regs[1] & 0xFFFF)
+    obs_epoch = encoded ^ _context_mask32(remote_port, unit, address, count, fc)
+    if obs_epoch != int(expected_epoch):
         return (
             False,
             f"STALE/DELAYED EPOCH VIOLATION porta={remote_port} unit={unit} addr={address} "
-            f"obs_epoch={obs_epoch} != expected_epoch={exp_mod}",
+            f"obs_epoch={obs_epoch} != expected_epoch={int(expected_epoch)}",
             obs_epoch,
         )
     return True, "ok", obs_epoch
 
 
 def verify_oracle_epoch_contract() -> None:
-    """Auto-verificação determinística do oráculo EXATO 1:1 (cobre cenário Q01 R2)."""
-    pdu_e5 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 1, 1000, 4, FC_READ_HOLDING, epoch=5))
-    pdu_e6 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 1, 1000, 4, FC_READ_HOLDING, epoch=6))
+    """Auto-verificação determinística do oráculo 32-bit EXATO 1:1 + testes anti-aliasing (Q01 R2/R3)."""
+    # 1. count=1 com época deve ser recusado (impede aliasing de 10 bits como 1 vs 1025)
+    try:
+        oracle_registers(15001, 1, 1000, 1, FC_READ_HOLDING, epoch=1)
+        raise AssertionError("count=1 com época deveria levantar ValueError")
+    except ValueError:
+        pass
 
-    # Casamento exato 6 == 6 -> OK
-    ok_exact, detail_exact, ep = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e6, expected_epoch=6)
-    assert ok_exact and detail_exact == "ok" and ep == 6, (ok_exact, detail_exact, ep)
+    # 2. Casamento exato em count=4 e count=2
+    pdu_e6_4 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 1, 1000, 4, FC_READ_HOLDING, epoch=6))
+    ok, det, ep = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e6_4, expected_epoch=6)
+    assert ok and det == "ok" and ep == 6, (ok, det, ep)
 
-    # Cenário exato Q01 R2: após aceitar época 4, pedido atual é época 6; PDU tardio da época 5 (inédito!) -> DEVE FALHAR
-    ok_late5, detail_late5, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5, expected_epoch=6)
-    assert not ok_late5 and "STALE/DELAYED EPOCH" in detail_late5, (ok_late5, detail_late5)
+    pdu_e6_2 = build_read_response_pdu(FC_READ_INPUT, oracle_registers(15001, 1, 2000, 2, FC_READ_INPUT, epoch=6))
+    ok, det, ep = verify_oracle_response(15001, 1, 2000, 2, FC_READ_INPUT, pdu_e6_2, expected_epoch=6)
+    assert ok and det == "ok" and ep == 6, (ok, det, ep)
 
-    # Duplicata idêntica (época 5 recebida quando pedido atual é 6) -> DEVE FALHAR
-    ok_dup, detail_dup, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5, expected_epoch=7)
-    assert not ok_dup and "STALE/DELAYED EPOCH" in detail_dup, (ok_dup, detail_dup)
+    # 3. Q01 R2: época 5 inédita quando pedido atual é 6 -> DEVE FALHAR
+    pdu_e5_4 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 1, 1000, 4, FC_READ_HOLDING, epoch=5))
+    ok, det, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5_4, expected_epoch=6)
+    assert not ok and "STALE/DELAYED EPOCH" in det, (ok, det)
 
-    # Outro Unit mesmo com época correta 6 -> DEVE FALHAR
+    # 4. Q01 R3 anti-aliasing 16-bit: época 5 NÃO pode casar com pedido 65541 (= 5 + 65536)!
+    ok, det, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_e5_4, expected_epoch=65541)
+    assert not ok and "STALE/DELAYED EPOCH" in det, (ok, det)
+
+    pdu_e1_2 = build_read_response_pdu(FC_READ_INPUT, oracle_registers(15001, 1, 2000, 2, FC_READ_INPUT, epoch=1))
+    ok, det, _ = verify_oracle_response(15001, 1, 2000, 2, FC_READ_INPUT, pdu_e1_2, expected_epoch=1025)
+    assert not ok and "STALE/DELAYED EPOCH" in det, (ok, det)
+
+    # 5. Anti-aliasing na escala de soak 24h a 1000 req/s (86.400.000 pedidos)
+    soak_24h_epoch = 86_400_000
+    pdu_soak = build_read_response_pdu(
+        FC_READ_HOLDING, oracle_registers(15001, 1, 1000, 4, FC_READ_HOLDING, epoch=soak_24h_epoch)
+    )
+    ok, det, ep = verify_oracle_response(
+        15001, 1, 1000, 4, FC_READ_HOLDING, pdu_soak, expected_epoch=soak_24h_epoch
+    )
+    assert ok and ep == soak_24h_epoch, (ok, det, ep)
+    ok, det, _ = verify_oracle_response(
+        15001, 1, 1000, 4, FC_READ_HOLDING, pdu_soak, expected_epoch=soak_24h_epoch + 65536
+    )
+    assert not ok and "STALE/DELAYED EPOCH" in det, (ok, det)
+
+    # 6. Outro Unit / outro endereço / outro FC mesmo com época idêntica -> DEVE FALHAR
     pdu_u2 = build_read_response_pdu(FC_READ_HOLDING, oracle_registers(15001, 2, 1000, 4, FC_READ_HOLDING, epoch=6))
-    ok_u2, detail_u2, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_u2, expected_epoch=6)
-    assert not ok_u2 and "ZERO-SWAP VIOLATION" in detail_u2, (ok_u2, detail_u2)
+    ok, det, _ = verify_oracle_response(15001, 1, 1000, 4, FC_READ_HOLDING, pdu_u2, expected_epoch=6)
+    assert not ok and "ZERO-SWAP VIOLATION" in det, (ok, det)
 
+    pdu_u2_2 = build_read_response_pdu(FC_READ_INPUT, oracle_registers(15001, 2, 2000, 2, FC_READ_INPUT, epoch=6))
+    ok, det, _ = verify_oracle_response(15001, 1, 2000, 2, FC_READ_INPUT, pdu_u2_2, expected_epoch=6)
+    assert not ok, (ok, det)

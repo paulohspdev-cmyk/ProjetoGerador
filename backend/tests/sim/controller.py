@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .protocol import (
+    MAX_ORACLE_EPOCH,
     READ_FUNCTIONS,
     build_exception_pdu,
     build_read_response_pdu,
@@ -69,16 +70,21 @@ class ModbusBusSimulator:
         self.stats = BusStats()
         self._custom_hooks: dict[int, Callable[[int, bytes], UnitFaultRule | None]] = {}
         self._unit_epoch: dict[int, int] = {int(u): 0 for u in self.units}
+        self._last_served_meta: dict[int, tuple[int, int, int, int]] = {}
 
     def current_epoch(self, unit: int) -> int:
-        """Retorna a última época emitida pela controladora para ``unit``."""
+        """Retorna a última época 32-bit emitida pela controladora para ``unit``."""
         return int(self._unit_epoch.get(int(unit), 0))
+
+    def last_served_meta(self, unit: int) -> tuple[int, int, int, int] | None:
+        """Retorna ``(epoch, fc, address, count)`` do último pedido atendido para ``unit``."""
+        return self._last_served_meta.get(int(unit))
 
     def _next_epoch(self, unit: int) -> int:
         u = int(unit)
-        nxt = (self._unit_epoch.get(u, 0) + 1) & 0xFFFF
-        if nxt == 0:
-            nxt = 1
+        nxt = self._unit_epoch.get(u, 0) + 1
+        if nxt > MAX_ORACLE_EPOCH:
+            raise OverflowError(f"Limite de épocas 32-bit atingido para Unit {u} (sem wrap)")
         self._unit_epoch[u] = nxt
         return nxt
 
@@ -143,8 +149,14 @@ class ModbusBusSimulator:
             resp_pdu = build_exception_pdu(fc, rule.modbus_exception)
         elif fc in READ_FUNCTIONS:
             req_fc, addr, count = parse_read_request_pdu(pdu)
-            epoch = self._next_epoch(unit)
-            regs = oracle_registers(self.remote_port, unit, addr, count, req_fc, epoch=epoch)
+            if count >= 2:
+                epoch = self._next_epoch(unit)
+                self._last_served_meta[unit] = (epoch, req_fc, addr, count)
+                regs = oracle_registers(self.remote_port, unit, addr, count, req_fc, epoch=epoch)
+            else:
+                # Leituras internas de 1 registrador (ex.: sonda de vida RTU FC04 count=1 da bridge)
+                # não são entregues ao cliente Rapid e não consomem/aliasam o contador 32-bit do oráculo.
+                regs = oracle_registers(self.remote_port, unit, addr, count, req_fc, epoch=None)
             if rule is not None and rule.override_first_reg is not None and regs:
                 regs[0] = rule.override_first_reg & 0xFFFF
             resp_pdu = build_read_response_pdu(req_fc, regs)

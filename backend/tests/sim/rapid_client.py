@@ -47,6 +47,7 @@ class RapidClient:
         request_timeout_s: float = 6.0,
         register_blocks: list[tuple[int, int, int]] | None = None,
         epoch_provider=None,
+        meta_provider=None,
     ) -> None:
         self.host = host
         self.remote_port = int(remote_port)
@@ -54,12 +55,13 @@ class RapidClient:
         self.units = [int(u) for u in units]
         self.poll_interval_s = float(poll_interval_s)
         self.request_timeout_s = float(request_timeout_s)
-        # Lista de (fc, start_addr, count)
+        # Lista de (fc, start_addr, count) — sempre count >= 2 para época 32-bit anti-aliasing
         self.register_blocks = register_blocks or [
             (FC_READ_HOLDING, 1000, 4),
             (FC_READ_INPUT, 2000, 2),
         ]
         self._epoch_provider = epoch_provider
+        self._meta_provider = meta_provider
         self._last_accepted_epoch: dict[int, int] = {}
         self.stats = RapidPortStats()
         self._running = False
@@ -164,6 +166,17 @@ class RapidClient:
                     if len(self.stats.violation_samples) < 20:
                         self.stats.violation_samples.append(msg)
                     return "integrity_violation", elapsed, resp_pdu
+                if not is_exception and self._meta_provider is not None:
+                    meta = self._meta_provider(unit)
+                    if meta is not None and meta != (epoch_after, fc, address, count):
+                        self.stats.integrity_violations += 1
+                        msg = (
+                            f"REQUEST-META MISMATCH porta={self.remote_port} unit={unit}: "
+                            f"esperado={(epoch_after, fc, address, count)} servido={meta}"
+                        )
+                        if len(self.stats.violation_samples) < 20:
+                            self.stats.violation_samples.append(msg)
+                        return "integrity_violation", elapsed, resp_pdu
                 expected_epoch = epoch_after
 
             ok, detail, obs_epoch = verify_oracle_response(

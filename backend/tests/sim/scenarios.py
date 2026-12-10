@@ -119,8 +119,13 @@ def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str], list[str],
     achieved = float(result.get("throughput_req_per_s") or 0.0)
     if offered <= 0:
         missing.append("offered_rate_target_req_s ausente")
-    elif achieved < offered * 0.95:
-        failures.append(f"throughput={achieved} req/s (< 95% da carga oferecida {offered} req/s)")
+    else:
+        # H12 exige atingir a taxa-alvo definida (no patamar 500g: >= 500 req/s; nunca mascarar 475/s como ok!)
+        min_required = max(offered, 500.0) if gens >= 500 else offered * 0.98
+        if achieved < min_required:
+            failures.append(
+                f"throughput={achieved} req/s (< alvo={min_required} req/s; oferecido={offered} req/s)"
+            )
 
     pm = result.get("process_metrics") or {}
     lag = pm.get("event_loop_lag") or {}
@@ -159,13 +164,18 @@ def evaluate_scale_thresholds(result: dict) -> tuple[bool, list[str], list[str],
     fd_limit = pm.get("fd_limit")
     if fds_max is None:
         missing.append("fds_or_handles_max ausente")
-    elif fd_limit is not None and fd_limit > 0:
-        if fds_max > int(fd_limit * 0.75):
-            failures.append(f"open_fds={fds_max} (> 75% de fd_limit={fd_limit})")
+    if fd_limit is None or int(fd_limit) <= 0:
+        missing.append("fd_limit ausente ou invalido (H12 exige limite efetivo de FDs positivo)")
+    elif fds_max is not None and fds_max > int(int(fd_limit) * 0.75):
+        failures.append(f"open_fds={fds_max} (> 75% de fd_limit={fd_limit})")
 
-    adm_cfg = int(result.get("admission_ports_configured") or 0)
-    adm_act = int(result.get("admission_ports_active") or 0)
-    if adm_cfg > 0 and adm_act < adm_cfg:
+    adm_cfg = result.get("admission_ports_configured")
+    adm_act = result.get("admission_ports_active")
+    if adm_cfg is None or int(adm_cfg) <= 0:
+        missing.append("admission_ports_configured ausente ou 0 (H12 exige admissao ativa)")
+    elif adm_act is None:
+        missing.append("admission_ports_active ausente")
+    elif int(adm_act) < int(adm_cfg):
         failures.append(f"admission_ports_active={adm_act} (< configurado {adm_cfg})")
 
     if failures:
@@ -255,6 +265,7 @@ async def run_scale_scenario(
                 cfg.units,
                 poll_interval_s=poll_interval_s,
                 epoch_provider=bus.current_epoch,
+                meta_provider=bus.last_served_meta,
             )
             modems.append(modem)
             clients.append(client)
@@ -324,6 +335,11 @@ async def run_scale_scenario(
             "responses_ok": total_ok,
             "success_rate_pct": round((total_ok / total_reqs) * 100.0, 2) if total_reqs else 0.0,
             "throughput_req_per_s": round(total_reqs / duration_s, 2) if duration_s > 0 else 0.0,
+            "offered_vs_achieved_ratio": round(
+                ((total_reqs / duration_s) / offered_target), 4
+            )
+            if duration_s > 0 and offered_target > 0
+            else 0.0,
             "goodput_ok_per_s": round(total_ok / duration_s, 2) if duration_s > 0 else 0.0,
             "exceptions_0b": total_0b,
             "exceptions_other": total_other_exc,

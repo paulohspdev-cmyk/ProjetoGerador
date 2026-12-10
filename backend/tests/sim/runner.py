@@ -109,15 +109,75 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         ok = result["integrity_violations"] == 0 and result["rss_growth_passed"] and result["responses_ok"] > 0
         return (0 if ok else 1), result
 
-    # self-test: contrato do oráculo EXATO 1:1 + avaliador H12 rejeita métricas ausentes + smoke + falhas
+    # self-test: contrato do oráculo 32-bit anti-aliasing + avaliador H12 estrito + smoke + falhas
     verify_oracle_epoch_contract()
-    passed_missing, _f, missing_list, status_missing = evaluate_scale_thresholds(
-        {"generators": 50, "requests_total": 100, "integrity_violations": 0, "success_rate_pct": 100.0,
-         "offered_rate_target_req_s": 50.0, "throughput_req_per_s": 50.0, "read_latency": {}, "process_metrics": {}}
+
+    # 1. Fixture Q01 R3: 500g, 475 req/s para alvo 500/s, sem fd_limit, sem admissão -> DEVE REPROVAR
+    p_q01, f_q01, m_q01, st_q01 = evaluate_scale_thresholds(
+        {
+            "generators": 500,
+            "requests_total": 4750,
+            "integrity_violations": 0,
+            "success_rate_pct": 100.0,
+            "offered_rate_target_req_s": 500.0,
+            "throughput_req_per_s": 475.0,
+            "base_latency_ms": 2.0,
+            "read_latency": {"p95_ms": 20.0, "p99_ms": 50.0},
+            "process_metrics": {
+                "cpu_pct_avg": 25.0,
+                "fds_or_handles_max": 2000,
+                "event_loop_lag": {"p95_ms": 5.0, "max_ms": 20.0},
+            },
+        }
     )
-    assert not passed_missing and status_missing == "NAO_MEDIDO" and len(missing_list) >= 5, (
-        passed_missing, status_missing, missing_list
+    assert not p_q01 and st_q01 == "FALHOU" and any("475" in x for x in f_q01), (p_q01, f_q01, m_q01, st_q01)
+    assert any("fd_limit" in x for x in m_q01) and any("admission" in x for x in m_q01), m_q01
+
+    # 2. Sem fd_limit (mesmo com 500/s e admissão ativa) -> DEVE SER NAO_MEDIDO, nunca PASSOU
+    p_nofd, f_nofd, m_nofd, st_nofd = evaluate_scale_thresholds(
+        {
+            "generators": 500,
+            "requests_total": 5000,
+            "integrity_violations": 0,
+            "success_rate_pct": 100.0,
+            "offered_rate_target_req_s": 500.0,
+            "throughput_req_per_s": 500.0,
+            "admission_ports_configured": 4,
+            "admission_ports_active": 4,
+            "base_latency_ms": 2.0,
+            "read_latency": {"p95_ms": 20.0, "p99_ms": 50.0},
+            "process_metrics": {
+                "cpu_pct_avg": 25.0,
+                "fds_or_handles_max": 2000,
+                "event_loop_lag": {"p95_ms": 5.0, "max_ms": 20.0},
+            },
+        }
     )
+    assert not p_nofd and st_nofd == "NAO_MEDIDO" and any("fd_limit" in x for x in m_nofd), (p_nofd, f_nofd, m_nofd, st_nofd)
+
+    # 3. Perfil completo dentro de todos os limiares H12 -> PASSOU
+    p_ok, f_ok, m_ok, st_ok = evaluate_scale_thresholds(
+        {
+            "generators": 500,
+            "requests_total": 5000,
+            "integrity_violations": 0,
+            "success_rate_pct": 100.0,
+            "offered_rate_target_req_s": 500.0,
+            "throughput_req_per_s": 500.0,
+            "admission_ports_configured": 4,
+            "admission_ports_active": 4,
+            "base_latency_ms": 2.0,
+            "read_latency": {"p95_ms": 20.0, "p99_ms": 50.0},
+            "process_metrics": {
+                "cpu_pct_avg": 25.0,
+                "fds_or_handles_max": 2000,
+                "fd_limit": 16384,
+                "event_loop_lag": {"p95_ms": 5.0, "max_ms": 20.0},
+            },
+        }
+    )
+    assert p_ok and st_ok == "PASSOU" and not f_ok and not m_ok, (p_ok, f_ok, m_ok, st_ok)
+
     scale_res = await run_scale_scenario(
         8,
         units_per_port=2,
