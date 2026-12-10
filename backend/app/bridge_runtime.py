@@ -405,10 +405,13 @@ def _validate_rtu_crc(frame: bytes) -> None:
 class ModemAdmissionPort:
     """Listener passivo para modem ainda não vinculado a gerador."""
 
+    _closing = False
+
     def __init__(self, remote_port: int):
         self.remote_port = int(remote_port)
         self.allowed_networks, self.allowlist_source = _networks_for_port(self.remote_port)
         self.server = None
+        self._closing = False  # RCG-06 (Q01 #273): ver BridgePort._closing
         self._writers: set = set()
         self._peers: dict[int, dict] = {}
         self._attempts = defaultdict(deque)
@@ -441,6 +444,7 @@ class ModemAdmissionPort:
         return True
 
     async def start(self):
+        self._closing = False
         self.server = await asyncio.start_server(
             self.accept_remote,
             bridge.REMOTE_BIND,
@@ -449,19 +453,16 @@ class ModemAdmissionPort:
         bridge.log(f"porta {self.remote_port}: admissão passiva de modem ativa")
 
     async def stop(self):
-        if self.server:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        # RCG-06 B01: fechar os modems em espera ANTES de esperar o listener.
+        self._closing = True  # antes de qualquer await
+        server, self.server = self.server, None
         writers = list(self._writers)
         self._writers.clear()
         self._peers.clear()
-        for writer in writers:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+        if server is not None:
+            await bridge.close_server(server, writers, f"porta {self.remote_port} (admissão)")
+        else:
+            await asyncio.gather(*(bridge.close_writer(w) for w in writers), return_exceptions=True)
 
     async def _reject(self, writer, peer, reason: str):
         address = self._peer_ip(peer)
@@ -472,13 +473,12 @@ class ModemAdmissionPort:
                 accepted=False,
                 reason=reason,
             )
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+        await bridge.close_writer(writer)
 
     async def accept_remote(self, reader, writer):
+        if self._closing:
+            await bridge.close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         address = self._peer_ip(peer)
         now_mono = time.monotonic()
@@ -532,11 +532,7 @@ class ModemAdmissionPort:
         finally:
             self._writers.discard(writer)
             self._peers.pop(key, None)
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await bridge.close_writer(writer)
 
     def snapshot(self) -> dict:
         peers = sorted(
@@ -642,11 +638,7 @@ class HardenedBridgePort(bridge.BridgePort):
         peer = writer.get_extra_info("peername")
         self._record_peer(peer, accepted=False, reason=reason)
         bridge.log(f"porta {self.remote_port}: conexão rejeitada de {peer}: {reason}")
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
+        await bridge.close_writer(writer)
 
     def _clear_unit_backoff(self) -> None:
         self._unit_consecutive_timeouts.clear()
@@ -674,6 +666,9 @@ class HardenedBridgePort(bridge.BridgePort):
         }
 
     async def accept_remote(self, reader, writer):
+        if self._closing:
+            await bridge.close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         address = self._peer_ip(peer)
         now_mono = time.monotonic()
@@ -1290,101 +1285,141 @@ def write_status(enabled: list[dict]) -> None:
     os.replace(tmp, STATUS_FILE)
 
 
+_port_start_failures: dict[tuple[str, int], str] = {}
+
+
+async def _start_isolated(kind: str, port: int, factory):
+    """Abre um listener sem deixar a falha de uma porta derrubar as demais (RCG-06 A06).
+
+    Retorna o item iniciado ou None. A falha é logada na primeira vez e quando muda;
+    a porta é tentada de novo a cada ciclo de reconciliação.
+    """
+    key = (kind, int(port))
+    item = None
+    try:
+        item = factory(port)
+        await item.start()
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        if _port_start_failures.get(key) != message:
+            bridge.log(f"porta {port}: falha ao abrir {kind}; porta ignorada até o próximo ciclo: {message}")
+        _port_start_failures[key] = message
+        if item is not None:
+            await _stop_isolated(item, f"porta {port} ({kind} parcial)")
+        return None
+    if _port_start_failures.pop(key, None) is not None:
+        bridge.log(f"porta {port}: {kind} recuperada após falha anterior")
+    return item
+
+
+async def _stop_isolated(item, label: str) -> None:
+    try:
+        await item.stop()
+    except Exception as exc:
+        bridge.log(f"{label}: falha ao encerrar; seguindo: {type(exc).__name__}: {exc}")
+
+
 async def reconcile_reverse_tcp():
     while True:
-        enabled = [
-            g
-            for g in db.list_generators()
-            if g.get("enabled")
-            and g.get("transport") == "reverse_tcp"
-            and 1 <= int(g.get("listen_port") or 0) <= 65535
-        ]
-
-        by_port: dict[int, list[dict]] = {}
-        for generator in enabled:
-            by_port.setdefault(int(generator["listen_port"]), []).append(generator)
-
-        wanted: dict[int, str] = {}
-        for port, generators in sorted(by_port.items()):
-            allowed_networks, allowlist_source = _networks_for_port(port)
-            if REQUIRE_ALLOWLIST and not allowed_networks:
-                bridge.log(
-                    f"porta {port}: listener bloqueado; RC_RAPID_REQUIRE_ALLOWLIST=1 "
-                    "e nenhuma allowlist global/por-porta foi configurada"
-                )
-                continue
-            try:
-                framings = {_remote_framing_for_generator(g) for g in generators}
-            except Exception as exc:
-                bridge.log(f"porta {port}: framing inválido; listener bloqueado: {exc}")
-                continue
-            if len(framings) != 1:
-                labels = ", ".join(
-                    f"{g.get('tag') or g['id']}={_remote_framing_for_generator(g)}"
-                    for g in generators
-                )
-                bridge.log(f"porta {port}: framing misto no mesmo listener ({labels}); porta bloqueada")
-                continue
-            wanted[port] = next(iter(framings))
-
-        claimed_ports = set(wanted)
-        for port in sorted(claimed_ports):
-            admission = admission_ports.pop(port, None)
-            if admission is not None:
-                await admission.stop()
-                bridge.log(f"porta {port}: admissão encerrada; operação industrial assumirá a porta")
-
-        for port, framing in wanted.items():
-            current = bridge.bridges.get(port)
-            if current is not None and getattr(current, "remote_framing", None) == framing:
-                continue
-            if current is not None:
-                await current.stop()
-                bridge.bridges.pop(port, None)
-                bridge.log(f"porta {port}: framing alterado; ponte anterior removida")
-
-            if framing == FRAMING_MODBUS_RTU:
-                item = HardenedRtuBridgePort(port)
-            else:
-                item = HardenedBridgePort(port)
-            await item.start()
-            bridge.bridges[port] = item
-            bridge.log(f"porta {port}: framing remoto {framing}")
-
-        for port in list(bridge.bridges):
-            if port in wanted:
-                continue
-            item = bridge.bridges.pop(port)
-            await item.stop()
-            bridge.log(f"porta {port}: ponte removida")
-
-        desired_admission = ADMISSION_PORTS - claimed_ports
-        for port in sorted(desired_admission):
-            if port in admission_ports:
-                continue
-            allowed_networks, _ = _networks_for_port(port)
-            if REQUIRE_ALLOWLIST and not allowed_networks:
-                bridge.log(
-                    f"porta {port}: admissão bloqueada; allowlist obrigatória não configurada"
-                )
-                continue
-            item = ModemAdmissionPort(port)
-            await item.start()
-            admission_ports[port] = item
-
-        for port in list(admission_ports):
-            if port in desired_admission:
-                continue
-            item = admission_ports.pop(port)
-            await item.stop()
-            bridge.log(f"porta {port}: admissão removida")
-
         try:
-            write_status(enabled)
-        except Exception as exc:
-            bridge.log(f"falha ao publicar status da bridge: {exc}")
-
+            await reconcile_once()
+        except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
+            bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
         await asyncio.sleep(bridge.RECONCILE_SECONDS)
+
+
+async def reconcile_once():
+    enabled = [
+        g
+        for g in db.list_generators()
+        if g.get("enabled")
+        and g.get("transport") == "reverse_tcp"
+        and 1 <= int(g.get("listen_port") or 0) <= 65535
+    ]
+
+    by_port: dict[int, list[dict]] = {}
+    for generator in enabled:
+        by_port.setdefault(int(generator["listen_port"]), []).append(generator)
+
+    wanted: dict[int, str] = {}
+    for port, generators in sorted(by_port.items()):
+        allowed_networks, allowlist_source = _networks_for_port(port)
+        if REQUIRE_ALLOWLIST and not allowed_networks:
+            bridge.log(
+                f"porta {port}: listener bloqueado; RC_RAPID_REQUIRE_ALLOWLIST=1 "
+                "e nenhuma allowlist global/por-porta foi configurada"
+            )
+            continue
+        try:
+            framings = {_remote_framing_for_generator(g) for g in generators}
+        except Exception as exc:
+            bridge.log(f"porta {port}: framing inválido; listener bloqueado: {exc}")
+            continue
+        if len(framings) != 1:
+            labels = ", ".join(
+                f"{g.get('tag') or g['id']}={_remote_framing_for_generator(g)}"
+                for g in generators
+            )
+            bridge.log(f"porta {port}: framing misto no mesmo listener ({labels}); porta bloqueada")
+            continue
+        wanted[port] = next(iter(framings))
+
+    claimed_ports = set(wanted)
+    for port in sorted(claimed_ports):
+        admission = admission_ports.pop(port, None)
+        if admission is not None:
+            await _stop_isolated(admission, f"porta {port} (admissão)")
+            bridge.log(f"porta {port}: admissão encerrada; operação industrial assumirá a porta")
+
+    for port, framing in wanted.items():
+        current = bridge.bridges.get(port)
+        if current is not None and getattr(current, "remote_framing", None) == framing:
+            continue
+        if current is not None:
+            bridge.bridges.pop(port, None)
+            await _stop_isolated(current, f"porta {port}")
+            bridge.log(f"porta {port}: framing alterado; ponte anterior removida")
+
+        factory = HardenedRtuBridgePort if framing == FRAMING_MODBUS_RTU else HardenedBridgePort
+        item = await _start_isolated("ponte", port, factory)
+        if item is None:
+            continue
+        bridge.bridges[port] = item
+        bridge.log(f"porta {port}: framing remoto {framing}")
+
+    for port in list(bridge.bridges):
+        if port in wanted:
+            continue
+        item = bridge.bridges.pop(port)
+        await _stop_isolated(item, f"porta {port}")
+        bridge.log(f"porta {port}: ponte removida")
+
+    desired_admission = ADMISSION_PORTS - claimed_ports
+    for port in sorted(desired_admission):
+        if port in admission_ports:
+            continue
+        allowed_networks, _ = _networks_for_port(port)
+        if REQUIRE_ALLOWLIST and not allowed_networks:
+            bridge.log(
+                f"porta {port}: admissão bloqueada; allowlist obrigatória não configurada"
+            )
+            continue
+        item = await _start_isolated("admissão", port, ModemAdmissionPort)
+        if item is None:
+            continue
+        admission_ports[port] = item
+
+    for port in list(admission_ports):
+        if port in desired_admission:
+            continue
+        item = admission_ports.pop(port)
+        await _stop_isolated(item, f"porta {port} (admissão)")
+        bridge.log(f"porta {port}: admissão removida")
+
+    try:
+        write_status(enabled)
+    except Exception as exc:
+        bridge.log(f"falha ao publicar status da bridge: {exc}")
 
 
 async def main():
