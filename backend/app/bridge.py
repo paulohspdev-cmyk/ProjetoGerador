@@ -241,7 +241,7 @@ def _valid_command_entry(key, value) -> bool:
     )
 
 
-COMMAND_STATE_INIT_RECENT_HOURS = 72
+COMMAND_STATE_INIT_RECENT_HOURS = 72  # janela MÍNIMA fixa (revisão Q01 16): só pode aumentar
 COMMAND_STATE_FORCE_AUDIT_ACTION = "command_state_journal_forced_after_loss"
 
 
@@ -268,7 +268,7 @@ def init_command_journal(
     *,
     confirm: bool,
     force_after_loss: str | None = None,
-    recent_hours: float = COMMAND_STATE_INIT_RECENT_HOURS,
+    recent_hours: int = COMMAND_STATE_INIT_RECENT_HOURS,
     actor: str = "operador",
 ) -> str:
     """Ato EXPLÍCITO do operador/instalador: cria o diário vazio. Nunca chamado pela bridge.
@@ -279,6 +279,15 @@ def init_command_journal(
     """
     if not confirm:
         raise PermissionError("inicialização do diário exige --confirm")
+    if (
+        isinstance(recent_hours, bool)
+        or not isinstance(recent_hours, int)
+        or recent_hours < COMMAND_STATE_INIT_RECENT_HOURS
+    ):
+        raise PermissionError(
+            f"--recent-hours deve ser inteiro >= {COMMAND_STATE_INIT_RECENT_HOURS} "
+            f"(recebido {recent_hours!r}); a janela de verificação não pode ser reduzida"
+        )
     if COMMAND_STATE_FILE.exists():
         raise PermissionError(f"diário de pendências já existe ({COMMAND_STATE_FILE}); nada feito")
     activity = recent_command_activity(recent_hours)
@@ -317,8 +326,14 @@ def _command_state_cli(argv: list[str]) -> int:
     init = sub.add_parser("init", help="cria o diário vazio (1ª instalação ou após perda conferida)")
     init.add_argument("--confirm", action="store_true")
     init.add_argument("--force-after-loss", metavar="JUSTIFICATIVA")
-    init.add_argument("--recent-hours", type=float, default=COMMAND_STATE_INIT_RECENT_HOURS)
-    args = parser.parse_args(argv)
+    init.add_argument(
+        "--recent-hours", type=int, default=COMMAND_STATE_INIT_RECENT_HOURS,
+        help=f"janela de verificação em horas; inteiro >= {COMMAND_STATE_INIT_RECENT_HOURS}",
+    )
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # texto/valor inválido: argparse já explicou; exit 2
+        return 2 if exc.code else 0
     try:
         db.init_db()
         print(init_command_journal(

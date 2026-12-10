@@ -571,6 +571,34 @@ done = cli("--confirm")
 assert done.returncode == 0 and (cli_dir / "command-state.json").read_text(encoding="utf-8") == "{}", done.stdout
 done = cli("--confirm")
 assert done.returncode == 2 and "já existe" in done.stdout, done.stdout
+# Revisão Q01 16 — cenário reproduzido: START recente + diário ausente; reduzir a janela
+# (-1, 0, 71, texto, fração) não pode contornar --force-after-loss. Valor inválido = exit 2.
+import sqlite3  # noqa: E402
+
+(cli_dir / "command-state.json").unlink()
+cli_conn = sqlite3.connect(cli_dir / "cli.db")
+with cli_conn:
+    cli_conn.execute("INSERT INTO audit_log(created_at, actor, action, entity_type, entity_id, detail) "
+                     "VALUES (?, 'admin', 'command_start', 'generator', 'g1', '')", (int(time.time()),))
+cli_conn.close()  # Windows: conexão aberta impede apagar o diretório temporário
+for bad in ("-1", "0", "71", "abc", "72.5"):
+    done = cli("--confirm", "--recent-hours", bad)
+    assert done.returncode == 2 and not (cli_dir / "command-state.json").exists(), (bad, done.stdout)
+done = cli("--confirm")
+assert done.returncode == 2 and "evento(s) de comando" in done.stdout, done.stdout
+done = cli("--confirm", "--recent-hours", "96")  # janela maior é permitida, e ainda vê o START
+assert done.returncode == 2 and "evento(s) de comando" in done.stdout, done.stdout
+assert not (cli_dir / "command-state.json").exists()
+for bad in (-1, 0, 71, 72.0, True, "72"):
+    try:
+        bridge.init_command_journal(confirm=True, recent_hours=bad)
+        raise AssertionError(f"recent_hours={bad!r} deveria recusar")
+    except PermissionError as exc:
+        assert "inteiro >= 72" in str(exc), (bad, exc)
+done = cli("--confirm", "--force-after-loss", "estado conferido no local pelo operador")
+assert done.returncode == 0 and (cli_dir / "command-state.json").exists(), done.stdout
+print("--recent-hours: -1/0/71/texto/fração = exit 2 sem criar diário; com START recente, init só "
+      "com --force-after-loss justificado: OK")
 legacy = subprocess.run([sys.executable, "-m", "app.bridge"], cwd=Path(__file__).resolve().parents[1],
                         env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
 assert legacy.returncode != 0 and "runtime legado desativado" in legacy.stdout, legacy.stdout
