@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import db, ignt_basebox, il4_amf25, icnt
 from .binding_store import load_runtime_bindings
-from .controller_library import pack_for_model
+from .controller_library import command_homologation_block, pack_for_model
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_BIND", "0.0.0.0"))
@@ -113,32 +113,12 @@ ICNT_STOP_RETURN = 0x000002FE
 
 
 # RCG-07 FAB-0089 (Q01 B5 / E01 N21): a bridge revalida, no socket, a homologação de comando
-# declarada no próprio pack (mesma regra de control.require_pack_command_homologation). O socket
-# é 0660: um processo do grupo pode chamá-lo sem passar pela API; gate de ambiente e allowlist
-# sozinhos nunca liberam START/STOP.
-COMMAND_FIELD_STATES_ALLOWED = frozenset({
-    "field_validated",
-    "authorized_first_field_validation_pending",
-})
-
-
+# declarada no próprio pack. O socket é 0660: um processo do grupo pode chamá-lo sem passar pela
+# API. Regra única em controller_library.command_homologation_block (mesma da API).
 def require_pack_command_homologation(pack, action) -> None:
-    action = str(action or "").strip().lower()
-    label = action.upper() or "-"
-    if not pack:
-        raise PermissionError("controle bloqueado: Controller Pack não encontrado")
-    if dict(pack.get("capabilities") or {}).get(action) is not True:
-        raise PermissionError(f"controle bloqueado: capability de comando {label} desligada no Controller Pack")
-    commands = pack.get("commands") or {}
-    if not isinstance(commands, dict) or not isinstance(commands.get(action), dict):
-        raise PermissionError(f"controle bloqueado: Controller Pack sem contrato de comando {label}")
-    candidate = dict((pack.get("homologationCandidates") or {}).get(action) or {})
-    field_state = str(candidate.get("fieldState") or "").strip()
-    if field_state not in COMMAND_FIELD_STATES_ALLOWED:
-        raise PermissionError(
-            f"controle bloqueado: validação em campo de {label} não registrada no Controller Pack "
-            f"(fieldState={field_state or 'ausente'})"
-        )
+    reason = command_homologation_block(pack, action)
+    if reason is not None:
+        raise PermissionError(f"controle bloqueado: {reason}")
 
 
 def log(message):
