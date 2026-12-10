@@ -119,24 +119,49 @@ class EscalationUpdate(BaseModel):
 
 
 # Incidente FAB-0071: o GET de alarmes não compõe overlay nem grava no SQLite. Os alarmes
-# observados são atualizados por um worker de fundo iniciado no startup da app, em
-# intervalo fixo e independente de tráfego (RC_ALARMS_REFRESH_SECONDS, máx. 30 s). Um
-# watchdog recria o worker se a thread morrer ou se o ciclo travar.
+# observados são atualizados por UM worker de fundo criado no startup da app, com período
+# fixo (trabalho + espera = RC_ALARMS_REFRESH_SECONDS, máx. 30 s), independente de tráfego.
+# O watchdog só recria o worker se a thread morreu (is_alive() == False); nunca cria um
+# segundo enquanto o primeiro vive. Um token de geração, checado dentro do lock de gravação,
+# impede que um worker substituído (ou parado no shutdown) grave observação obsoleta.
 ALARMS_REFRESH_SECONDS = min(30.0, max(1.0, float(os.environ.get("RC_ALARMS_REFRESH_SECONDS", "10"))))
+ALARMS_CYCLE_LIMIT_SECONDS = 30.0
 _alarms_lock = threading.Lock()
+_alarms_commit_lock = threading.Lock()
 _alarms_stop = threading.Event()
 _alarms_state = {
-    "generation": 0, "heartbeat": 0.0, "lastRunAt": 0.0, "running": False,
-    "runs": 0, "errors": 0, "restarts": 0, "lastError": "", "started": False,
+    "generation": 0, "started": False, "running": False, "cycleStartedAt": 0.0,
+    "lastRunAt": 0.0, "lastCycleSeconds": 0.0, "maxCycleSeconds": 0.0, "runs": 0,
+    "errors": 0, "restarts": 0, "overruns": 0, "skippedPending": 0, "staleDiscarded": 0,
+    "lastError": "",
 }
 _alarms_threads: dict[str, threading.Thread | None] = {"worker": None, "watchdog": None}
 
 
-def _refresh_alarms_once() -> None:
+def _current_token(token: int) -> bool:
+    with _alarms_lock:
+        return _alarms_state["started"] and _alarms_state["generation"] == token
+
+
+def _refresh_alarms_once(token: int) -> None:
     with _alarms_lock:
         _alarms_state["running"] = True
+        _alarms_state["cycleStartedAt"] = time.monotonic()
     try:
-        industrial_store.refresh_observed_alarms(overlay_generators(db.list_generators()))
+        generators = overlay_generators(db.list_generators())
+        if any(item.get("telemetryPending") for item in generators):
+            # Gerador ainda sem amostra (cold start/binding novo): não há estado comprovado.
+            # Preserva os alarmes atuais e tenta no próximo ciclo.
+            with _alarms_lock:
+                _alarms_state["skippedPending"] += 1
+            return
+        with _alarms_commit_lock:
+            if not _current_token(token):
+                with _alarms_lock:
+                    _alarms_state["staleDiscarded"] += 1
+                print("[alarms] observação de worker substituído descartada (token mudou)", flush=True)
+                return
+            industrial_store.refresh_observed_alarms(generators)
     except Exception as exc:  # noqa: BLE001 - um ciclo com erro não derruba o worker
         with _alarms_lock:
             _alarms_state["errors"] += 1
@@ -144,35 +169,38 @@ def _refresh_alarms_once() -> None:
         print(f"[alarms] falha ao atualizar alarmes observados: {exc}", flush=True)
     finally:
         with _alarms_lock:
-            _alarms_state["running"] = False
-            _alarms_state["lastRunAt"] = time.time()
-            _alarms_state["runs"] += 1
-
-
-def _alarms_worker(generation: int) -> None:
-    try:
-        while not _alarms_stop.is_set():
-            with _alarms_lock:
-                if _alarms_state["generation"] != generation:
-                    return  # substituído pelo watchdog (ciclo anterior travou)
-                _alarms_state["heartbeat"] = time.monotonic()
-            _refresh_alarms_once()
-            with _alarms_lock:
-                _alarms_state["heartbeat"] = time.monotonic()
-            _alarms_stop.wait(ALARMS_REFRESH_SECONDS)
-    finally:
-        with _alarms_lock:
-            if _alarms_state["generation"] == generation:
+            if _alarms_state["generation"] == token:
                 _alarms_state["running"] = False
+                _alarms_state["lastRunAt"] = time.time()
+                _alarms_state["runs"] += 1
+
+
+def _alarms_worker(token: int) -> None:
+    next_start = time.monotonic()
+    while not _alarms_stop.is_set() and _current_token(token):
+        started = time.monotonic()
+        _refresh_alarms_once(token)
+        elapsed = time.monotonic() - started
+        with _alarms_lock:
+            if _alarms_state["generation"] == token:
+                _alarms_state["lastCycleSeconds"] = round(elapsed, 3)
+                _alarms_state["maxCycleSeconds"] = max(_alarms_state["maxCycleSeconds"], round(elapsed, 3))
+                if elapsed > ALARMS_REFRESH_SECONDS:
+                    _alarms_state["overruns"] += 1
+        if elapsed > ALARMS_REFRESH_SECONDS:
+            print(f"[alarms] ciclo de alarmes levou {elapsed:.1f}s (período {ALARMS_REFRESH_SECONDS:.0f}s)", flush=True)
+        # Período fixo: o próximo início é o anterior + período (trabalho + espera), não
+        # "período depois do fim". Atraso não acumula: se estourou, roda já.
+        next_start = max(next_start + ALARMS_REFRESH_SECONDS, time.monotonic())
+        _alarms_stop.wait(max(0.0, next_start - time.monotonic()))
 
 
 def _spawn_worker_locked(reason: str) -> None:
     _alarms_state["generation"] += 1
-    _alarms_state["heartbeat"] = time.monotonic()
     _alarms_state["running"] = False
     if reason != "startup":
         _alarms_state["restarts"] += 1
-        print(f"[alarms] worker de alarmes reiniciado pelo watchdog: {reason}", flush=True)
+        print(f"[alarms] worker de alarmes recriado pelo watchdog: {reason}", flush=True)
     thread = threading.Thread(
         target=_alarms_worker, args=(_alarms_state["generation"],),
         name=f"rc-alarms-refresh-{_alarms_state['generation']}", daemon=True,
@@ -182,16 +210,19 @@ def _spawn_worker_locked(reason: str) -> None:
 
 
 def _check_worker() -> None:
-    """Recria o worker se a thread parou ou se o heartbeat ficou velho (ciclo travado)."""
+    """Recria o worker SOMENTE se a thread morreu. Worker vivo nunca é substituído."""
     with _alarms_lock:
         if not _alarms_state["started"] or _alarms_stop.is_set():
             return
         worker = _alarms_threads["worker"]
-        stale = time.monotonic() - _alarms_state["heartbeat"] > max(30.0, 3 * ALARMS_REFRESH_SECONDS)
         if worker is None or not worker.is_alive():
             _spawn_worker_locked("thread parada")
-        elif stale:
-            _spawn_worker_locked("ciclo travado")
+            return
+        busy = _alarms_state["running"] and time.monotonic() - _alarms_state["cycleStartedAt"]
+    if busy and busy > ALARMS_CYCLE_LIMIT_SECONDS:
+        # Só sinaliza: substituir uma thread viva criaria escrita concorrente. A pilha sai
+        # com `kill -USR1 <pid>` (faulthandler).
+        print(f"[alarms] ciclo de alarmes em andamento há {busy:.0f}s", flush=True)
 
 
 def _alarms_watchdog() -> None:
@@ -218,6 +249,7 @@ def start_alarms_worker() -> None:
 def stop_alarms_worker() -> None:
     with _alarms_lock:
         _alarms_state["started"] = False
+        _alarms_state["generation"] += 1  # invalida o token: nada mais é gravado
         _alarms_stop.set()
         threads = [t for t in _alarms_threads.values() if t is not None]
     for thread in threads:
