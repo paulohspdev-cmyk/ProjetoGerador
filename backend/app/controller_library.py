@@ -341,6 +341,46 @@ def _firmware_state(pack: dict | None) -> dict:
     }
 
 
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21) — PONTO ÚNICO da regra de homologação de comando.
+# Usado pela API (control.command_contract) e pela bridge (socket de controle). Estados de
+# validação em campo que liberam a escrita:
+#   field_validated                            comando validado em campo;
+#   authorized_first_field_validation_pending  autorização registrada da 1ª validação em campo
+#                                              (BaseBox, InteliLite 4 AMF 25, InteliCompact NT).
+# Qualquer outro ("pending", "lab_path_prepared_...", ausente) bloqueia. Decisão M01 2026-12-10,
+# a confirmar com diretor e Q01.
+COMMAND_FIELD_STATES_ALLOWED = frozenset({
+    "field_validated",
+    "authorized_first_field_validation_pending",
+})
+
+
+def command_homologation_block(pack: dict | None, action: object) -> str | None:
+    """Motivo do bloqueio de ``action`` pelo próprio pack, ou None se a escrita é permitida.
+
+    Exige as três declarações do pack: ``capabilities[ação] is True``, contrato em
+    ``commands[ação]`` e ``homologationCandidates[ação].fieldState`` permitido. Gate de ambiente
+    e allowlist apenas restringem; nunca substituem nenhuma das três.
+    """
+    action = str(action or "").strip().lower()
+    label = action.upper() or "-"
+    if not pack:
+        return "Controller Pack não encontrado"
+    if dict(pack.get("capabilities") or {}).get(action) is not True:
+        return f"capability de comando {label} desligada no Controller Pack"
+    commands = pack.get("commands") or {}
+    if not isinstance(commands, dict) or not isinstance(commands.get(action), dict):
+        return f"Controller Pack sem contrato de comando {label} (commands vazio)"
+    candidate = dict((pack.get("homologationCandidates") or {}).get(action) or {})
+    field_state = str(candidate.get("fieldState") or "").strip()
+    if field_state not in COMMAND_FIELD_STATES_ALLOWED:
+        return (
+            f"validação em campo de {label} não registrada no Controller Pack "
+            f"(fieldState={field_state or 'ausente'})"
+        )
+    return None
+
+
 def command_firmware_approval(pack: dict | None, firmware: object) -> tuple[bool, str]:
     """Autoriza escrita somente para firmware explicitamente homologado no pack.
 
