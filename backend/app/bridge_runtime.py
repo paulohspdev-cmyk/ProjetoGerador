@@ -1541,7 +1541,9 @@ async def start_ig4_lab_control_server():
     if not ig4_lab.allowlist():
         raise RuntimeError("RC_ENABLE_IG4_LAB_CONTROL=1 exige RC_IG4_LAB_ALLOWLIST")
     socket_path.parent.mkdir(parents=True, exist_ok=True)
-    ig4_lab_control_server = await asyncio.start_unix_server(handle_ig4_lab_control, path=str(socket_path))
+    ig4_lab_control_server = await asyncio.start_unix_server(
+        bridge.tracked_control_handler("ig4-lab", handle_ig4_lab_control), path=str(socket_path)
+    )
     os.chmod(socket_path, 0o660)
     bridge.log(f"socket IG4 LAB ATIVO em {socket_path}; somente START e somente allowlist")
 
@@ -1549,9 +1551,8 @@ async def start_ig4_lab_control_server():
 async def stop_ig4_lab_control_server():
     global ig4_lab_control_server
     if ig4_lab_control_server:
-        ig4_lab_control_server.close()
-        await ig4_lab_control_server.wait_closed()
-        ig4_lab_control_server = None
+        server, ig4_lab_control_server = ig4_lab_control_server, None
+        await bridge.stop_control_listener(server, "ig4-lab")  # I4: com prazo
     try:
         ig4_lab.control_socket_path().unlink(missing_ok=True)
     except Exception:
@@ -2044,8 +2045,10 @@ async def main():
         sd_notify("STOPPING=1")
         if watchdog_task is not None:
             watchdog_task.cancel()
-        await stop_ig4_lab_control_server()
-        await bridge.stop_control_server()
+        # I4: os dois sockets de controle param juntos e com prazo; depois as portas.
+        await asyncio.gather(
+            stop_ig4_lab_control_server(), bridge.stop_control_server(), return_exceptions=True
+        )
         await asyncio.gather(
             *(item.stop() for item in list(bridge.bridges.values())),
             *(item.stop() for item in list(admission_ports.values())),

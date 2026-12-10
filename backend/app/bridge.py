@@ -206,6 +206,59 @@ def _abort_writer(writer) -> None:
         pass
 
 
+# RCG-07 Setor 4 (7) / I4 (H09): parada dos sockets Unix de controle sem depender dos clientes.
+# Antes: server.close() + server.wait_closed(), que (Python >= 3.12.1) espera TODAS as conexões
+# ativas; um cliente preso segurava o encerramento geral antes do stop das portas. Agora os
+# clientes são rastreados; quem está terminando um comando tem uma folga para receber o desfecho;
+# o resto é abortado e a espera final tem prazo. Total <= RC_BRIDGE_CONTROL_STOP_TIMEOUT.
+CONTROL_STOP_TIMEOUT = float(_env_int("RC_BRIDGE_CONTROL_STOP_TIMEOUT", 3, 1, 10))
+control_clients: dict[str, set] = {}
+control_stop_stats: dict[str, dict] = {}
+
+
+def tracked_control_handler(name: str, handler):
+    """Envolve o handler do socket: cada cliente fica registrado enquanto a conexão existir."""
+    clients = control_clients.setdefault(name, set())
+
+    async def run(reader, writer):
+        clients.add(writer)
+        try:
+            await handler(reader, writer)
+        finally:
+            clients.discard(writer)
+
+    return run
+
+
+async def stop_control_listener(server, name: str, timeout: float | None = None) -> dict:
+    """Para um listener de controle em no máximo ``timeout`` s, com ou sem clientes presos."""
+    limit = CONTROL_STOP_TIMEOUT if timeout is None else float(timeout)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = {"clientsAtStop": 0, "finishedInGrace": 0, "aborted": 0, "timedOut": False, "elapsedMs": 0.0}
+    if server is not None:
+        server.close()  # não aceita novas conexões
+        clients = control_clients.setdefault(name, set())
+        result["clientsAtStop"] = len(clients)
+        grace_until = started + limit / 2  # folga para quem está entregando um desfecho
+        while clients and loop.time() < grace_until:
+            await asyncio.sleep(0.02)
+        result["finishedInGrace"] = result["clientsAtStop"] - len(clients)
+        for writer in list(clients):
+            _abort_writer(writer)
+            result["aborted"] += 1
+        try:
+            await asyncio.wait_for(server.wait_closed(), max(0.05, started + limit - loop.time()))
+        except (asyncio.TimeoutError, TimeoutError):
+            result["timedOut"] = True
+        if result["aborted"] or result["timedOut"]:
+            log(f"socket {name}: parada com {result['aborted']} cliente(s) abortado(s)"
+                f"{'; espera final esgotou o prazo' if result['timedOut'] else ''}")
+    result["elapsedMs"] = round((loop.time() - started) * 1000, 1)
+    control_stop_stats[name] = result
+    return result
+
+
 async def drain_with_deadline(writer, label: str = "envio", timeout: float | None = None) -> None:
     """``writer.drain()`` com prazo (I1). Prazo esgotado: aborta o transport e levanta DrainTimeout."""
     limit = DRAIN_TIMEOUT if timeout is None else float(timeout)
@@ -2570,7 +2623,9 @@ async def start_control_server():
         socket_path.unlink(missing_ok=True)
     except Exception:
         pass
-    control_server = await asyncio.start_unix_server(handle_control, path=str(socket_path))
+    control_server = await asyncio.start_unix_server(
+        tracked_control_handler("controle", handle_control), path=str(socket_path)
+    )
     os.chmod(socket_path, 0o660)
     modes = []
     if ENABLE_IG200_CONTROL:
@@ -2590,9 +2645,8 @@ async def start_control_server():
 async def stop_control_server():
     global control_server
     if control_server:
-        control_server.close()
-        await control_server.wait_closed()
-        control_server = None
+        server, control_server = control_server, None
+        await stop_control_listener(server, "controle")  # I4: com prazo, sem depender dos clientes
     try:
         Path(CONTROL_SOCKET).unlink(missing_ok=True)
     except Exception:

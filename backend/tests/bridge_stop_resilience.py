@@ -319,3 +319,12 @@ _l02 = _ka_subprocess.run(
 )
 assert _l02.returncode == 0, _l02.stdout
 print("Status isolado por gerador/porta (RCG-07 Setor 4.6 / L02): OK")
+
+# RCG-07 Setor 4 (7) / I4: parada dos sockets de controle com prazo (processo separado).
+_i4 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_control_stop.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _i4.returncode == 0, _i4.stdout
+print("Parada dos sockets de controle com prazo (RCG-07 Setor 4.7 / I4): OK")
