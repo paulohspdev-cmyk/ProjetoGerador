@@ -62,11 +62,11 @@ for (const label of ["START", "STOP"]) {
 }
 
 assert.ok(
-  card.includes("export const IN_PROGRESS_COOLDOWN_MS = 60_000;") &&
+  card.includes("useCommandCooldown(gen.id, runningKnown, running)") &&
+    card.includes("setCommandCooldown(gen.id,") &&
     card.includes("inProgressCooldown === null") &&
-    card.includes('=== "in_progress"') &&
-    card.includes("running === inProgressCooldown.expectedRunning"),
-  "FAB-0063b: card vertical deve desabilitar comandos por 60s ou até mudança de estado em in_progress",
+    card.includes('result.state === "in_progress"'),
+  "FAB-0063b: card vertical deve compartilhar cooldown por gerador com o detalhe",
 );
 
 assert.ok(
