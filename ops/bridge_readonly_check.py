@@ -11,10 +11,11 @@ Modos:
   check  --expected-sha SHA    estado da bridge contra o release esperado
          [--require-rapid]     exige sessoes Rapid (omitir antes de subir o Rapid)
   schema --snapshot ARQ        confere a integridade do snapshot e compara o esquema
-                               completo do banco vivo (IGUAL / ADITIVO / INCOMPATIVEL;
-                               diferenca nao reconhecida = INCOMPATIVEL); usado no rollback
+                               do banco vivo: IGUAL so com SQL bruto byte a byte
+                               identico (+ xinfo e user_version); qualquer diferenca =
+                               INCOMPATIVEL; usado no rollback
 
-Saida 0 = ok/IGUAL, 1 = falha/ADITIVO ou INCOMPATIVEL (ver texto), 2 = erro de uso.
+Saida 0 = ok/IGUAL, 1 = falha/INCOMPATIVEL (ver texto), 2 = erro de uso.
 """
 
 from __future__ import annotations
@@ -54,98 +55,19 @@ def reverse_ports(db: Path) -> list[int]:
     return [int(r[0]) for r in rows]
 
 
-_QUOTES = {"'": "'", '"': '"', "`": "`", "[": "]"}
-_WORD = re.compile(r"[A-Za-z0-9_$.\x80-\U0010ffff]+")
-_MULTI_OPS = ("<<", ">>", "<=", ">=", "==", "!=", "<>", "||", "->>", "->")
-
-
-def sql_tokens(sql: str | None) -> tuple[str, ...] | None:
-    """Lexico conservador no estilo SQLite. Retorna os tokens SEM espacos ou None
-    se o texto nao puder ser lido com seguranca.
-
-    - literais e identificadores citados ('..', "..", `..`, [..], com aspas
-      duplicadas como escape) viram um token exato;
-    - comentarios `-- ...` (ate o fim da linha) e `/* ... */` viram um token exato:
-      o fim de linha que encerra o `--` nunca e perdido;
-    - palavras/numeros e operadores sao tokens; espaco so separa tokens.
-    Literal ou comentario de bloco nao fechado = None (na duvida, INCOMPATIVEL).
-    """
-    text = sql or ""
-    tokens: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch.isspace():
-            i += 1
-            continue
-        if text.startswith("--", i):
-            end = text.find("\n", i)
-            end = n if end < 0 else end
-            tokens.append(text[i:end])
-            i = end
-            continue
-        if text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            if end < 0:
-                return None
-            tokens.append(text[i:end + 2])
-            i = end + 2
-            continue
-        close = _QUOTES.get(ch)
-        if close is not None:
-            j = i + 1
-            while True:
-                if j >= n:
-                    return None
-                if text[j] == close:
-                    if close != "]" and j + 1 < n and text[j + 1] == close:
-                        j += 2
-                        continue
-                    break
-                j += 1
-            tokens.append(text[i:j + 1])
-            i = j + 1
-            continue
-        word = _WORD.match(text, i)
-        if word:
-            tokens.append(word.group(0))
-            i = word.end()
-            continue
-        op = next((o for o in _MULTI_OPS if text.startswith(o, i)), ch)
-        tokens.append(op)
-        i += len(op)
-    return tuple(tokens)
-
-
-def same_sql(old: dict, new: dict) -> bool:
-    """Igual so com SQL bruto identico ou, se ambos forem lidos com seguranca,
-    com a mesma sequencia de tokens (diferenca apenas de espaco fora de literais
-    e comentarios). Qualquer outra coisa conta como diferente."""
-    if old["sql_raw"] == new["sql_raw"]:
-        return True
-    return old["tokens"] is not None and new["tokens"] is not None and old["tokens"] == new["tokens"]
-
-
 def schema_fingerprint(db: Path) -> dict:
-    """Esquema completo: SQL normalizado de cada objeto (tabela, indice, view,
-    trigger), colunas por PRAGMA table_xinfo (tipo, NOT NULL, DEFAULT, PK, oculta),
-    user_version e integridade (quick_check)."""
+    """Esquema exato: SQL BRUTO de cada objeto do sqlite_master (tabela, indice,
+    view, trigger), colunas por PRAGMA table_xinfo (tipo, NOT NULL, DEFAULT, PK,
+    oculta), user_version e integridade (quick_check)."""
     con = connect_ro(db)
     try:
         objects: dict[str, dict] = {}
         for kind, name, tbl, sql in con.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
         ):
-            entry = {"type": kind, "table": tbl, "sql_raw": sql or "", "tokens": sql_tokens(sql)}
+            entry = {"type": kind, "table": tbl, "sql_raw": sql}
             if kind == "table":
-                entry["columns"] = {
-                    row[1]: (row[2], row[3], row[4], row[5], row[6])
-                    for row in con.execute(f"PRAGMA table_xinfo({name!r})").fetchall()
-                }
-            if kind == "index":
-                toks = entry["tokens"]
-                # Sem leitura segura do SQL, trate como unico (conservador).
-                entry["unique"] = toks is None or [t.upper() for t in toks[:2]] == ["CREATE", "UNIQUE"]
+                entry["columns"] = [tuple(row) for row in con.execute(f"PRAGMA table_xinfo({name!r})").fetchall()]
             objects[f"{kind}:{name}"] = entry
         version = con.execute("PRAGMA user_version").fetchone()[0]
         integrity = [r[0] for r in con.execute("PRAGMA quick_check")]
@@ -154,67 +76,29 @@ def schema_fingerprint(db: Path) -> dict:
     return {"objects": objects, "user_version": version, "integrity": integrity}
 
 
-# Definicao de coluna acrescentada que ainda e compativel com o codigo anterior:
-# sem PK, sem UNIQUE/CHECK/REFERENCES/COLLATE/GENERATED; NOT NULL so com DEFAULT.
-_RISKY_COLUMN = re.compile(r"\b(PRIMARY|UNIQUE|CHECK|REFERENCES|COLLATE|GENERATED|AS)\b", re.I)
-
-
 def compare_schema(live: dict, snapshot: dict) -> tuple[str, list[str]]:
-    """IGUAL, ADITIVO (so tabelas/colunas/indices comuns novos, sem mudar nada
-    existente) ou INCOMPATIVEL. Diferenca nao reconhecida = INCOMPATIVEL."""
+    """IGUAL somente se cada objeto tiver o SQL bruto byte a byte identico, as
+    mesmas colunas (xinfo) e o mesmo user_version, sem objeto a mais ou a menos.
+    Qualquer diferenca (inclusive so espaco, comentario ou objeto novo) e
+    INCOMPATIVEL: o pior caso e uma restauracao desnecessaria, nunca um falso IGUAL.
+    Decisao M01 apos Q01 rev. 08."""
     notes: list[str] = []
-    incompatible = False
-
-    def bad(msg: str) -> None:
-        nonlocal incompatible
-        incompatible = True
-        notes.append(f"INCOMPATIVEL: {msg}")
-
     if live["user_version"] != snapshot["user_version"]:
-        bad(f"user_version {snapshot['user_version']} -> {live['user_version']}")
+        notes.append(f"user_version {snapshot['user_version']} -> {live['user_version']}")
     lo, so = live["objects"], snapshot["objects"]
-    for key, old in so.items():
-        new = lo.get(key)
+    for key in sorted(set(so) | set(lo)):
+        old, new = so.get(key), lo.get(key)
         if new is None:
-            bad(f"{key} removido")
-            continue
-        if old["type"] != "table":
-            if not same_sql(old, new):
-                bad(f"{key} com definicao alterada")
-            continue
-        for col, desc in old["columns"].items():
-            if new["columns"].get(col) != desc:
-                bad(f"{key}.{col}: {desc} -> {new['columns'].get(col)}")
-        added = [c for c in new["columns"] if c not in old["columns"]]
-        if same_sql(old, new):
-            continue
-        # O ADD COLUMN do SQLite acrescenta ", <definicao>" antes do ")" final.
-        ot, nt = old["tokens"], new["tokens"]
-        tail = None
-        if ot and nt and ot[-1] == ")" and nt[-1] == ")" and nt[: len(ot) - 1] == ot[:-1]:
-            tail = nt[len(ot) - 1 : -1]
-        if not added or not tail or tail[0] != "," or any(t.startswith(("--", "/*")) for t in tail):
-            bad(f"{key}: SQL da tabela alterado alem de colunas acrescentadas (DEFAULT/CHECK/constraint)")
-            continue
-        for col in added:
-            col_type, notnull, default, pk, hidden = new["columns"][col]
-            if pk or hidden or (notnull and default is None):
-                bad(f"{key}: coluna nova {col} exige valor ou e chave/gerada")
-        if _RISKY_COLUMN.search(" ".join(tail[1:])):
-            bad(f"{key}: coluna nova com constraint ({' '.join(tail[1:])})")
-        elif not incompatible:
-            notes.append(f"ADITIVO: {key} colunas novas {added}")
-    for key in sorted(set(lo) - set(so)):
-        new = lo[key]
-        if new["type"] == "table":
-            notes.append(f"ADITIVO: {key} nova")
-        elif new["type"] == "index" and not new.get("unique"):
-            notes.append(f"ADITIVO: {key} novo (nao unico)")
-        else:
-            bad(f"{key} novo ({'indice unico' if new['type'] == 'index' else new['type']}) altera o comportamento de escrita")
-    if incompatible:
-        return "INCOMPATIVEL", notes
-    return ("ADITIVO" if notes else "IGUAL"), notes
+            notes.append(f"{key} removido")
+        elif old is None:
+            notes.append(f"{key} novo")
+        elif old["sql_raw"] != new["sql_raw"]:
+            notes.append(f"{key}: SQL bruto diferente")
+        elif old.get("columns") != new.get("columns"):
+            notes.append(f"{key}: colunas (xinfo) diferentes")
+    if notes:
+        return "INCOMPATIVEL", [f"INCOMPATIVEL: {n}" for n in notes]
+    return "IGUAL", notes
 
 
 def run(cmd: list[str]) -> str:

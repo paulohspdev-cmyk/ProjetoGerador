@@ -72,7 +72,8 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
         pass
     assert not (base / "nao-existe.db").exists()
 
-    # 3. Esquema para o rollback: IGUAL, ADITIVO e INCOMPATIVEL.
+    # 3. Esquema para o rollback (decisao M01 apos Q01 rev. 08): IGUAL so com SQL
+    # bruto byte a byte identico + xinfo + user_version; o resto e INCOMPATIVEL.
     snap = base / "snap.db"
     make_db(snap)
     assert mod.compare_schema(mod.schema_fingerprint(live), mod.schema_fingerprint(snap))[0] == "IGUAL"
@@ -80,7 +81,8 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     make_db(added, "ALTER TABLE generators ADD COLUMN note TEXT; ALTER TABLE generators ADD COLUMN n INTEGER NOT NULL DEFAULT 0;"
                    "CREATE TABLE audit (id INTEGER); CREATE INDEX ix_note ON generators(note);")
     verdict, notes = mod.compare_schema(mod.schema_fingerprint(added), mod.schema_fingerprint(snap))
-    assert verdict == "ADITIVO" and any("['note', 'n']" in n for n in notes) and any("table:audit" in n for n in notes), notes
+    # Ate colunas/tabelas/indices so acrescentados restauram o snapshot (sem ADITIVO).
+    assert verdict == "INCOMPATIVEL" and any("table:generators" in n for n in notes) and any("table:audit novo" in n for n in notes), notes
 
     def variant(name: str, ddl: str, version: int = 0) -> Path:
         path = base / f"{name}.db"
@@ -116,8 +118,9 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     q2 = variant("q2", STD.replace("DEFAULT 'reverse_tcp'", "DEFAULT 'it''s x'"))
     assert mod.compare_schema(mod.schema_fingerprint(q2), mod.schema_fingerprint(q1))[0] == "INCOMPATIVEL"
     # Espacos FORA de literais continuam irrelevantes.
+    # Espaco diferente, mesmo fora de literais, ja e diferenca de bytes.
     spaced = variant("spaced", STD.replace(", ", ",\n      ").replace("(id", "(  id"))
-    assert mod.compare_schema(mod.schema_fingerprint(spaced), mod.schema_fingerprint(snap))[0] == "IGUAL"
+    assert mod.compare_schema(mod.schema_fingerprint(spaced), mod.schema_fingerprint(snap))[0] == "INCOMPATIVEL"
     # Q01 rev. 07 (caso reproduzido): o fim de linha encerra o comentario `--`.
     # Mesmo texto com a quebra trocada por espaco muda o resultado da view (4 x 6).
     def view_db(name: str, body: str) -> Path:
@@ -133,9 +136,13 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     assert (v4, v6) == (4, 6), (v4, v6)
     verdict, notes = mod.compare_schema(mod.schema_fingerprint(six), mod.schema_fingerprint(four))
     assert verdict == "INCOMPATIVEL" and any("view:v" in n for n in notes), (verdict, notes)
-    # Mesma view so com espacos diferentes FORA de literais/comentarios = IGUAL.
-    four_b, _ = view_db("view4b", "SELECT   6   -- nota\n\n   -   2   AS   x")
-    assert mod.compare_schema(mod.schema_fingerprint(four_b), mod.schema_fingerprint(four))[0] == "IGUAL"
+    # Mesma view com espacos diferentes: bytes diferentes = INCOMPATIVEL (conservador).
+    four_b, v4b = view_db("view4b", "SELECT   6   -- nota\n\n   -   2   AS   x")
+    assert v4b == 4
+    assert mod.compare_schema(mod.schema_fingerprint(four_b), mod.schema_fingerprint(four))[0] == "INCOMPATIVEL"
+    # Mesma view byte a byte = IGUAL.
+    four_d, _ = view_db("view4d", "SELECT 6 -- nota\n - 2 AS x")
+    assert mod.compare_schema(mod.schema_fingerprint(four_d), mod.schema_fingerprint(four))[0] == "IGUAL"
     # Espaco DENTRO do comentario conta (conservador).
     four_c, _ = view_db("view4c", "SELECT 6 -- nota  \n - 2 AS x")
     assert mod.compare_schema(mod.schema_fingerprint(four_c), mod.schema_fingerprint(four))[0] == "INCOMPATIVEL"
@@ -143,20 +150,43 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     blk2, _ = view_db("blk2", "SELECT 6 /* a  */ - 2 AS x")
     assert mod.compare_schema(mod.schema_fingerprint(blk2), mod.schema_fingerprint(blk1))[0] == "INCOMPATIVEL"
 
-    # Lexico direto.
-    T = mod.sql_tokens
-    assert T("CREATE  TABLE [a  b] (\"c  d\" TEXT DEFAULT 'x  y',  `e  f` INT)") == \
-        ("CREATE", "TABLE", "[a  b]", "(", '"c  d"', "TEXT", "DEFAULT", "'x  y'", ",", "`e  f`", "INT", ")")
-    assert T("a-b") == T("a - b") == ("a", "-", "b")
-    assert T("a - -1") != T("a --1"), "`--` inicia comentario"
-    assert T("x <= 1") == T("x<=1") and T("x < = 1") != T("x <= 1")
-    assert T("SELECT 'it''s'") == ("SELECT", "'it''s'")
-    for broken in ("CHECK (x = 'aberto", "SELECT 1 /* sem fim", 'SELECT "x'):
-        assert T(broken) is None, broken
-    # Sem leitura segura: so o bruto identico vale.
-    raw_a = {"sql_raw": "SELECT 1 /* x", "tokens": None}
-    raw_b = {"sql_raw": "SELECT 1  /* x", "tokens": None}
-    assert mod.same_sql(raw_a, dict(raw_a)) and not mod.same_sql(raw_a, raw_b)
+    # Q01 rev. 08: U+00A0 (NBSP) nao e espaco descartavel: x e NBSP+x sao colunas diferentes.
+    nb1 = variant("nb1", STD.replace("DEFAULT 1)", "DEFAULT 1, CHECK (transport <> 'x'))"))
+    nb2 = variant("nb2", STD.replace("DEFAULT 1)", "DEFAULT 1, CHECK (transport <> '\u00a0x'))"))
+    assert mod.compare_schema(mod.schema_fingerprint(nb2), mod.schema_fingerprint(nb1))[0] == "INCOMPATIVEL"
+    nb3 = variant("nb3", STD.replace("enabled INTEGER", "\u00a0enabled INTEGER"))
+    assert mod.compare_schema(mod.schema_fingerprint(nb3), mod.schema_fingerprint(snap))[0] == "INCOMPATIVEL"
+    # Caso Q01: coluna x x coluna NBSP+x (o SQLite le NBSP como parte do nome).
+    cx = variant("cx", STD.replace("DEFAULT 1)", "DEFAULT 1, x INTEGER)"))
+    cnx = variant("cnx", STD.replace("DEFAULT 1)", "DEFAULT 1,\u00a0x INTEGER)"))
+    assert mod.compare_schema(mod.schema_fingerprint(cnx), mod.schema_fingerprint(cx))[0] == "INCOMPATIVEL"
+    # Caso que o lexico de d888389 dava IGUAL: o CHECK aponta para a coluna "NBSP+x"
+    # (o SQLite le NBSP como parte do identificador), nao para x.
+    def raw_db(name: str, ddl: str) -> Path:
+        path = base / f"{name}.db"
+        con = sqlite3.connect(path)
+        con.executescript(ddl)
+        con.close()
+        return path
+
+    ck1 = raw_db("ck1", 'CREATE TABLE t (x INTEGER, "\u00a0x" INTEGER, CHECK (x >= 0));')
+    ck2 = raw_db("ck2", 'CREATE TABLE t (x INTEGER, "\u00a0x" INTEGER, CHECK (\u00a0x >= 0));')
+    con = sqlite3.connect(ck2)
+    con.execute('INSERT INTO t VALUES (-1, 0)')  # passa: o CHECK de ck2 olha "NBSP+x"
+    con.commit()
+    con.close()
+    con = sqlite3.connect(ck1)
+    try:
+        con.execute('INSERT INTO t VALUES (-1, 0)')
+        raise AssertionError("CHECK de ck1 deveria barrar x = -1")
+    except sqlite3.IntegrityError:
+        pass
+    finally:
+        con.close()
+    assert mod.compare_schema(mod.schema_fingerprint(ck2), mod.schema_fingerprint(ck1))[0] == "INCOMPATIVEL"
+    # Nada de normalizacao/lexico no comparador.
+    for gone in ("sql_tokens", "same_sql", "norm_sql"):
+        assert not hasattr(mod, gone), f"{gone} ainda existe: o esquema deve ser comparado pelo SQL bruto"
     changed_index = variant("ix", STD)
     con = sqlite3.connect(changed_index)
     con.executescript("DROP INDEX ix_port; CREATE INDEX ix_port ON generators(listen_port, enabled);")
@@ -169,14 +199,14 @@ with tempfile.TemporaryDirectory(prefix="rc-ro-") as tmp:
     con.executescript("CREATE TABLE generators (id TEXT PRIMARY KEY, transport TEXT, listen_port TEXT, enabled INTEGER);")
     con.close()
     verdict, notes = mod.compare_schema(mod.schema_fingerprint(changed), mod.schema_fingerprint(snap))
-    assert verdict == "INCOMPATIVEL" and any("listen_port" in n for n in notes), notes
+    assert verdict == "INCOMPATIVEL" and any("table:generators" in n for n in notes), notes
     # CLI do modo schema e codigos de saida.
     cli = lambda db: subprocess.run([sys.executable, str(SCRIPT), "schema", "--snapshot", str(snap), "--db", str(db)],
                                     capture_output=True, text=True)
     r = cli(live)
     assert r.returncode == 0 and "ESQUEMA IGUAL" in r.stdout and "SNAPSHOT INTEGRO" in r.stdout, r
     r = cli(added)
-    assert r.returncode == 1 and "ESQUEMA ADITIVO" in r.stdout, r
+    assert r.returncode == 1 and "ESQUEMA INCOMPATIVEL" in r.stdout, r
     r = cli(changed)
     assert r.returncode == 1 and "ESQUEMA INCOMPATIVEL" in r.stdout, r
     assert digest(live) == before and digest(snap) == digest(snap)

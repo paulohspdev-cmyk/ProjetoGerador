@@ -136,17 +136,19 @@ Reinstalar o codigo anterior **nao** devolve o banco anterior. O esquema precisa
 
    **Qualquer diferenca nao reconhecida e INCOMPATIVEL.**
 
-   Duas definicoes so sao iguais em dois casos:
-   - o SQL bruto do `sqlite_master` e identico;
-   - ou ambos sao lidos por um lexico conservador e diferem apenas em espaco fora de literais e comentarios.
+   **Decisao M01, apos a revisao 08 do Q01:** o esquema so e `IGUAL` quando:
+   - o SQL bruto de cada objeto do `sqlite_master` e identico byte a byte;
+   - as colunas (`table_xinfo`) sao as mesmas;
+   - o `user_version` e o mesmo;
+   - nao ha objeto a mais nem a menos.
 
-   Literais e comentarios (`--` ate o fim da linha, `/* */`) sao comparados exatamente. Texto que o lexico nao le com seguranca so vale com o bruto identico.
+   **Qualquer diferenca** e `INCOMPATIVEL`: espaco, comentario, caractere invisivel, coluna, tabela ou indice novo. Nao ha normalizacao nem lexico. O pior caso e uma restauracao desnecessaria, nunca um falso `IGUAL`.
 
    | Resultado | Acao |
    |---|---|
    | `SNAPSHOT CORROMPIDO` | **Parar.** Nao fazer rollback de banco; levar ao M01. |
    | `ESQUEMA IGUAL` | Rollback so de codigo: passo 3. |
-   | `ESQUEMA ADITIVO` ou `ESQUEMA INCOMPATIVEL` | Rollback coordenado: passo 4. O codigo anterior **nunca** sobe sobre o esquema novo. |
+   | `ESQUEMA INCOMPATIVEL` | Rollback coordenado: passo 4. O codigo anterior **nunca** sobe sobre o esquema novo. |
 
 3. **Esquema igual: so codigo.**
 
