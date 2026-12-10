@@ -450,6 +450,16 @@ def get_asset(asset_id: str) -> dict | None:
     return _row(row)
 
 
+def _ensure_asset_tag_free_of_generators(conn, tag: str, legacy_generator_id: str | None) -> None:
+    """Lado asset da invariante: tag não pode ser de outro gerador (RCG-06 B02)."""
+    row = conn.execute(
+        "SELECT id FROM generators WHERE tag=? COLLATE NOCASE AND id<>?",
+        (tag, str(legacy_generator_id or "")),
+    ).fetchone()
+    if row:
+        raise ValueError(f"Tag {tag} já é usada pelo gerador {row['id']}; escolha outra tag para o asset")
+
+
 def create_asset(data: dict, actor: str = "system") -> dict:
     init_domain_db()
     now = _now()
@@ -472,6 +482,8 @@ def create_asset(data: dict, actor: str = "system") -> dict:
         now,
     )
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # RCG-06 B02: checagem e gravação na mesma transação
+        _ensure_asset_tag_free_of_generators(conn, tag, legacy_generator_id=None)
         conn.execute(
             """INSERT INTO assets(id,tag,name,kind,site,site_id,customer,enabled,metadata_json,created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
@@ -511,6 +523,13 @@ def update_asset(asset_id: str, patch: dict, actor: str = "system") -> dict | No
     values.append(_now())
     values.append(current["id"])
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # RCG-06 B02: checagem e gravação na mesma transação
+        if "tag" in patch and patch.get("tag") is not None:
+            _ensure_asset_tag_free_of_generators(
+                conn,
+                str(patch["tag"]).strip().upper(),
+                legacy_generator_id=current.get("legacy_generator_id"),
+            )
         conn.execute(f"UPDATE assets SET {', '.join(fields)} WHERE id=?", values)
     db.add_audit(actor, "update", "asset", current["id"], ",".join(detail))
     return get_asset(current["id"])
