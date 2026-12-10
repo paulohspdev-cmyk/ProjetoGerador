@@ -1,14 +1,15 @@
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 
-from . import domain_store, ibcom_web, ig4_prod, ignt_basebox, il4_amf25, icnt
+from . import db, domain_store, ibcom_web, ig4_prod, ignt_basebox, il4_amf25, icnt
 from .binding_store import load_runtime_bindings
 from .config import CONTROL_SOCKET
 from .controller_library import (
     command_firmware_approval,
-    command_homologation_block,
+    command_homologation_decision,
     pack_for_model,
     pack_is_production_ready,
 )
@@ -18,15 +19,41 @@ COMMAND_ACTIONS = frozenset({
     "mcb_open", "mcb_close", "gcb_open", "gcb_close", "paralleling",
 })
 
-def require_pack_command_homologation(pack: dict, action: str) -> None:
-    """Toda ação de comando exige a homologação declarada no próprio pack (RCG-07 FAB-0089).
+def require_pack_command_homologation(pack: dict, action: str, generator_id: object = None) -> dict:
+    """Toda ação de comando exige a homologação declarada no próprio pack (RCG-07 FAB-0089, H05).
 
-    Regra única em controller_library.command_homologation_block (capability, contrato em
-    ``commands`` e fieldState permitido); allowlist e gate de ambiente apenas restringem.
+    Regra única em controller_library.command_homologation_decision: operação normal só com
+    fieldState field_validated; 1ª validação só em modo de validação em campo configurado para
+    o gerador. Allowlist e gate de ambiente apenas restringem. Devolve a decisão (modo).
     """
-    reason = command_homologation_block(pack, action)
-    if reason is not None:
-        raise ValueError(f"Controle bloqueado: {reason}")
+    decision = command_homologation_decision(pack, action, generator_id)
+    if not decision["allowed"]:
+        raise ValueError(f"Controle bloqueado: {decision['reason']}")
+    return decision
+
+
+def _audit_field_validation_use(generator: dict, action: str, contract: dict) -> None:
+    """Cada comando liberado pelo modo de validação em campo fica na auditoria ANTES do envio.
+
+    Sem registro não há envio (fail-closed, nada escrito).
+    """
+    if contract.get("homologationMode") != "field_validation":
+        return
+    expires = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(contract.get("fieldValidationExpiresAt") or 0))
+    )
+    try:
+        db.add_audit(
+            "system",
+            f"command_{action}_field_validation_mode",
+            "generator",
+            str(generator.get("id") or ""),
+            f"{action.upper()} liberado pelo modo de validação em campo; janela expira {expires}",
+        )
+    except Exception as exc:
+        raise ValueError(
+            "Controle bloqueado: uso do modo de validação em campo não pôde ser registrado na auditoria"
+        ) from exc
 
 
 def _validated_binding(generator: dict) -> dict:
@@ -223,7 +250,7 @@ def command_contract(generator: dict, action: str) -> tuple[dict, dict]:
     pack = pack_for_model(generator.get("controller_model") or "")
     if not pack or not pack_is_production_ready(pack):
         raise ValueError("Controle bloqueado: Controller Pack não está pronto para produção")
-    require_pack_command_homologation(pack, action)
+    decision = require_pack_command_homologation(pack, action, generator.get("id"))
     basebox_documented = bool(
         action in ignt_basebox.ACTIONS
         and ignt_basebox.is_target(generator)
@@ -281,6 +308,11 @@ def command_contract(generator: dict, action: str) -> tuple[dict, dict]:
     if not il4_documented:
         _validated_controller_firmware(generator, pack)
     _validated_binding(generator)
+    contract = {
+        **contract,
+        "homologationMode": decision["mode"],
+        "fieldValidationExpiresAt": decision["expiresAt"],
+    }
     return pack, contract
 
 
@@ -335,6 +367,7 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
 
     timeout = float(contract.get("timeoutSeconds") or 20)
     wait_seconds = min(timeout + COMMAND_PIPELINE_MARGIN_SECONDS, COMMAND_RESPONSE_BUDGET_SECONDS)
+    _audit_field_validation_use(generator, action, contract)
     payload = {
         "device": rapid_device,
         "action": action,

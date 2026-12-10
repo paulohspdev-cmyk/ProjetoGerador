@@ -10,6 +10,7 @@ commands e fieldState de validação em campo registrado; o gate de ambiente soz
 import asyncio
 import os
 import tempfile
+import time
 from pathlib import Path
 
 tmp = tempfile.TemporaryDirectory(prefix="rc-command-gate-")
@@ -18,6 +19,7 @@ os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "command-gate.db")
 os.environ["RC_ENABLE_IG200_CONTROL"] = "0"
 os.environ["RC_ENABLE_IG4_PROD_CONTROL"] = "1"
 os.environ["RC_IG4_PROD_ALLOWLIST"] = "gen-933f3fc0da8a,gen-cf7f82dd398a"
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS", None)
 
 from app import control  # noqa: E402
 from app.controller_library import list_controller_packs, pack_for_model  # noqa: E402
@@ -32,6 +34,11 @@ G202 = {
     "modbus_unit": 4, "rapid_device_num": 205,
 }
 G203 = {**G202, "id": "gen-cf7f82dd398a", "tag": "G-203", "modbus_unit": 3, "rapid_device_num": 206}
+IG200_FOR_WINDOW = {
+    "id": "gen-ig200", "tag": "GEN200", "enabled": True, "controller_type": "COMAP",
+    "controller_model": "InteliGen 200", "transport": "reverse_tcp", "listen_port": 15001,
+    "modbus_unit": 1, "rapid_device_num": 200,
+}
 
 # 1) Cenário real da VM (gate ligado + allowlist com G-202/G-203): START e STOP BLOQUEADOS.
 for generator in (G202, G203):
@@ -62,25 +69,69 @@ for action in ("start", "stop"):
 assert sent == [], sent
 print("IG4 200: nenhum comando enviado ao socket de controle: OK")
 
-# 3) Regra por pack, sobre TODOS os packs de produção do repositório (tabela de política).
+# 3) Regra por pack, sobre TODOS os packs de produção (H05): operação normal só IG200.
 verdicts = {}
 for pack in list_controller_packs():
     if pack.get("lifecycle") != "production":
         continue
     for action in ("start", "stop"):
         try:
-            control.require_pack_command_homologation(pack, action)
+            control.require_pack_command_homologation(pack, action, "gen-qualquer")
             verdicts[(pack["model"], action)] = "liberado"
         except ValueError:
             verdicts[(pack["model"], action)] = "bloqueado"
-expected_open = {"InteliGen 200", "InteliGen NT BaseBox", "InteliLite 4 AMF 25", "InteliCompact NT"}
 for (model, action), verdict in sorted(verdicts.items()):
-    capabilities = pack_for_model(model)["capabilities"]
-    should_open = any(model.casefold() == item.casefold() for item in expected_open)
-    assert (verdict == "liberado") == should_open, (model, action, verdict, capabilities)
-    assert verdict == "bloqueado" or capabilities.get(action) is True
-print("Política por pack: liberado só IG200, BaseBox, IL4 AMF25 e ICNT (capability + commands + "
-      f"fieldState); {sum(v == 'bloqueado' for v in verdicts.values())} combinações bloqueadas: OK")
+    assert (verdict == "liberado") == (model == "InteliGen 200"), (model, action, verdict)
+print("Política por pack em operação normal: liberado só IG200 (field_validated); "
+      f"{sum(v == 'bloqueado' for v in verdicts.values())} combinações bloqueadas, BaseBox/IL4/ICNT "
+      "pendentes incluídos (H05): OK")
+
+# 3b) Modo de validação em campo: só o gerador configurado, com janela, e cada uso auditado
+# antes do envio; sem auditoria não há envio.
+from datetime import datetime, timezone  # noqa: E402
+
+expiry = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+os.environ["RC_FIELD_VALIDATION_WINDOWS"] = f"gen-basebox@{expiry}"
+basebox_pack = pack_for_model("InteliGen NT BaseBox")
+decision = control.require_pack_command_homologation(basebox_pack, "start", "gen-basebox")
+assert decision["mode"] == "field_validation", decision
+try:
+    control.require_pack_command_homologation(basebox_pack, "start", "gen-outro")
+    raise AssertionError("janela de outro gerador não pode liberar")
+except ValueError as exc:
+    assert "modo de validação em campo" in str(exc), exc
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS")
+try:
+    control.require_pack_command_homologation(basebox_pack, "start", "gen-basebox")
+    raise AssertionError("sem janela configurada não pode liberar")
+except ValueError:
+    pass
+
+audits = []
+original_command_contract = control.command_contract
+field_contract = {**original_command_contract(IG200_FOR_WINDOW, "start")[1],
+                  "homologationMode": "field_validation", "fieldValidationExpiresAt": time.time() + 3600}
+control.command_contract = lambda generator, action: ({}, field_contract)
+control.db.add_audit = lambda *args: audits.append(args)
+sent.clear()
+asyncio.run(control.send_homologated_command(IG200_FOR_WINDOW, "start"))
+assert len(sent) == 1 and len(audits) == 1 and audits[0][1] == "command_start_field_validation_mode", audits
+
+
+def broken_audit(*args):
+    raise RuntimeError("database is locked")
+
+
+control.db.add_audit = broken_audit
+try:
+    asyncio.run(control.send_homologated_command(IG200_FOR_WINDOW, "start"))
+    raise AssertionError("sem auditoria o modo de validação não pode enviar")
+except ValueError as exc:
+    assert "auditoria" in str(exc), exc
+assert len(sent) == 1, sent
+control.command_contract = original_command_contract
+print("Modo de validação em campo: só gerador configurado; uso auditado antes do envio; "
+      "falha de auditoria = nada enviado: OK")
 
 # 4) Cada condição isolada bloqueia sozinha (pack sintético).
 base = {
