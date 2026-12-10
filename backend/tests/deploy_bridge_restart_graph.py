@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-") as tmp:
         target.write_text(text, encoding="utf-8")
 
     write("infrastructure/systemd/rc-geradores-bridge.service",
-          "[Service]\nExecStart=/opt/x/.venv/bin/python -m app.entry\n")
+          "[Service]\nWorkingDirectory=/opt/x/backend\nExecStart=/opt/x/.venv/bin/python -m app.entry\n")
     write("backend/app/__init__.py", "CONST = 1\n")
     write("backend/app/entry.py", "from . import alpha\nfrom .beta import B\nimport app.gamma\nfrom app import delta, CONST\n")
     write("backend/app/alpha.py", "from app.epsilon import E\n")
@@ -86,14 +86,14 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-") as tmp:
 
     # O ExecStart manda: trocar o modulo de entrada muda o grafo.
     write("infrastructure/systemd/rc-geradores-bridge.service",
-          "[Service]\nExecStart=/opt/x/.venv/bin/python -m app.unrelated\n")
+          "[Service]\nWorkingDirectory=/opt/x/backend\nExecStart=/opt/x/.venv/bin/python -m app.unrelated\n")
     assert "backend/app/entry.py" not in listed("--root", tmp)
 
     # 3. Modo git: dependencia removida no release novo ainda reinicia (uniao old+new).
     if shutil.which("git"):
         git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t"]
         write("infrastructure/systemd/rc-geradores-bridge.service",
-              "[Service]\nExecStart=/opt/x/.venv/bin/python -m app.entry\n")
+              "[Service]\nWorkingDirectory=/opt/x/backend\nExecStart=/opt/x/.venv/bin/python -m app.entry\n")
         subprocess.run([*git, "init", "-q"], check=True)
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-qm", "old"], check=True)
@@ -149,7 +149,7 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-init-") as tmp:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
-    put("infrastructure/systemd/rc-geradores-bridge.service", "[Service]\nExecStart=/x/python -m app.entry\n")
+    put("infrastructure/systemd/rc-geradores-bridge.service", "[Service]\nWorkingDirectory=/opt/x/backend\nExecStart=/x/python -m app.entry\n")
     put("backend/app/__init__.py", "from .helper import VALUE\n")
     put("backend/app/entry.py", "from app import VALUE\nfrom .sub.mod import X\n")
     put("backend/app/helper.py", "from . import deep\nVALUE = 1\n")
@@ -173,6 +173,69 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-init-") as tmp:
     (base / "backend/app/helper.py").unlink()
     gone = run("--root", tmp, "--changed-from-stdin", stdin="backend/app/helper.py\n")
     assert gone.returncode == 2 and "obrigatoria ausente" in gone.stderr, gone
+
+# 3c. Q01 revisao 04: resolucao pelo caminho real, como o import do Python.
+with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-homonimo-") as tmp:
+    base = Path(tmp)
+
+    def put(path: str, text: str) -> None:
+        target = base / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    unit = "[Service]\nWorkingDirectory=/opt/x/backend\nExecStart=/x/python -m app.entry\n"
+    put("infrastructure/systemd/rc-geradores-bridge.service", unit)
+    put("backend/app/__init__.py", "")
+    put("backend/app/entry.py", "from . import dep\n")
+    put("backend/app/dep/__init__.py", "from .helper import VALUE\n")
+    put("backend/app/dep/helper.py", "VALUE = 1\n")
+    # O Python carrega o PACOTE (o analisador segue o mesmo caminho real).
+    loaded = subprocess.run([sys.executable, "-c", "import app.dep as d; print(d.__file__)"],
+                            cwd=base / "backend", capture_output=True, text=True, check=True).stdout
+    assert loaded.strip().endswith("__init__.py"), loaded
+    graph = listed("--root", tmp)
+    assert "backend/app/dep/__init__.py" in graph and "backend/app/dep/helper.py" in graph, graph
+    rc, hits = decide(["backend/app/dep/helper.py"], "--root", tmp)
+    assert rc == 0 and hits == ["backend/app/dep/helper.py"], "helper do pacote carregado preservou a bridge"
+    # Homonimo (pacote + modulo): ambiguo -> erro -> o deploy reinicia.
+    put("backend/app/dep.py", "VALUE = 2\n")
+    amb = run("--root", tmp, "--changed-from-stdin", stdin="backend/app/dep/helper.py\n")
+    assert amb.returncode == 2 and "ambiguo" in amb.stderr, amb
+    (base / "backend/app/dep.py").unlink()
+    # Variantes que o import carregaria e o AST nao le: erro.
+    for variant in ("dep.cpython-312-x86_64-linux-gnu.so", "dep.pyd", "entry.pyc"):
+        put(f"backend/app/{variant}", "")
+        bad = run("--root", tmp, "--changed-from-stdin", stdin="x\n")
+        assert bad.returncode == 2 and "nao analisavel" in bad.stderr, (variant, bad)
+        (base / f"backend/app/{variant}").unlink()
+    # `app` homonimo no diretorio de trabalho (backend/app.py) tambem e ambiguo.
+    put("backend/app.py", "")
+    amb = run("--root", tmp, "--changed-from-stdin", stdin="x\n")
+    assert amb.returncode == 2 and "ambiguo" in amb.stderr, amb
+    (base / "backend/app.py").unlink()
+    # sys.path vem do WorkingDirectory da unit: diretorio diferente = erro.
+    put("infrastructure/systemd/rc-geradores-bridge.service", unit.replace("/opt/x/backend", "/opt/x"))
+    bad = run("--root", tmp, "--changed-from-stdin", stdin="x\n")
+    assert bad.returncode == 2 and "WorkingDirectory" in bad.stderr, bad
+    put("infrastructure/systemd/rc-geradores-bridge.service", unit)
+    # Modo git (ls-tree) resolve igual ao modo diretorio.
+    if shutil.which("git"):
+        git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "pkg"], check=True)
+        rev1 = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        put("backend/app/dep/helper.py", "VALUE = 3\n")
+        subprocess.run([*git, "commit", "-qam", "helper"], check=True)
+        rev2 = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        rc, hits = decide(["backend/app/dep/helper.py"], "--repo", tmp, "--old", rev1, "--new", rev2)
+        assert rc == 0 and hits == ["backend/app/dep/helper.py"], hits
+        put("backend/app/dep.py", "VALUE = 2\n")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "homonimo"], check=True)
+        rev3 = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        amb = run("--repo", tmp, "--old", rev2, "--new", rev3, "--changed-from-stdin", stdin="backend/app/dep.py\n")
+        assert amb.returncode == 2 and "ambiguo" in amb.stderr, amb
 
 # 4. O deploy usa o analisador e nao a regex fixa; erro = restart (falha segura).
 deploy = DEPLOY.read_text(encoding="utf-8")

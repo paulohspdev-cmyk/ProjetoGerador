@@ -56,6 +56,27 @@ class Tree:
 
     def __init__(self, repo: str | None = None, rev: str | None = None, root: str | None = None):
         self.repo, self.rev, self.root = repo, rev, root
+        self._dirs: dict[str, set[str]] = {}
+
+    def listdir(self, directory: str) -> set[str]:
+        """Nomes (arquivos e diretorios) dentro de `directory` na revisao."""
+        if directory not in self._dirs:
+            if self.root is not None:
+                import os
+
+                target = os.path.join(self.root, directory)
+                self._dirs[directory] = set(os.listdir(target)) if os.path.isdir(target) else set()
+            else:
+                result = subprocess.run(
+                    ["git", "-c", f"safe.directory={self.repo}", "-C", self.repo, "ls-tree", "--name-only",
+                     f"{self.rev}", f"{directory}/"],
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(f"git ls-tree falhou em {self.rev}:{directory}")
+                names = result.stdout.decode("utf-8").splitlines()
+                self._dirs[directory] = {name.rsplit("/", 1)[-1] for name in names}
+        return self._dirs[directory]
 
     def read(self, path: str) -> str | None:
         if self.root is not None:
@@ -76,6 +97,10 @@ def entry_module(tree: Tree) -> str:
     unit = tree.read(UNIT_PATH)
     if unit is None:
         raise RuntimeError(f"{UNIT_PATH} ausente")
+    # `python -m` poe o WorkingDirectory em sys.path[0]: e ali que `app` e resolvido.
+    workdirs = [l.split("=", 1)[1].strip() for l in unit.splitlines() if l.strip().startswith("WorkingDirectory=")]
+    if not workdirs or workdirs[-1].rstrip("/").rsplit("/", 1)[-1] != APP_DIR.rsplit("/", 1)[0]:
+        raise RuntimeError(f"WorkingDirectory da unit {workdirs[-1:]} nao aponta para {APP_DIR.rsplit('/', 1)[0]}/")
     for line in unit.splitlines():
         line = line.strip()
         if line.startswith("ExecStart="):
@@ -92,13 +117,37 @@ def entry_module(tree: Tree) -> str:
 # (app/__init__.py), "bridge" e app.bridge, "sub.mod" e app.sub.mod.
 
 
+# Sufixos que o FileFinder do Python tambem carregaria para o mesmo nome. A ordem
+# real e: pacote (diretorio com __init__) > extensao (.so/.pyd) > .py > .pyc.
+_OTHER_SUFFIX = re.compile(r"\.(?:[A-Za-z0-9_.-]+\.)?(?:so|pyd)$|\.pyc$|\.pyw$")
+
+
 def module_file(tree: Tree, name: str) -> tuple[str, bool] | None:
-    """Arquivo do modulo e se ele e pacote (__init__.py)."""
-    base = f"{APP_DIR}/{name.replace('.', '/')}" if name else APP_DIR
-    if name and tree.read(f"{base}.py") is not None:
-        return f"{base}.py", False
-    if tree.read(f"{base}/__init__.py") is not None:
-        return f"{base}/__init__.py", True
+    """Arquivo que o Python carregaria para app.<name> e se e pacote.
+
+    Resolve pelo caminho real, na mesma precedencia do import. Layout ambiguo
+    (pacote e modulo homonimos) ou variante nao analisavel (extensao/bytecode)
+    e erro: o deploy reinicia a bridge em vez de adivinhar.
+    """
+    parts = ["app", *name.split(".")] if name else ["app"]
+    parent = "/".join([APP_DIR.rsplit("/", 1)[0], *parts[:-1]])
+    leaf = parts[-1]
+    entries = tree.listdir(parent)
+    is_package = leaf in entries and tree.read(f"{parent}/{leaf}/__init__.py") is not None
+    if leaf in entries and not is_package:
+        inner = tree.listdir(f"{parent}/{leaf}")
+        if any(n.startswith("__init__.") for n in inner):
+            raise RuntimeError(f"{parent}/{leaf}/ com __init__ nao analisavel: {sorted(n for n in inner if n.startswith('__init__.'))}")
+    module_py = f"{leaf}.py" in entries
+    others = sorted(n for n in entries if n.startswith(leaf + ".") and n != f"{leaf}.py" and _OTHER_SUFFIX.search(n[len(leaf):]))
+    if others:
+        raise RuntimeError(f"{join('app', name) or 'app'}: variante nao analisavel {others} em {parent}/")
+    if is_package and module_py:
+        raise RuntimeError(f"{join('app', name) or 'app'} ambiguo: {parent}/{leaf}/__init__.py e {parent}/{leaf}.py")
+    if is_package:
+        return f"{parent}/{leaf}/__init__.py", True
+    if module_py:
+        return f"{parent}/{leaf}.py", False
     return None
 
 
