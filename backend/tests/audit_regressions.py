@@ -1663,3 +1663,17 @@ rtu_session = subprocess.run(
 )
 assert rtu_session.returncode == 0, rtu_session.stdout
 print("Sessão RTU no reverse TCP (RCG-06 A01/A02): OK")
+
+# RCG-06 FAB-0071: convoy no caminho GET (reader .NET single-flight; GET não grava).
+rapid_convoy = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rapid_convoy.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert rapid_convoy.returncode == 0, rapid_convoy.stdout
+print("Convoy do caminho GET /api/generators e alarms (RCG-06 FAB-0071): OK")

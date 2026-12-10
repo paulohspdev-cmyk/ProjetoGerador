@@ -5,6 +5,31 @@ import { useAuth } from "@/features/auth/AuthProvider";
 import { rcApi, type BackupApi } from "@/lib/api";
 import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats } from "./kit";
 
+type BackupRow = BackupApi & { created_at?: number | undefined };
+
+export function formatBackupLocalTime(row: Pick<BackupRow, "when" | "created_at">): string {
+  if (typeof row.created_at === "number" && Number.isFinite(row.created_at) && row.created_at > 0) {
+    return new Date(row.created_at * 1000).toLocaleString("pt-BR");
+  }
+  const raw = (row.when || "").trim();
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/.exec(raw);
+  if (match) {
+    const [, dd, mm, yyyy, hh, mi, ss] = match;
+    const utcMs = Date.UTC(
+      Number(yyyy),
+      Number(mm) - 1,
+      Number(dd),
+      Number(hh),
+      Number(mi),
+      Number(ss),
+    );
+    if (Number.isFinite(utcMs)) {
+      return new Date(utcMs).toLocaleString("pt-BR");
+    }
+  }
+  return raw || "—";
+}
+
 export function BackupsV3Screen() {
   const { can } = useAuth();
   const admin = can("manageUsers");
@@ -93,7 +118,17 @@ export function BackupsV3Screen() {
           <ScadaTable
             rows={rows}
             columns={[
-              { label: "Quando", render: (r) => <span className="num">{r.when}</span> },
+              {
+                label: "Quando (hora local)",
+                render: (r) => (
+                  <span
+                    className="num"
+                    title={`Horário local (${Intl.DateTimeFormat().resolvedOptions().timeZone})`}
+                  >
+                    {formatBackupLocalTime(r as BackupRow)}
+                  </span>
+                ),
+              },
               { label: "Tipo", render: (r) => r.type },
               { label: "Tamanho", render: (r) => <span className="num">{r.size}</span> },
               {
