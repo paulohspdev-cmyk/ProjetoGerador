@@ -195,13 +195,24 @@ echo "Commit: ${COMMIT}"
 # demoram minutos para reconectar. Preservamos a bridge quando nenhum arquivo
 # do seu runtime/dependências mudou; alterações relevantes continuam forçando
 # restart normalmente.
+# RCG-07 FAB-0091 (E01 N10): o conjunto vem do grafo de imports do ExecStart da
+# unit (ops/bridge_restart_deps.py), calculado na revisão anterior e na nova.
+# Qualquer erro na análise mantém o restart (falha segura).
 CHANGED_FILES="$(git -c safe.directory="${BASE}" -C "${BASE}" diff --name-only "${PREV_HEAD}" "${COMMIT}")"
-if ! grep -Eq '^(backend/app/(bridge|bridge_runtime|config|controller_library|db|domain_store|ig4_lab|production_guard|traffic_store)\.py|rapid/|infrastructure/systemd/rc-geradores-bridge\.service|ops/configure_rapid_network\.sh)' <<<"${CHANGED_FILES}"; then
+BRIDGE_DEPS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bridge_restart_deps.py"
+BRIDGE_DEPS_RC=0
+BRIDGE_DEPS_HITS="$(python3 "${BRIDGE_DEPS_SCRIPT}" --repo "${BASE}" --old "${PREV_HEAD}" --new "${COMMIT}" --changed-from-stdin <<<"${CHANGED_FILES}")" || BRIDGE_DEPS_RC=$?
+if [[ ! -f "${BRIDGE_DEPS_SCRIPT}" ]]; then
+  log "BRIDGE SERÁ REINICIADA — ANALISADOR DE DEPENDÊNCIAS AUSENTE (FALHA SEGURA)"
+elif (( BRIDGE_DEPS_RC == 1 )); then
   BRIDGE_RESTART_NEEDED=0
   SWAP_SERVICES=(rc-geradores-provision rc-geradores-worker rc-geradores-api rc-geradores-frontend)
   log "BRIDGE PRESERVADA — RELEASE SEM ALTERAÇÃO NO RUNTIME DE COMUNICAÇÃO"
+elif (( BRIDGE_DEPS_RC == 0 )); then
+  log "BRIDGE SERÁ REINICIADA — RELEASE ALTERA RUNTIME/DEPENDÊNCIAS DE COMUNICAÇÃO:"
+  printf '  %s\n' ${BRIDGE_DEPS_HITS}
 else
-  log "BRIDGE SERÁ REINICIADA — RELEASE ALTERA RUNTIME/DEPENDÊNCIAS DE COMUNICAÇÃO"
+  log "BRIDGE SERÁ REINICIADA — ANÁLISE DE DEPENDÊNCIAS FALHOU (código ${BRIDGE_DEPS_RC}; FALHA SEGURA)"
 fi
 
 log "CRIANDO STAGING LIMPO"

@@ -36,6 +36,7 @@ TESTS=(
   network_discovery.py
   reconfigure_transaction.py
   domain_v3.py
+  deploy_bridge_restart_graph.py
   industrial_v3.py
   power_topology.py
   control_multi_device.py
