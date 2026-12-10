@@ -173,6 +173,34 @@ for svc in "${SERVICES[@]}"; do
   check_service "$svc"
 done
 
+# RCG-07 FAB-0091: metricas da bridge (contrato v1, docs/technical/BRIDGE_METRICS_CONTRACT.md).
+# Somente leitura. Bridge anterior ao contrato = INFO; violacao = ERRO; ALERTA nao falha.
+BRIDGE_STATUS_FILES=()
+[[ -f "${RC_BRIDGE_STATUS_FILE:-/run/rc-geradores/bridge-status.json}" ]] && BRIDGE_STATUS_FILES+=("${RC_BRIDGE_STATUS_FILE:-/run/rc-geradores/bridge-status.json}")
+for instance_status in /run/rc-geradores/bridge-*-status.json; do
+  [[ -f "$instance_status" ]] && BRIDGE_STATUS_FILES+=("$instance_status")
+done
+if [[ ${#BRIDGE_STATUS_FILES[@]} -eq 0 ]]; then
+  fail "status da bridge ausente em /run/rc-geradores"
+elif [[ ! -f "$BASE/ops/bridge_metrics_check.py" ]]; then
+  info "verificador de metricas da bridge ausente neste release"
+else
+  METRICS_RC=0
+  METRICS_OUT="$(python3 "$BASE/ops/bridge_metrics_check.py" "${BRIDGE_STATUS_FILES[@]}" 2>&1)" || METRICS_RC=$?
+  while IFS= read -r line; do
+    case "$line" in
+      ERRO\ *) fail "bridge metricas: ${line#ERRO }" ;;
+      ALERTA\ *) info "ALERTA bridge metricas: ${line#ALERTA }" ;;
+      OK\ *) ok "bridge ${line#OK }" ;;
+      INFO\ *) info "bridge ${line#INFO }" ;;
+      ?*) info "bridge metricas: $line" ;;
+    esac
+  done <<<"$METRICS_OUT"
+  if [[ $METRICS_RC -ne 0 && $METRICS_RC -ne 1 && $METRICS_RC -ne 3 ]]; then
+    fail "verificador de metricas da bridge terminou com codigo $METRICS_RC"
+  fi
+fi
+
 [[ -S "$CONTROL_SOCKET" ]] && ok "socket de controle presente: $CONTROL_SOCKET" || fail "socket de controle ausente: $CONTROL_SOCKET"
 [[ -S "$PROVISION_SOCKET" ]] && ok "socket de provisionamento presente: $PROVISION_SOCKET" || fail "socket de provisionamento ausente: $PROVISION_SOCKET"
 

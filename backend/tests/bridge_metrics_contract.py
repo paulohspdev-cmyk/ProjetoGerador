@@ -1,0 +1,123 @@
+"""Contrato de metricas da bridge v1 (RCG-07 FAB-0091, observabilidade).
+
+Valida ops/bridge_metrics_check.py (usado pelo ops/vm-smoke.sh) com status
+sinteticos: valido, legado, desatualizado, FDs acima de 75%, fila infinita,
+contadores incoerentes, Unit sem metricas, chave sensivel e porta duplicada
+entre instancias.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CHECK = ROOT / "ops" / "bridge_metrics_check.py"
+SMOKE = ROOT / "ops" / "vm-smoke.sh"
+DOC = ROOT / "docs" / "technical" / "BRIDGE_METRICS_CONTRACT.md"
+NOW = 1_800_000_000
+
+PCT = {"p50": 2.0, "p95": 8.0, "max": 40.0}
+VALID = {
+    "updatedAt": NOW - 5,
+    "pid": 1234,
+    "metricsVersion": 1,
+    "instance": None,
+    "process": {
+        "startedAt": NOW - 3600, "fds": 55, "fdLimit": 16384, "tasks": 120, "rssBytes": 60_000_000,
+        "loopLagMs": dict(PCT), "statusWriteMs": {"p50": 1.0, "p95": 3.0, "max": 9.0},
+        "reloads": 2, "reloadErrors": 0,
+    },
+    "admissionPorts": [],
+    "ports": [
+        {
+            "remotePort": 15001, "localPort": 25001, "connected": True,
+            "generators": [{"generatorId": "g1", "tag": "G-001", "unit": 1}],
+            "metrics": {
+                "sessions": {"accepted": 3, "rejected": {"allowlist": 1, "rateLimit": 0, "activeProtected": 0, "identity": 0, "other": 0},
+                             "replaced": 1, "closedFin": 1, "closedRst": 0, "closedIdle": 1},
+                "requests": {"total": 1000, "ok": 990, "exception": 4, "timeout": 3, "expired": 1, "rejectedQueueFull": 0, "framingError": 2},
+                "queue": {"depth": 0, "max": 3, "limit": 8, "waitMsP95": 12.0},
+                "latencyMs": {"p50": 180.0, "p95": 420.0, "max": 1900.0},
+                "lastValidResponseAt": NOW - 1,
+                "rapidClients": 1,
+            },
+            "units": [{"unit": 1, "requests": 1000, "ok": 990, "exception": 4, "timeout": 3, "crcError": 0,
+                       "lastOkAt": NOW - 1, "consecutiveFailures": 0, "backoffUntil": None}],
+        }
+    ],
+}
+
+
+def run(*statuses: dict) -> tuple[int, str]:
+    with tempfile.TemporaryDirectory(prefix="rc-metrics-") as tmp:
+        paths = []
+        for index, status in enumerate(statuses):
+            path = Path(tmp, f"s{index}.json")
+            path.write_text(json.dumps(status), encoding="utf-8")
+            paths.append(str(path))
+        result = subprocess.run([sys.executable, str(CHECK), "--now", str(NOW), *paths], capture_output=True, text=True)
+        return result.returncode, result.stdout + result.stderr
+
+
+def mutated(fn) -> dict:
+    status = copy.deepcopy(VALID)
+    fn(status)
+    return status
+
+
+rc, out = run(VALID)
+assert rc == 0 and "OK metricas v1" in out, out
+
+legacy = mutated(lambda s: [s.pop(k) for k in ("metricsVersion", "process", "instance")])
+rc, out = run(legacy)
+assert rc == 3 and "anterior ao contrato" in out, out
+
+cases = {
+    "desatualizado": (lambda s: s.update(updatedAt=NOW - 120), "status desatualizado"),
+    "fds": (lambda s: s["process"].update(fds=13000), "acima de 75%"),
+    "fila infinita": (lambda s: s["ports"][0]["metrics"]["queue"].update(limit=0), "fila deve ser finita"),
+    "fila > 8": (lambda s: s["ports"][0]["metrics"]["queue"].update(limit=64), "fila deve ser finita"),
+    "profundidade": (lambda s: s["ports"][0]["metrics"]["queue"].update(depth=9, limit=8), "acima do limite"),
+    "contadores": (lambda s: s["ports"][0]["metrics"]["requests"].update(ok=2000), "maiores que total"),
+    "negativo": (lambda s: s["ports"][0]["metrics"]["requests"].update(timeout=-1), "contador deve ser inteiro"),
+    "percentis": (lambda s: s["ports"][0]["metrics"]["latencyMs"].update(p95=5000.0), "percentis fora de ordem"),
+    "unit ausente": (lambda s: s["ports"][0].update(units=[]), "sem metricas por controladora"),
+    "porta sem metricas": (lambda s: s["ports"][0].pop("metrics"), "metrics: ausente"),
+    "payload": (lambda s: s["ports"][0]["metrics"].update(lastPayloadHex="010300000002"), "chave proibida"),
+    "credencial": (lambda s: s["process"].update(accessCode="x"), "chave proibida"),
+    "versao": (lambda s: s.update(metricsVersion=2), "metricsVersion"),
+    "processo": (lambda s: s["process"].pop("fdLimit"), "campos ausentes"),
+}
+for name, (fn, expected) in cases.items():
+    rc, out = run(mutated(fn))
+    assert rc == 1 and expected in out, f"{name}: rc={rc} {out}"
+
+# Alertas (H08) nao falham o smoke.
+rc, out = run(mutated(lambda s: s["process"].update(loopLagMs={"p50": 5.0, "p95": 25.0, "max": 200.0})))
+assert rc == 0 and "ALERTA" in out and "p95 25.0" in out and "max 200.0" in out, out
+
+# Multi-instancia: a mesma porta em duas instancias e erro.
+a = mutated(lambda s: s.update(instance="a"))
+b = mutated(lambda s: s.update(instance="b"))
+rc, out = run(a, b)
+assert rc == 1 and "duas instancias" in out, out
+b2 = mutated(lambda s: (s.update(instance="b"), s["ports"][0].update(remotePort=15002, localPort=25002)))
+rc, out = run(a, b2)
+assert rc == 0, out
+
+# vm-smoke usa o verificador, mapeia os codigos e cobre as instancias.
+smoke = SMOKE.read_text(encoding="utf-8")
+assert "bridge_metrics_check.py" in smoke and "/run/rc-geradores/bridge-*-status.json" in smoke
+assert "METRICS_RC -ne 3" in smoke, "bridge legada (codigo 3) nao pode falhar o smoke"
+# O documento descreve cada campo validado.
+doc = DOC.read_text(encoding="utf-8")
+for field in ("metricsVersion", "loopLagMs", "fdLimit", "rejectedQueueFull", "framingError", "consecutiveFailures", "rapidClients", "closedIdle"):
+    assert re.search(r"`[^`]*\b" + field + r"\b[^`]*`", doc), f"campo {field} sem documentacao no contrato"
+
+print("RC Geradores bridge metrics contract: OK")
