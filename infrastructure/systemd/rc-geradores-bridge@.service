@@ -26,7 +26,10 @@ StartLimitIntervalSec=0
 [Service]
 # (d) Readiness e watchdog ATIVOS (RCG-07 FAB-0091; codigo E01 1181b27):
 # - READY=1 so depois do socket de controle, do socket IG4 LAB e dos listeners da 1a
-#   reconciliacao: com Before=scadacomm6, o Rapid so parte com as 250xx abertas;
+#   reconciliacao (E01 f23dbba): 1a reconciliacao falha, ou portas configuradas com 0
+#   listeners = SEM READY (TimeoutStartSec derruba e reinicia com backoff); portas
+#   parciais = READY + STATUS=degraded:<portas>. Com Before=scadacomm6, o Rapid so
+#   parte com as 250xx abertas;
 # - WATCHDOG=1 de uma task do proprio event loop a cada min(WatchdogSec/3, 10 s) = 10 s:
 #   loop travado por 30 s -> systemd aborta (SIGABRT) e Restart=always sobe de novo;
 # - STOPPING=1 no encerramento. NotifyAccess=main: so o processo principal (o python;
