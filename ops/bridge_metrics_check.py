@@ -15,6 +15,7 @@ Linhas ALERTA nao falham. Qualquer excecao vira ERRO e codigo 1.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 
@@ -53,7 +54,10 @@ def is_count(value) -> bool:
 
 
 def is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and math.isfinite(value) and value >= 0
+    )
 
 
 def nullable(obj: dict, key: str, check, where: str, rep: Report, kind: str) -> None:
@@ -205,6 +209,11 @@ def check_status(status: dict, label: str, now: float, rep: Report) -> None:
                 rep.error(f"{where}: gerador {generator.get('tag')} (Unit {generator.get('unit')}) sem metricas por controladora")
 
 
+def _reject_constant(name: str):
+    """O json do Python aceita NaN/Infinity/-Infinity por padrao; o contrato nao."""
+    raise ValueError(f"{name} nao e numero JSON valido (NaN/Infinity proibidos)")
+
+
 def main(argv: list[str]) -> int:
     now = time.time()
     require_v1 = False
@@ -222,9 +231,9 @@ def main(argv: list[str]) -> int:
     for path in argv:
         try:
             with open(path, encoding="utf-8") as handle:
-                status = json.load(handle)
+                status = json.load(handle, parse_constant=_reject_constant)
         except (OSError, ValueError) as exc:
-            rep.error(f"{path}: status ilegivel: {type(exc).__name__}")
+            rep.error(f"{path}: status ilegivel: {type(exc).__name__}: {exc}")
             continue
         if not isinstance(status, dict):
             rep.error(f"{path}: status nao e objeto JSON")

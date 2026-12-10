@@ -131,6 +131,26 @@ for name, (fn, expected) in cases.items():
     rc, out = run(mutated(fn))
     assert rc == 1 and expected in out, f"{name}: rc={rc} {out}"
 
+# Q01 rev. 06: NaN/Infinity nunca sao aceitos (nem no JSON nem como numero).
+import math
+
+for label, setter in {
+    "waitMsP95 Infinity": lambda s: s["ports"][0]["metrics"]["queue"].update(waitMsP95=math.inf),
+    "latencia NaN": lambda s: s["ports"][0]["metrics"]["latencyMs"].update(p95=math.nan),
+    "lag -Infinity": lambda s: s["process"]["loopLagMs"].update(max=-math.inf),
+    "updatedAt Infinity": lambda s: s.update(updatedAt=math.inf),
+    "backoffUntil NaN": lambda s: s["ports"][0]["units"][0].update(backoffUntil=math.nan),
+}.items():
+    rc, out = run(mutated(setter))  # json.dumps escreve NaN/Infinity literais
+    assert rc == 1 and ("NaN/Infinity proibidos" in out), f"{label}: rc={rc} {out}"
+# E a checagem numerica rejeita nao-finitos mesmo vindos de outro parser.
+spec = __import__("importlib.util").util.spec_from_file_location("bridge_metrics_check", CHECK)
+checker = __import__("importlib.util").util.module_from_spec(spec)
+spec.loader.exec_module(checker)
+for value in (math.inf, -math.inf, math.nan):
+    assert not checker.is_number(value), value
+assert checker.is_number(0) and checker.is_number(1.5) and not checker.is_number(True)
+
 # Status que nao e objeto, legado com --require-v1 e excecao interna: sempre 1 com ERRO.
 rc, out = run(None)
 assert rc == 1 and "nao e objeto" in out, out

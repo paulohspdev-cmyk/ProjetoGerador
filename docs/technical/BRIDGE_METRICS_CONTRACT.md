@@ -20,6 +20,7 @@ Convencoes:
 
 - **Tipos estritos.** `metricsVersion` e o inteiro `1`: `true`, `"1"` e `1.0` sao recusados.
 - Booleano nunca vale como numero, e texto nunca vale como numero.
+- Todo numero e finito. `NaN`, `Infinity` e `-Infinity` sao recusados: no JSON, que pelo padrao nao os admite, e na checagem numerica (`math.isfinite`).
 - Campos anulaveis aceitam o tipo indicado ou `null`:
   - `instance`: texto nao vazio;
   - `lastValidResponseAt` e `lastOkAt`: epoch inteiro;
