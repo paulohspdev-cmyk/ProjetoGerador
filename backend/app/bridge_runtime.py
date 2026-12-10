@@ -841,8 +841,11 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self._rtu_dirty = True
         self._rtu_stale.setdefault(int(unit), set()).add((int(function), int(byte_count)))
 
-    async def _read_rtu_frame(self, reader, deadline: float):
-        """Lê um frame RTU completo com CRC válido: (unit, function, byte_count|None, frame)."""
+    async def _read_rtu_frame(self, reader, deadline: float, allow_echo: bool = False):
+        """Lê um frame RTU completo com CRC válido: (unit, function, byte_count|None, frame).
+
+        ``allow_echo`` (só no caminho privilegiado): aceita eco FC06/FC16 de 8 bytes.
+        """
         loop = asyncio.get_running_loop()
 
         async def read_exactly(count: int) -> bytes:
@@ -858,6 +861,10 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         unit, function = head[0], head[1]
         if function & 0x80:
             frame = head + await read_exactly(3)
+            _validate_rtu_crc(frame)
+            return unit, function, None, frame
+        if allow_echo and function in (6, 16):
+            frame = head + await read_exactly(6)
             _validate_rtu_crc(frame)
             return unit, function, None, frame
         if function not in bridge.READ_FUNCTIONS:
@@ -1116,145 +1123,85 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             "controle IG200 bloqueado no reverse TCP RTU; caminho Rapid disponível somente para FC03/FC04"
         )
 
-    async def _read_rtu_privileged_response(
-        self,
-        expected_unit: int,
-        expected_function: int,
-        expected_byte_count: int | None = None,
-    ) -> bytes:
+    async def _privileged_rtu_request_locked(self, unit: int, pdu: bytes, label: str) -> bytes:
+        """RCG-07 B2/N06: etapa de comando RTU (ICNT/IG4 LAB) DENTRO da barreira A01.
+
+        Mesmo par reader/writer do envio à resposta; drenagem até silêncio em sessão suja;
+        Unit bloqueado (timeout anterior, de leitura Rapid ou de comando) = recusa antes de
+        enviar; resposta com CRC, Unit/FC e forma exata da requisição (eco FC06/FC16 com o
+        mesmo endereço). Qualquer ambiguidade = falha fechada: leitura expirada bloqueia o Unit
+        (classe antiga), escrita expirada ou frame inesperado do mesmo Unit encerram a sessão.
+        """
+        if not pdu or pdu[0] not in {3, 6, 16}:
+            function = pdu[0] if pdu else 0
+            raise PermissionError(f"FC{function:02d} não permitida no {label}")
         reader = self.remote_reader
-        if reader is None:
+        writer = self.remote_writer
+        if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.rtu_timeout
-
-        async def read_exactly(count: int) -> bytes:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise asyncio.TimeoutError()
-            data = await asyncio.wait_for(reader.readexactly(count), remaining)
-            self.bytes_rx += len(data)
-            self.last_rx_at = int(time.time())
-            return data
-
-        while True:
-            head = await read_exactly(2)
-            unit, function = head[0], head[1]
-
-            if function & 0x80:
-                tail = await read_exactly(3)
-                frame = head + tail
-                _validate_rtu_crc(frame)
-                if unit == int(expected_unit) and function == (expected_function | 0x80):
-                    return frame[1:-2]
-                bridge.log(
-                    f"porta {self.remote_port}: descartando exceção RTU atrasada "
-                    f"Unit {unit} FC{function:02X}; esperado Unit {int(expected_unit)} "
-                    f"FC{expected_function:02d}"
+        unit = int(unit)
+        function = int(pdu[0])
+        try:
+            self._rtu_session_state()
+            if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
+                await self._drain_rtu_until_quiet(reader, writer)
+                self._check_rtu_pair(reader, writer, "após a drenagem")
+                self._rtu_dirty = False
+            if unit in self._rtu_stale:
+                self.rtu_blocked_without_probe += 1
+                raise RtuUnitBlocked(
+                    f"Unit {unit} bloqueado (resposta antiga possível); {label} recusado sem envio"
                 )
-                continue
-
-            if function in bridge.READ_FUNCTIONS:
-                byte_count_raw = await read_exactly(1)
-                byte_count = byte_count_raw[0]
-                if byte_count <= 0 or byte_count > 250:
-                    raise ValueError(f"byte count RTU inválido: {byte_count}")
-                tail = await read_exactly(byte_count + 2)
-                frame = head + byte_count_raw + tail
-                _validate_rtu_crc(frame)
-
-                matches = (
-                    unit == int(expected_unit)
-                    and function == int(expected_function)
-                    and (
-                        expected_byte_count is None
-                        or byte_count == int(expected_byte_count)
+            self._check_rtu_pair(reader, writer, "antes do envio")
+            frame = _rtu_frame(unit, pdu)
+            writer.write(frame)
+            await writer.drain()
+            self.bytes_tx += len(frame)
+            self.last_tx_at = int(time.time())
+            self._check_rtu_pair(reader, writer, "após o envio")
+            expected = bridge.expected_response_size(pdu)
+            deadline = asyncio.get_running_loop().time() + self.rtu_timeout
+            while True:
+                try:
+                    rx_unit, rx_function, byte_count, rx_frame = await self._read_rtu_frame(
+                        reader, deadline, allow_echo=True
                     )
-                )
-                if matches:
-                    return frame[1:-2]
-
-                bridge.log(
-                    f"porta {self.remote_port}: descartando leitura RTU atrasada no "
-                    f"caminho privilegiado Unit {unit} FC{function:02d} "
-                    f"byte_count={byte_count}; esperado Unit {int(expected_unit)} "
-                    f"FC{expected_function:02d}"
-                    + (
-                        f" byte_count={int(expected_byte_count)}"
-                        if expected_byte_count is not None
-                        else ""
-                    )
-                )
-                continue
-
-            if function in {6, 16}:
-                tail = await read_exactly(6)
-                frame = head + tail
-                _validate_rtu_crc(frame)
-                if unit == int(expected_unit) and function == int(expected_function):
-                    return frame[1:-2]
-                bridge.log(
-                    f"porta {self.remote_port}: descartando eco RTU atrasado "
-                    f"Unit {unit} FC{function:02d}; esperado Unit {int(expected_unit)} "
-                    f"FC{expected_function:02d}"
-                )
-                continue
-
-            raise PermissionError(
-                f"FC{function:02d} não permitida no caminho RTU privilegiado"
-            )
+                except asyncio.TimeoutError:
+                    self._check_rtu_pair(reader, writer, "durante a leitura")
+                    if function in bridge.READ_FUNCTIONS and expected is not None:
+                        self._mark_rtu_stale(reader, unit, function, expected - 2)
+                    else:
+                        # Eco de escrita pode chegar depois: sessão encerrada (nova sessão drena).
+                        await self.clear_remote(only_writer=writer)
+                    raise
+                self._check_rtu_pair(reader, writer, "durante a leitura")
+                if rx_unit != unit:
+                    self._log_discarded_rtu(rx_unit, rx_function, byte_count, "outro Unit")
+                    continue
+                response = rx_frame[1:-2]
+                try:
+                    bridge.validate_response_shape(pdu, response)
+                except ValueError as exc:
+                    # Mesmo Unit com função/forma de outra requisição: não há como correlacionar.
+                    self._log_discarded_rtu(rx_unit, rx_function, byte_count, "forma divergente")
+                    await self.clear_remote(only_writer=writer)
+                    raise RtuCorrelationLost(f"{label}: {exc}; sessão encerrada") from exc
+                self._check_rtu_pair(reader, writer, "antes de entregar a resposta")
+                return response
+        except (RtuSessionChanged, RtuUnitBlocked, RtuCorrelationLost, asyncio.TimeoutError):
+            raise
+        except Exception as exc:
+            if self.remote_reader is not reader or self.remote_writer is not writer:
+                raise RtuSessionChanged(
+                    f"durante {label} ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
 
     async def _icnt_privileged_request_locked(self, unit: int, pdu: bytes) -> bytes:
-        if not pdu or pdu[0] not in {3, 6, 16}:
-            function = pdu[0] if pdu else 0
-            raise PermissionError(
-                f"FC{function:02d} não permitida no executor InteliCompact NT"
-            )
-        writer = self.remote_writer
-        if self.remote_reader is None or writer is None or writer.is_closing():
-            raise ConnectionError("modem desconectado")
-
-        function = int(pdu[0])
-        frame = _rtu_frame(unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-
-        expected_byte_count = None
-        if function in bridge.READ_FUNCTIONS and len(pdu) >= 5:
-            register_count = struct.unpack(">H", pdu[3:5])[0]
-            expected_byte_count = int(register_count) * 2
-
-        return await self._read_rtu_privileged_response(
-            int(unit),
-            function,
-            expected_byte_count=expected_byte_count,
-        )
+        return await self._privileged_rtu_request_locked(unit, pdu, "executor InteliCompact NT")
 
     async def _ig4_lab_request_locked(self, unit: int, pdu: bytes) -> bytes:
-        if not pdu or pdu[0] not in {3, 6, 16}:
-            function = pdu[0] if pdu else 0
-            raise PermissionError(f"FC{function:02d} não permitida no socket IG4 LAB")
-        writer = self.remote_writer
-        if self.remote_reader is None or writer is None or writer.is_closing():
-            raise ConnectionError("modem desconectado")
-
-        frame = _rtu_frame(unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-        expected_byte_count = None
-        if int(pdu[0]) in bridge.READ_FUNCTIONS and len(pdu) >= 5:
-            register_count = struct.unpack(">H", pdu[3:5])[0]
-            expected_byte_count = int(register_count) * 2
-        return await self._read_rtu_privileged_response(
-            int(unit),
-            int(pdu[0]),
-            expected_byte_count=expected_byte_count,
-        )
+        return await self._privileged_rtu_request_locked(unit, pdu, "socket IG4 LAB")
 
     async def _ig4_lab_read_locked(self, unit: int, address: int, count: int = 1) -> list[int]:
         response = await self._ig4_lab_request_locked(unit, bridge.read_holding_pdu(address, count))

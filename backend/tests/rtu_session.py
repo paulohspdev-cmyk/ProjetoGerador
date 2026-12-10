@@ -377,3 +377,12 @@ _b1 = _b1_subprocess.run(
 )
 assert _b1.returncode == 0, _b1.stdout
 print("Resposta MBAP presa à sessão/forma (RCG-07 B1): OK")
+
+# RCG-07 B2/N06: caminho RTU privilegiado dentro da barreira A01 (processo separado).
+_b2 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "rtu_privileged_barrier.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _b2.returncode == 0, _b2.stdout
+print("Caminho RTU privilegiado na barreira A01 (RCG-07 B2/N06): OK")
