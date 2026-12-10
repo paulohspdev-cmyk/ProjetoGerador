@@ -19,6 +19,11 @@ _STATUS_FILE = Path(os.environ.get("RC_IBCOM_WEB_STATUS_FILE", "/var/lib/rc-gera
 _CACHE_TTL = max(3.0, float(os.environ.get("RC_IBCOM_WEB_CACHE_TTL", "5")))
 _STALE_AFTER = max(_CACHE_TTL * 3, float(os.environ.get("RC_IBCOM_WEB_STALE_SECONDS", "20")))
 _RETRY_AFTER = max(10.0, float(os.environ.get("RC_IBCOM_WEB_RETRY_SECONDS", "60")))
+# Incidente FAB-0071: falhas seguidas espaçam a nova tentativa (60 s, 120 s, 240 s, ... até
+# RC_IBCOM_WEB_RETRY_MAX_SECONDS) e cada página tem teto de bytes e de tempo total.
+_RETRY_MAX = max(_RETRY_AFTER, float(os.environ.get("RC_IBCOM_WEB_RETRY_MAX_SECONDS", "300")))
+_PAGE_MAX_BYTES = 256 * 1024
+_PAGE_DEADLINE = 8.0
 
 _cache: dict[str, dict] = {}
 _sessions: dict[str, "_Session"] = {}
@@ -79,22 +84,43 @@ def supports(generator: dict) -> bool:
     )
 
 
+_INNER_TAG = re.compile(r"<[^<>]*>")
+_TABLE_TAG = re.compile(r"<(/?)(tr|td|th)\b[^<>]*>", re.I)
+
+
 def _strip(cell: str) -> str:
-    value = re.sub(r"<[^>]+>", " ", cell)
+    value = _INNER_TAG.sub(" ", cell)
     value = html.unescape(value)
     return re.sub(r"\s+", " ", value).strip()
 
 
 def _rows(page: str) -> dict[str, str]:
+    """Extrai pares (rótulo, valor) das linhas <tr> em tempo LINEAR.
+
+    Incidente FAB-0071: a versão com ``<tr[^>]*>(.*?)</tr>`` ficava quadrática numa página
+    truncada (muitos ``<tr`` sem ``</tr>``, comum quando o IB-COM corta a resposta) e as
+    threads de fundo giravam a 100% de CPU. Aqui cada tag é visitada uma vez; linha sem
+    ``</tr>`` e célula sem ``</td>``/``</th>`` são descartadas, como antes.
+    """
     out: dict[str, str] = {}
-    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, flags=re.I | re.S):
-        cells = [
-            _strip(cell)
-            for cell in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, flags=re.I | re.S)
-        ]
-        cells = [cell for cell in cells if cell]
-        if len(cells) >= 2 and cells[0] not in {"Scada", "Groups"}:
-            out[cells[0]] = cells[1]
+    row: list[str] | None = None
+    cell_start: int | None = None
+    for match in _TABLE_TAG.finditer(page):
+        closing, tag = match.group(1) == "/", match.group(2).lower()
+        if tag == "tr":
+            if closing and row is not None:
+                cells = [cell for cell in row if cell]
+                if len(cells) >= 2 and cells[0] not in {"Scada", "Groups"}:
+                    out[cells[0]] = cells[1]
+            row = None if closing else []
+            cell_start = None
+        elif row is not None:
+            if closing:
+                if cell_start is not None:
+                    row.append(_strip(page[cell_start:match.start()]))
+                cell_start = None
+            else:
+                cell_start = match.end()
     return out
 
 
@@ -127,8 +153,24 @@ class _Session:
             method="POST" if data is not None else "GET",
             headers={"Connection": "close", "User-Agent": "RC-Geradores/IBCOM-readonly"},
         )
+        deadline = time.monotonic() + _PAGE_DEADLINE
+        chunks: list[bytes] = []
+        size = 0
         with self.opener.open(request, timeout=3.5) as response:
-            return response.read().decode("latin1", "ignore")
+            # Teto de tempo total e de tamanho: o timeout do socket vale por recv, então um
+            # IB-COM que goteja bytes prenderia a sessão indefinidamente.
+            while True:
+                # read1: devolve o que chegou num único recv (read(n) esperaria n bytes).
+                chunk = response.read1(16384)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > _PAGE_MAX_BYTES:
+                    raise RuntimeError(f"página IB-COM {path} excede {_PAGE_MAX_BYTES} bytes")
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"página IB-COM {path} excedeu {_PAGE_DEADLINE:.0f}s")
+        return b"".join(chunks).decode("latin1", "ignore")
 
     @staticmethod
     def _needs_login(page: str) -> bool:
@@ -249,8 +291,13 @@ def _write_status(generator_id: str, *, ok: bool, error: str = "", data: dict | 
         pass
 
 
+def _retry_after(failures: int) -> float:
+    return min(_RETRY_MAX, _RETRY_AFTER * (2 ** max(0, int(failures) - 1)))
+
+
 def _refresh(generator: dict) -> None:
     generator_id = str(generator["id"])
+    entry = {"at": time.monotonic(), "data": None, "error": "refresh IB-COM interrompido", "refreshing": False}
     try:
         with _guard:
             session = _sessions.get(generator_id)
@@ -269,15 +316,29 @@ def _refresh(generator: dict) -> None:
         # the controller asks for login again.
         entry = {"at": time.monotonic(), "data": None, "error": str(exc), "refreshing": False}
         _write_status(generator_id, ok=False, error=str(exc))
-        LOG.warning("IB-COM telemetry refresh failed for %s: %s", generator_id, exc)
-    with _guard:
-        previous = _cache.get(generator_id) or {}
-        if entry["data"] is None and previous.get("data"):
-            entry["data"] = previous["data"]
-            entry["data_at"] = previous.get("data_at", previous.get("at"))
-        else:
-            entry["data_at"] = entry["at"]
-        _cache[generator_id] = entry
+    finally:
+        # Sempre grava a entrada e libera 'refreshing', mesmo em erro inesperado; falhas
+        # seguidas aumentam o intervalo até a próxima tentativa (backoff).
+        with _guard:
+            previous = _cache.get(generator_id) or {}
+            if entry["data"] is None:
+                entry["failures"] = int(previous.get("failures") or 0) + 1
+                entry["retry_after"] = _retry_after(entry["failures"])
+                if previous.get("data"):
+                    entry["data"] = previous["data"]
+                    entry["data_at"] = previous.get("data_at", previous.get("at"))
+                else:
+                    entry["data_at"] = entry["at"]
+            else:
+                entry["failures"] = 0
+                entry["data_at"] = entry["at"]
+            entry["refreshing"] = False
+            _cache[generator_id] = entry
+        if entry["error"]:
+            LOG.warning(
+                "IB-COM telemetry refresh failed for %s (%d seguidas; nova tentativa em %.0fs): %s",
+                generator_id, entry["failures"], entry["retry_after"], entry["error"],
+            )
 
 
 def telemetry(generator: dict) -> tuple[dict | None, str]:
@@ -303,7 +364,7 @@ def telemetry(generator: dict) -> tuple[dict | None, str]:
             entry
             and entry.get("error")
             and entry.get("at")
-            and now - float(entry["at"]) < _RETRY_AFTER
+            and now - float(entry["at"]) < float(entry.get("retry_after") or _RETRY_AFTER)
         )
         if not retry_blocked and (not entry or not entry.get("refreshing")):
             if entry:
@@ -338,8 +399,11 @@ def start_background(generator_provider) -> None:
                     _background_stop.wait(5.0)
                     continue
                 for generator in generators:
-                    if supports(generator):
-                        telemetry(generator)
+                    try:
+                        if supports(generator):
+                            telemetry(generator)
+                    except Exception as exc:  # noqa: BLE001 - o laço de fundo nunca morre
+                        LOG.warning("IB-COM background telemetry failed: %s", exc)
                 _background_stop.wait(max(1.0, _CACHE_TTL))
 
         _background_thread = threading.Thread(
