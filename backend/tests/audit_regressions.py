@@ -1649,3 +1649,17 @@ command_guards = subprocess.run(
 )
 assert command_guards.returncode == 0, command_guards.stdout
 print("Travas de comando na bridge (RCG-06 A03/M01/M02): OK")
+
+# RCG-06 A01/A02: sessão Modbus RTU transparente no reverse TCP.
+rtu_session = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rtu_session.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env=bridge_stop_env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=120,
+    check=False,
+)
+assert rtu_session.returncode == 0, rtu_session.stdout
+print("Sessão RTU no reverse TCP (RCG-06 A01/A02): OK")
