@@ -95,7 +95,32 @@ def admission_total_peer_cap(fd_limit: int | None = None, listeners: int | None 
             listeners = len(admission_ports) + 2 * len(bridge.bridges)
         budget = int(fd_limit * 0.75) - listeners - FD_RESERVED_FOR_OPERATION
         cap = min(cap, budget)
-    return max(1, cap)
+    # Q01 rev.42: orçamento esgotado = teto 0 (nenhuma admissão nova), nunca "pelo menos 1".
+    return max(0, cap)
+
+
+admission_overload = {"active": False, "events": 0, "cap": None, "waiting": 0, "since": None}
+
+
+def reevaluate_admission_cap(reason: str = "") -> int:
+    """Q01 rev.42: reavalia o teto a cada listener aberto/fechado. Se os modems JÁ admitidos
+    passam do teto novo, registra sobrecarga (alerta + contador) e só para de admitir novos:
+    sessão admitida e saudável nunca é derrubada por isso."""
+    cap = admission_total_peer_cap()
+    over = admission_waiting_total > cap or cap == 0
+    if over and not admission_overload["active"]:
+        admission_overload.update(active=True, since=int(time.time()))
+        admission_overload["events"] += 1
+        bridge.log(
+            f"ALERTA sobrecarga de admissão{f' ({reason})' if reason else ''}: teto global {cap} "
+            f"(limite de FDs {FD_SOFT_LIMIT or 'N/D'}), {admission_waiting_total} modem(s) já em "
+            "espera; sessões existentes mantidas, novas admissões recusadas"
+        )
+    elif not over and admission_overload["active"]:
+        admission_overload.update(active=False, since=None)
+        bridge.log(f"admissão normalizada: teto global {cap}, {admission_waiting_total} em espera")
+    admission_overload.update(cap=cap, waiting=admission_waiting_total)
+    return cap
 ADMISSION_READ_CYCLE = 10.0  # ciclo de "ainda em espera" (touch) do modem em admissão
 UNIT_BACKOFF_BASE = max(0.5, float(os.environ.get("RC_RAPID_UNIT_BACKOFF_BASE", "5")))
 UNIT_BACKOFF_MAX = max(
@@ -1854,6 +1879,7 @@ def _status_payload(by_port: dict[int, list[dict]]) -> dict:
             "maxPorts": ADMISSION_MAX_PORTS,
             "waitingTotal": admission_waiting_total,
             "maxTotalWaiting": admission_total_peer_cap(),
+            "overload": dict(admission_overload),
             "fdSoftLimit": FD_SOFT_LIMIT,
         },
         "admissionPorts": [
@@ -2154,6 +2180,7 @@ async def reconcile_once():
         if item is None:
             continue
         bridge.bridges[port] = item
+        reevaluate_admission_cap(f"ponte {port} aberta")
         bridge.log(f"porta {port}: framing remoto {framing}")
 
     for port in list(bridge.bridges):
@@ -2162,6 +2189,7 @@ async def reconcile_once():
         item = bridge.bridges.pop(port)
         await _stop_isolated(item, f"porta {port}")
         bridge.log(f"porta {port}: ponte removida")
+        reevaluate_admission_cap(f"ponte {port} fechada")
 
     global _admission_blocked_logged
     desired_admission = ADMISSION_PORTS - claimed_ports
@@ -2179,6 +2207,7 @@ async def reconcile_once():
             continue
         admission_ports[port] = item
         opened.append(port)
+        reevaluate_admission_cap(f"listener {port} aberto")
     # Setor 4.9: com até milhares de portas, 1 linha agregada por passada; bloqueio só quando muda.
     if opened:
         bridge.log(f"admissão passiva de modem ativa em {len(opened)} porta(s): {compact_ports(opened)}")
@@ -2196,6 +2225,7 @@ async def reconcile_once():
         item = admission_ports.pop(port)
         await _stop_isolated(item, f"porta {port} (admissão)")
         bridge.log(f"porta {port}: admissão removida")
+        reevaluate_admission_cap(f"listener {port} fechado")
 
     await publish_status(status_generators)
 

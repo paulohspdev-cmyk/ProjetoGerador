@@ -75,6 +75,9 @@ print("Parser: 1000 e 1024 portas aceitas, 1025 recusadas com orientação; "
 # (2) Orçamento de FDs.
 assert rt.admission_total_peer_cap(fd_limit=65536, listeners=1000) == 2048
 assert rt.admission_total_peer_cap(fd_limit=4096, listeners=1000) == 4096 * 3 // 4 - 1000 - 256
+# Q01 rev.42: orçamento <= 0 = teto 0 (antes max(1) dava 1 com 512 FDs e 200 listeners).
+assert rt.admission_total_peer_cap(fd_limit=512, listeners=200) == 0
+assert rt.admission_total_peer_cap(fd_limit=640, listeners=224) == 0  # orçamento exatamente 0
 assert rt.admission_fd_warning(1024, 1000) and rt.admission_fd_warning(65536, 1000) is None
 assert rt.compact_ports({15001, 15002, 15003, 15010}) == "15001-15003,15010"
 print("Teto global = min(configurado, 75% dos FDs - listeners - reserva); alerta com LimitNOFILE "
@@ -137,7 +140,37 @@ async def main():
     print("Teto global de espera: 4º modem recusado (globalCapRejections), vaga liberada ao sair "
           "um modem, status com admissionLimits: OK")
 
-    for m in modems[1:] + [again, extra]:
+    # (5) Q01 rev.42: orçamento de FDs encolhe com os listeners abrindo aos poucos. Com 3 modems
+    #     já em espera, cada listener aberto reavalia o teto; ao passar do teto: alerta de
+    #     sobrecarga, as 3 sessões continuam abertas e novas admissões são recusadas (teto 0).
+    rt.ADMISSION_MAX_TOTAL_PEERS = 2048
+    logged.clear()
+    # Limite de FDs que comporta exatamente os 1000 listeners + reserva + 3 em espera:
+    rt.FD_SOFT_LIMIT = int((1000 + 256 + 3) / 0.75) + 2
+    assert rt.reevaluate_admission_cap("teste") >= 3 and not rt.admission_overload["active"]
+    # Fecha 10 portas e reabre: a cada abertura o teto é reavaliado; força teto 0 encolhendo o limite.
+    rt.FD_SOFT_LIMIT = int((1000 + 256) / 0.75)  # orçamento esgotado pelos listeners
+    for port in list(range(base + 900, base + 910)):
+        item = rt.admission_ports.pop(port)
+        await item.stop()
+    rt.ADMISSION_PORTS = set(range(base, base + 1000))
+    await rt.reconcile_once()  # reabre as 10 portas, reavaliando a cada uma
+    assert rt.admission_overload["active"] and rt.admission_overload["cap"] == 0, rt.admission_overload
+    alerts = [x for x in logged if "sobrecarga de admissão" in x]
+    assert len(alerts) == 1, alerts  # 1 alerta por transição, não 1 por listener
+    assert rt.admission_waiting_total == 3, rt.admission_waiting_total
+    for m in modems[1:] + [again]:
+        assert not m.reader.at_eof(), "sessão já admitida não pode ser derrubada"
+    refused = await Modem(base + 10).open()
+    assert await refused.closed_by_peer(), "teto 0: nova admissão recusada"
+    assert rt.admission_waiting_total == 3
+    print("Orçamento de FDs esgotado com listeners abrindo: teto 0 reavaliado a cada listener, 1 "
+          "alerta de sobrecarga, 3 sessões admitidas mantidas, nova admissão recusada: OK")
+    rt.FD_SOFT_LIMIT = None
+    rt.reevaluate_admission_cap("teste")
+    assert not rt.admission_overload["active"]
+
+    for m in modems[1:] + [again, extra, refused]:
         m.writer.close()
     await asyncio.gather(*(p.stop() for p in list(rt.admission_ports.values())), return_exceptions=True)
     rt.admission_ports.clear()
