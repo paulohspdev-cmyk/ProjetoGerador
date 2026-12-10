@@ -431,17 +431,90 @@ def extract_closure(tree: ast.Module, root: str) -> tuple[list[ast.stmt], set[st
 
 
 import builtins as _builtins
+import symtable as _symtable
 
-picked, external_names = extract_closure(e01_tree, "_valid_command_entry")
 PROVIDED = {"math": _math, "time": _time}
-local_names = {  # parametros/variaveis locais nao sao nomes de modulo
-    n.id for node in picked for n in ast.walk(node)
-    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-} | {a.arg for node in picked for a in ast.walk(node) if isinstance(a, ast.arg)}
-unresolved = sorted(
-    n for n in external_names
-    if n not in PROVIDED and not hasattr(_builtins, n) and n not in local_names
+
+
+def unresolved_names(nodes: list[ast.stmt], provided: dict) -> list[str]:
+    """Nomes que o codigo extraido usa e que NAO resolvem (Q01 rev. 20).
+
+    Escopo lexico real do Python (stdlib symtable), por escopo: em cada funcao/classe,
+    os simbolos is_global() so resolvem se definidos no nivel de modulo do conjunto
+    extraido, em `provided` (math/time) ou em builtins; is_free() so resolvem se um
+    escopo de funcao ENVOLVENTE os define localmente. Uma variavel local de uma funcao
+    nunca resolve a referencia global de outra.
+    """
+    source = ast.unparse(ast.Module(body=nodes, type_ignores=[]))
+    top = _symtable.symtable(source, "<extraido>", "exec")
+    module_defined = {
+        sym.get_name() for sym in top.get_symbols()
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace()
+    }
+
+    def ok_global(name: str) -> bool:
+        return name in module_defined or name in provided or hasattr(_builtins, name)
+
+    missing: set[str] = set()
+    for sym in top.get_symbols():  # referencias no proprio nivel de modulo
+        if sym.is_referenced() and not ok_global(sym.get_name()):
+            missing.add(sym.get_name())
+
+    def walk(table, enclosing_function_locals: list[set[str]]) -> None:
+        for sym in table.get_symbols():
+            name = sym.get_name()
+            if sym.is_global() and sym.is_referenced() and not ok_global(name):
+                missing.add(name)
+            if sym.is_free() and not any(name in scope for scope in enclosing_function_locals):
+                missing.add(name)
+        own_locals = {s.get_name() for s in table.get_symbols() if s.is_local()}
+        next_scopes = enclosing_function_locals + ([own_locals] if table.get_type() == "function" else [])
+        for child in table.get_children():
+            walk(child, next_scopes)
+
+    for child in top.get_children():
+        walk(child, [])
+    return sorted(missing)
+
+
+# Contraprova EXATA do Q01 (rev. 20): um helper com dependencia faltando (db) e OUTRO
+# helper com atribuicao local do mesmo nome. A uniao de locais escondia o `db`.
+Q01_REV20 = ast.parse(
+    "def _valid_command_entry(key, value):\n"
+    "    return _helper_missing(key) and _helper_local(value)\n"
+    "def _helper_missing(key):\n"
+    "    return db.ok(key)\n"
+    "def _helper_local(value):\n"
+    "    db = 1\n"
+    "    return value == db\n"
 )
+_nodes, _ = extract_closure(Q01_REV20, "_valid_command_entry")
+assert unresolved_names(_nodes, PROVIDED) == ["db"], unresolved_names(_nodes, PROVIDED)
+# Complementos: global declarado e closure real resolvem certo; closure sem envolvente nao existe.
+_ok = ast.parse(
+    "LIMIT = 3\n"
+    "def _valid_command_entry(key, value):\n"
+    "    n = len(key)\n"
+    "    def inner():\n"
+    "        return n < LIMIT and math.isfinite(time.time())\n"
+    "    return inner()\n"
+)
+_nodes, _ = extract_closure(_ok, "_valid_command_entry")
+assert unresolved_names(_nodes, PROVIDED) == [], unresolved_names(_nodes, PROVIDED)
+_bad_global = ast.parse(
+    "def _valid_command_entry(key, value):\n"
+    "    global cache\n"
+    "    cache = None\n"
+    "    return other_missing(key)\n"
+)
+_nodes, _ = extract_closure(_bad_global, "_valid_command_entry")
+assert unresolved_names(_nodes, PROVIDED) == ["other_missing"], unresolved_names(_nodes, PROVIDED)
+_bad_module_level = ast.parse("X = missing_at_module()\ndef _valid_command_entry(key, value):\n    return X\n")
+_nodes, _ = extract_closure(_bad_module_level, "_valid_command_entry")
+assert unresolved_names(_nodes, PROVIDED) == ["missing_at_module"], unresolved_names(_nodes, PROVIDED)
+
+picked, _external = extract_closure(e01_tree, "_valid_command_entry")
+unresolved = unresolved_names(picked, PROVIDED)
 # Nome sem resolucao seria NameError engolido pelo try/except do E01 -> falso "invalido".
 assert not unresolved, f"validador do E01 depende de nomes nao extraiveis: {unresolved}"
 found = {getattr(n, "name", None) or (n.targets[0].id if isinstance(n, ast.Assign) else n.target.id) for n in picked}
