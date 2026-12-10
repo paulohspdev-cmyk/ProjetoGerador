@@ -338,6 +338,12 @@ EXTRA_CASES = {
     "entrada nao objeto": [],
     "estado sent stop": {**GOOD, "state": "sent", "action": "stop"},
     "estado expired": {**GOOD, "state": "expired"},
+    # Q01 rev. 18: tipos nao hashable no enum = invalido, nunca TypeError.
+    "estado lista": {**GOOD, "state": ["sent"]},
+    "estado objeto": {**GOOD, "state": {"sent": 1}},
+    "acao lista": {**GOOD, "action": ["start"]},
+    "acao objeto": {**GOOD, "action": {}},
+    "estado nulo": {**GOOD, "state": None},
 }
 with tempfile.TemporaryDirectory(prefix="rc-journal-schema-") as tmp:
     base = Path(tmp)
@@ -358,15 +364,33 @@ with tempfile.TemporaryDirectory(prefix="rc-journal-schema-") as tmp:
     # uma entrada ruim entre validas tambem = ILEGIVEL (a bridge bloqueia todos)
     jf.write_text(_json.dumps({"G-1": GOOD, "G-2": {**GOOD, "state": "resolved"}}), encoding="utf-8")
     assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "ILEGIVEL"
+    for label in ("estado lista", "estado objeto", "acao lista", "acao objeto", "estado nulo"):
+        jf.write_text(_json.dumps({"G-1": EXTRA_CASES[label]}), encoding="utf-8")
+        assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "ILEGIVEL", label
     jf.write_text(_json.dumps({"": GOOD}), encoding="utf-8")
     assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "ILEGIVEL", "chave vazia"
     jf.write_text(_json.dumps({"G-1": GOOD, "G-2": EXTRA_CASES["valido com host"]}), encoding="utf-8")
     assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "OK"
 
 # Paridade com o validador do E01, extraido por AST do codigo (sem importar o app).
-# Fonte: backend/app/bridge.py da arvore, ou RC_E01_BRIDGE_SOURCE. Sem o validador na
-# arvore (branch sem o codigo do E01), a paridade e registrada como nao verificada.
-E01_SOURCE = Path(os.environ.get("RC_E01_BRIDGE_SOURCE", str(ROOT / "backend" / "app" / "bridge.py")))
+# Fonte (Q01 rev. 18): RC_E01_BRIDGE_SOURCE, ou o modulo de backend/app que define
+# _valid_command_entry na propria arvore integrada. Sem fonte = FALHA (exit != 0):
+# esta branch entra junto ou depois de fix/rcg07-comandos-estados-bridge.
+def locate_e01_source() -> Path | None:
+    if os.environ.get("RC_E01_BRIDGE_SOURCE"):
+        return Path(os.environ["RC_E01_BRIDGE_SOURCE"])
+    for candidate in sorted((ROOT / "backend" / "app").rglob("*.py")):
+        tree = ast.parse(candidate.read_text(encoding="utf-8"))
+        if any(isinstance(n, ast.FunctionDef) and n.name == "_valid_command_entry" for n in tree.body):
+            return candidate
+    return None
+
+
+E01_SOURCE = locate_e01_source()
+assert E01_SOURCE is not None, (
+    "paridade com o validador do E01 NAO verificavel: _valid_command_entry ausente em backend/app "
+    "(integrar fix/rcg07-comandos-estados-bridge ou definir RC_E01_BRIDGE_SOURCE)"
+)
 e01_tree = ast.parse(E01_SOURCE.read_text(encoding="utf-8"))
 NEEDED = {"_valid_command_entry", "UNRESOLVED_COMMAND_STATES", "COMMAND_STATE_ACTIONS",
           "COMMAND_IDENTITY_REQUIRED", "COMMAND_STATE_FUTURE_TOLERANCE_SECONDS"}
@@ -376,7 +400,8 @@ picked = [
     or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in NEEDED for t in node.targets))
 ]
 found = {n.name if isinstance(n, ast.FunctionDef) else n.targets[0].id for n in picked}
-if found == NEEDED:
+assert found == NEEDED, f"fonte do E01 sem {sorted(NEEDED - found)} ({E01_SOURCE})"
+if True:
     ns = {"math": _math, "time": _time}
     exec(compile(ast.Module(body=picked, type_ignores=[]), str(E01_SOURCE), "exec"), ns)
     e01_valid = ns["_valid_command_entry"]
@@ -385,18 +410,24 @@ if found == NEEDED:
     assert ns["COMMAND_IDENTITY_REQUIRED"] == mod.JOURNAL_IDENTITY_REQUIRED
     assert ns["COMMAND_STATE_FUTURE_TOLERANCE_SECONDS"] == mod.JOURNAL_FUTURE_TOLERANCE_SECONDS
     cases = {"valido": GOOD, **DEVIATIONS, **EXTRA_CASES}
+    e01_type_errors: list[str] = []
     for label, entry in cases.items():
         for key in ("G-1", "", 7):
             mine = mod.valid_journal_entry(key, entry, _time.time())
-            theirs = e01_valid(key, entry)
+            try:
+                theirs = e01_valid(key, entry)
+            except TypeError:
+                # validador do E01 (ate f23602e) levanta TypeError em state/action nao
+                # hashable; para o diario isso e recusa. Reportado ao M01 (setor do E01).
+                theirs = False
+                e01_type_errors.append(label)
             assert mine == theirs, (label, key, mine, theirs)
     # o conjunto de executores tambem e o mesmo: cada um aceito/recusado igual
     for executor in (*mod.JOURNAL_EXECUTORS, "x", "IG200_PRIVILEGED"):
         entry = {**GOOD, "identity": {**IDENT, "executor": executor}}
         assert mod.valid_journal_entry("G", entry) == e01_valid("G", entry), executor
-    print(f"Paridade com o validador do E01 ({E01_SOURCE.name}): {len(cases) * 3} casos iguais")
-else:
-    print(f"Paridade com o validador do E01: NAO verificada (sem _valid_command_entry em {E01_SOURCE})")
+    print(f"Paridade com o validador do E01 ({E01_SOURCE.name}): {len(cases) * 3} casos iguais"
+          + (f"; E01 levanta TypeError em: {sorted(set(e01_type_errors))}" if e01_type_errors else ""))
 
 # Caminhos vindos do EnvironmentFile (so as 3 chaves de caminho; segredos ignorados).
 with tempfile.TemporaryDirectory(prefix="rc-envp-") as tmp:

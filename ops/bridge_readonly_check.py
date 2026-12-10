@@ -175,6 +175,9 @@ def valid_journal_entry(key, value, now: float | None = None) -> bool:
         return False
     if set(value) != {"state", "action", "at", "identity"}:
         return False
+    # Tipo antes do enum (Q01 rev. 18): list/dict nao sao hashable e dariam TypeError.
+    if not isinstance(value["state"], str) or not isinstance(value["action"], str):
+        return False
     if value["state"] not in JOURNAL_STATES or value["action"] not in JOURNAL_ACTIONS:
         return False
     at = value["at"]
@@ -242,7 +245,11 @@ def journal_state(journal: Path, db: Path, now: float | None = None) -> tuple[st
         if not isinstance(data, dict):
             facts.append("conteudo nao e objeto JSON")
             return "ILEGIVEL", facts
-        invalid = sum(1 for key, value in data.items() if not valid_journal_entry(key, value, now))
+        try:
+            invalid = sum(1 for key, value in data.items() if not valid_journal_entry(key, value, now))
+        except Exception as exc:  # qualquer surpresa na validacao = falha fechada
+            facts.append(f"validacao: {type(exc).__name__}")
+            return "ILEGIVEL", facts
         if invalid:
             facts.append(f"entradas fora do schema/enum da bridge: {invalid} de {len(data)}")
             return "ILEGIVEL", facts
