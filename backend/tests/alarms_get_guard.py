@@ -25,18 +25,23 @@ os.environ["RC_ALARMS_REFRESH_SECONDS"] = "1"
 
 from app import industrial_routes, industrial_store  # noqa: E402
 
-calls = {"overlay": 0, "refresh": [], "starts": [], "mode": "fast", "work": 0.0}
+calls = {"starts": [], "mode": "fast", "work": 0.0, "store": "fast", "pending": set()}
+commits, rejected, store_calls = [], [], []
 release = threading.Event()
+store_release = threading.Event()
+
+
+class AlarmCommitRejected(RuntimeError):
+    pass
 
 
 def fake_overlay(generators):
-    calls["overlay"] += 1
     calls["starts"].append(time.monotonic())
     mode = calls["mode"]
-    if mode == "slow":
-        time.sleep(2.0)  # reader .NET lento
-    elif mode == "work":
+    if mode == "work":
         time.sleep(calls["work"])
+    elif mode == "slow":
+        time.sleep(2.0)
     elif mode == "boom":
         raise RuntimeError("overlay sintética falhou")
     elif mode == "die":
@@ -44,13 +49,26 @@ def fake_overlay(generators):
         raise SystemExit("thread do worker morre")
     elif mode == "hang":
         release.wait(60)  # ciclo travado até o teste liberar
-    elif mode == "pending":
-        return [{"id": "g", "telemetryPending": True}]
-    return list(generators)
+    return [{"id": gid, "telemetryPending": gid in calls["pending"]} for gid in ("g1", "g2")]
 
 
-def recording_refresh(generators):
-    calls["refresh"].append((threading.current_thread().name, time.monotonic()))
+def fenced_store(generators, *, preserve_generator_ids=(), commit_guard=None):
+    """Store com o contrato do PR de banco: guard checado no fim da transação."""
+    name = threading.current_thread().name
+    store_calls.append((name, [g["id"] for g in generators], list(preserve_generator_ids)))
+    if calls["store"] == "hold":
+        store_release.wait(60)  # gravação já admitida, transação aberta
+    if commit_guard is not None and not commit_guard():
+        rejected.append(name)
+        raise AlarmCommitRejected("token mudou")
+    commits.append((name, time.monotonic()))
+    return 0
+
+
+def plain_store(generators):
+    """Store antigo (sem preserve/commit_guard): modo seguro."""
+    store_calls.append((threading.current_thread().name, [g["id"] for g in generators], None))
+    commits.append((threading.current_thread().name, time.monotonic()))
     return 0
 
 
@@ -67,126 +85,167 @@ def alive_workers():
 
 industrial_routes.overlay_generators = fake_overlay
 industrial_routes.db.list_generators = lambda: []
-industrial_store.refresh_observed_alarms = recording_refresh
+industrial_store.refresh_observed_alarms = fenced_store
 industrial_store.list_alarms = lambda active_only=True: []
 user = {"email": "test@local", "role": "administrador", "name": "test"}
 status = industrial_routes.alarms_worker_status
 
-# 0) Prazo: período (trabalho + espera) limitado a 30 s mesmo se configurado acima.
-assert industrial_routes.ALARMS_REFRESH_SECONDS == 1.0
+# 0) Limites de produção: período <= 10 s; heartbeat travado após 30 - 10 - 1 = 19 s; a troca
+#    ocorre até 20 s e o novo ciclo (trabalho <= período) grava antes de 30 s.
 assert subprocess.run(
     [sys.executable, "-c", "import os; os.environ['RC_ALARMS_REFRESH_SECONDS']='600'\n"
-     "from app import industrial_routes as r; print(r.ALARMS_REFRESH_SECONDS)"],
+     "from app import industrial_routes as r; print(r.ALARMS_REFRESH_SECONDS, r._stuck_after(), "
+     "r.ALARMS_DEADLINE_SECONDS, r.ALARMS_WATCHDOG_SECONDS)"],
     cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True,
-).stdout.strip() == "30.0"
+).stdout.split() == ["10.0", "19.0", "30.0", "1.0"]
+assert industrial_routes._store_supports_fence()
 
-# 1) Sem NENHUM GET, período fixo medido: com 0,4 s de trabalho e período de 1 s, os inícios
-#    ficam a ~1 s (trabalho + espera), não a 1,4 s.
+# 1) Sem NENHUM GET, período fixo medido (0,4 s de trabalho, período 1 s).
 calls["mode"], calls["work"] = "work", 0.4
 t0 = time.monotonic()
 industrial_routes.start_alarms_worker()
 industrial_routes.start_alarms_worker()  # idempotente
-assert wait_for(lambda: len(calls["refresh"]) >= 4, 10), calls["refresh"]
+assert wait_for(lambda: len(commits) >= 4, 10), commits
 starts = calls["starts"][:4]
 gaps = [b - a for a, b in zip(starts, starts[1:])]
 assert starts[0] - t0 < 0.5 and all(0.85 <= g <= 1.2 for g in gaps), (starts[0] - t0, gaps)
-assert 0.35 <= status()["lastCycleSeconds"] <= 0.8 and status()["overruns"] == 0, status()
-assert len(alive_workers()) == 1
-print(f"Alarmes sem GET: período medido {[round(g, 2) for g in gaps]} s com 0,4 s de trabalho "
-      f"(trabalho + espera = período <= 30 s): OK")
+assert 0.35 <= status()["lastCycleSeconds"] <= 0.8 and len(alive_workers()) == 1
+print(f"Alarmes sem GET: período medido {[round(g, 2) for g in gaps]} s com 0,4 s de trabalho: OK")
 
-# 1b) Estouro: trabalho de 1,3 s > período -> próximo ciclo começa já (sem somar espera).
+# 1b) Trabalho maior que o período: sem acúmulo e com descanso mínimo (0,5 s) entre ciclos.
 calls["work"] = 1.3
 n0 = len(calls["starts"])
 assert wait_for(lambda: len(calls["starts"]) >= n0 + 3, 10)
 gaps = [b - a for a, b in zip(calls["starts"][n0:n0 + 3], calls["starts"][n0 + 1:n0 + 3])]
-assert all(1.25 <= g <= 1.6 for g in gaps) and status()["overruns"] >= 1, (gaps, status())
+assert all(1.7 <= g <= 2.1 for g in gaps) and status()["overruns"] >= 1, (gaps, status())
 calls["mode"] = "fast"
-print(f"Alarmes: ciclo que estoura o período não acumula espera ({[round(g, 2) for g in gaps]} s): OK")
+print(f"Alarmes: trabalho lento repetido mantém descanso mínimo ({[round(g, 2) for g in gaps]} s): OK")
 
-# 2) GET só lê: 30 GETs concorrentes não esperam o ciclo.
+# 2) GET só lê, não chama o watchdog e não espera o ciclo.
 calls["mode"] = "slow"
 n = 30
 durations = [0.0] * n
 barrier = threading.Barrier(n)
 
 
-def worker(i):
+def get_alarms(i):
     barrier.wait()
     t1 = time.monotonic()
     assert industrial_routes.alarms(True, user=user) == []
     durations[i] = time.monotonic() - t1
 
 
-threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+threads = [threading.Thread(target=get_alarms, args=(i,)) for i in range(n)]
 for thread in threads:
     thread.start()
 for thread in threads:
     thread.join(30)
-assert max(durations) < 0.3, f"GET de alarmes esperou overlay/escrita: {max(durations):.2f}s"
-assert len(alive_workers()) == 1, "GET não pode criar worker extra"
-print(f"Alarmes: 30 GETs concorrentes em {max(durations) * 1000:.0f} ms, 1 worker: OK")
+assert max(durations) < 0.3, f"GET de alarmes esperou: {max(durations):.2f}s"
+assert "_check_worker" not in industrial_routes.alarms.__code__.co_names
+calls["mode"] = "fast"
+print(f"Alarmes: 30 GETs concorrentes em {max(durations) * 1000:.0f} ms, GET não aciona watchdog: OK")
 
 # 3) Erro no ciclo: 'running' volta a False e o mesmo worker continua.
 calls["mode"] = "boom"
 e0 = status()["errors"]
 assert wait_for(lambda: status()["errors"] >= e0 + 2, 10)
 calls["mode"] = "fast"
-n0 = len(calls["refresh"])
-assert wait_for(lambda: len(calls["refresh"]) > n0, 5) and wait_for(lambda: not status()["running"], 3)
+n0 = len(commits)
+assert wait_for(lambda: len(commits) > n0, 5) and wait_for(lambda: not status()["running"], 3)
 print("Alarmes: erro no ciclo não prende 'running' nem para o worker: OK")
 
-# 4) Thread morta (SystemExit) -> watchdog recria; nunca 2 vivas.
+# 4) Thread morta (SystemExit) -> recriada; 1 viva.
 r0, old = status()["restarts"], alive_workers()[0]
 calls["mode"] = "die"
 assert wait_for(lambda: not old.is_alive(), 5)
-n0 = len(calls["refresh"])
-assert wait_for(lambda: len(calls["refresh"]) > n0, 5), "watchdog não recriou o worker morto"
-assert status()["restarts"] == r0 + 1 and len(alive_workers()) == 1, (status(), alive_workers())
+n0 = len(commits)
+assert wait_for(lambda: len(commits) > n0, 5) and status()["restarts"] == r0 + 1
+assert len(alive_workers()) == 1
 print("Alarmes: watchdog recria worker morto (1 thread viva): OK")
 
-# 5) Ciclo travado (2 vezes seguidas): watchdog NÃO cria outro worker; ao destravar, o mesmo
-#    worker grava e segue. Threads não crescem.
-industrial_routes.ALARMS_CYCLE_LIMIT_SECONDS = 0.5  # só para o aviso aparecer no teste
-for round_ in (1, 2):
-    release.clear()
-    r0, w0 = status()["restarts"], alive_workers()[0]
-    calls["mode"] = "hang"
-    assert wait_for(lambda: status()["running"] and calls["mode"] == "hang", 5)
-    time.sleep(3.2)  # > 3 períodos do watchdog
-    assert alive_workers() == [w0] and status()["restarts"] == r0, (alive_workers(), status())
-    calls["mode"] = "fast"
-    n0 = len(calls["refresh"])
-    release.set()
-    assert wait_for(lambda: len(calls["refresh"]) > n0, 5)
-    assert calls["refresh"][-1][0] == w0.name and alive_workers() == [w0]
-print("Alarmes: 2 travamentos seguidos sem worker extra; o próprio worker retoma: OK")
+# 5) Gerador pendente: preservado, os demais aplicados no MESMO ciclo (não congela o parque).
+calls["pending"] = {"g1"}
+n0 = len(store_calls)
+assert wait_for(lambda: len(store_calls) > n0 + 1, 5)
+_name, ids, preserved = store_calls[-1]
+assert ids == ["g1", "g2"] and preserved == ["g1"], store_calls[-1]
+calls["pending"] = set()
+print("Alarmes: gerador pendente preservado, os demais gravados no mesmo ciclo: OK")
 
-# 6) Retorno tardio com token mudado (shutdown/restart durante o travamento): NÃO grava.
+# 6) Worker travado: troca por heartbeat dentro do prazo (escala: prazo 3 s, período 0,5 s,
+#    watchdog 0,2 s -> travado após 2,3 s). O antigo destrava depois e NÃO grava.
+industrial_routes.ALARMS_DEADLINE_SECONDS = 3.0
+industrial_routes.ALARMS_REFRESH_SECONDS = 0.5
+industrial_routes.ALARMS_WATCHDOG_SECONDS = 0.2
+assert wait_for(lambda: len(commits) >= 2 and commits[-1][1] > time.monotonic() - 0.8, 5)
+release.clear()
+hung = alive_workers()[0]
+calls["mode"] = "hang"
+assert wait_for(lambda: status()["running"], 3)
+last_commit_before = commits[-1][1]
+calls["mode"] = "fast"  # o novo worker não trava
+assert wait_for(lambda: any(c[0] != hung.name and c[1] > last_commit_before for c in commits), 6)
+first_after = next(c[1] for c in commits if c[0] != hung.name and c[1] > last_commit_before)
+gap = first_after - last_commit_before
+assert gap <= industrial_routes.ALARMS_DEADLINE_SECONDS, f"alarmes sem gravar por {gap:.2f}s"
+assert hung.is_alive() and status()["stuck"] >= 1 and len(alive_workers()) == 2
+release.set()
+assert wait_for(lambda: hung.name in rejected, 5), (rejected, store_calls[-3:])
+assert wait_for(lambda: not hung.is_alive(), 5), "worker antigo não saiu"
+assert not any(c[0] == hung.name and c[1] > last_commit_before for c in commits)
+print(f"Alarmes: worker travado trocado; maior intervalo sem gravar {gap:.2f}s <= prazo "
+      f"{industrial_routes.ALARMS_DEADLINE_SECONDS:.0f}s (escala de 30 s); o antigo destravou e "
+      "teve a gravação recusada: OK")
+
+# 7) Travamentos repetidos: threads abandonadas limitadas (máx. 3 + o worker atual).
 release.clear()
 calls["mode"] = "hang"
-assert wait_for(lambda: status()["running"], 5)
-hung = alive_workers()[0]
-industrial_routes.stop_alarms_worker()  # token muda; a thread travada segue viva
+assert wait_for(lambda: status()["abandonedAlive"] >= industrial_routes.ALARMS_MAX_ABANDONED, 20), status()
+time.sleep(3.0)
+assert len(alive_workers()) <= industrial_routes.ALARMS_MAX_ABANDONED + 1, len(alive_workers())
 calls["mode"] = "fast"
-industrial_routes.start_alarms_worker()  # novo worker (geração nova)
-assert wait_for(lambda: len(alive_workers()) == 2, 5)  # o travado + o novo
-new = [t for t in alive_workers() if t is not hung][0]
-d0, n0 = status()["staleDiscarded"], len(calls["refresh"])
 release.set()
-assert wait_for(lambda: status()["staleDiscarded"] == d0 + 1, 5), status()
-assert wait_for(lambda: not hung.is_alive(), 5), "worker antigo não saiu"
-assert all(name == new.name for name, _ in calls["refresh"][n0:]), calls["refresh"][n0:]
-print("Alarmes: worker antigo destravado com token mudado descarta a observação e sai: OK")
+assert wait_for(lambda: len(alive_workers()) == 1, 10), alive_workers()
+n0 = len(commits)
+assert wait_for(lambda: len(commits) > n0, 6)
+print(f"Alarmes: travamentos repetidos com no máx. {industrial_routes.ALARMS_MAX_ABANDONED} threads "
+      "abandonadas; volta a 1 worker e grava: OK")
 
-# 7) Gerador pendente (sem amostra): ciclo não grava (preserva o último estado comprovado).
-calls["mode"] = "pending"
-p0, n0 = status()["skippedPending"], len(calls["refresh"])
-assert wait_for(lambda: status()["skippedPending"] >= p0 + 2, 5)
-assert len(calls["refresh"]) == n0
-calls["mode"] = "fast"
-print("Alarmes: ciclo com gerador pendente não grava: OK")
+# 8) Shutdown com gravação JÁ ADMITIDA (transação aberta): o guard recusa no fim.
+calls["store"] = "hold"
+store_release.clear()
+assert wait_for(lambda: calls["store"] == "hold" and len(store_calls) and store_calls[-1][0] in
+                {t.name for t in alive_workers()} and status()["running"], 5)
+time.sleep(0.2)
+holder = store_calls[-1][0]
+r0 = len(rejected)
+holder_commits = sum(1 for c in commits if c[0] == holder)
 industrial_routes.stop_alarms_worker()
+calls["store"] = "fast"
+store_release.set()
+assert wait_for(lambda: len(rejected) > r0 and rejected[-1] == holder, 5), (rejected, holder)
+assert sum(1 for c in commits if c[0] == holder) == holder_commits, "gravação admitida confirmou após o shutdown"
+print("Alarmes: shutdown durante gravação admitida -> commit_guard recusa: OK")
+
+# 9) Store antigo (sem commit_guard): modo seguro — pendente pula o ciclo e worker travado
+#    não é substituído (evita gravação concorrente).
+industrial_store.refresh_observed_alarms = plain_store
+assert not industrial_routes._store_supports_fence()
+industrial_routes.start_alarms_worker()
+calls["pending"] = {"g1"}
+s0 = status()["skippedPending"]
+assert wait_for(lambda: status()["skippedPending"] > s0, 5)
+calls["pending"] = set()
+release.clear()
+calls["mode"] = "hang"
+assert wait_for(lambda: status()["running"], 3)
+r0 = status()["restarts"]
+time.sleep(3.5)  # > prazo em escala
+assert status()["restarts"] == r0 and len(alive_workers()) == 1
+calls["mode"] = "fast"
+release.set()
+industrial_routes.stop_alarms_worker()
+print("Alarmes: store sem commit_guard = modo seguro (pula pendente, não substitui travado): OK")
 
 # faulthandler em SIGUSR1 (POSIX): lifespan registra; o sinal despeja as pilhas no stderr.
 if hasattr(signal, "SIGUSR1"):

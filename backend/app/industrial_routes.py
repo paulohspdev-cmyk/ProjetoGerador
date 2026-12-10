@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 import time
@@ -119,23 +120,39 @@ class EscalationUpdate(BaseModel):
 
 
 # Incidente FAB-0071: o GET de alarmes não compõe overlay nem grava no SQLite. Os alarmes
-# observados são atualizados por UM worker de fundo criado no startup da app, com período
-# fixo (trabalho + espera = RC_ALARMS_REFRESH_SECONDS, máx. 30 s), independente de tráfego.
-# O watchdog só recria o worker se a thread morreu (is_alive() == False); nunca cria um
-# segundo enquanto o primeiro vive. Um token de geração, checado dentro do lock de gravação,
-# impede que um worker substituído (ou parado no shutdown) grave observação obsoleta.
-ALARMS_REFRESH_SECONDS = min(30.0, max(1.0, float(os.environ.get("RC_ALARMS_REFRESH_SECONDS", "10"))))
-ALARMS_CYCLE_LIMIT_SECONDS = 30.0
+# observados são atualizados por um worker de fundo criado no startup da app, com período
+# fixo (trabalho + espera = RC_ALARMS_REFRESH_SECONDS, máx. 10 s), independente de tráfego.
+#
+# Prazo de 30 s (ALARMS_DEADLINE_SECONDS): o watchdog checa a cada ALARMS_WATCHDOG_SECONDS o
+# heartbeat (fim do último ciclo CONCLUÍDO). Se passar de deadline - período - watchdog, o
+# worker é considerado travado: é marcado, recebe-se um token novo e um novo worker é criado
+# na hora. O antigo nunca grava: o token é conferido DENTRO da transação, antes do commit
+# (commit_guard). Threads abandonadas ainda vivas são limitadas (ALARMS_MAX_ABANDONED).
+# Geradores com telemetria pendente são preservados no ciclo; os demais são aplicados.
+ALARMS_DEADLINE_SECONDS = 30.0
+ALARMS_REFRESH_SECONDS = min(10.0, max(1.0, float(os.environ.get("RC_ALARMS_REFRESH_SECONDS", "10"))))
+ALARMS_WATCHDOG_SECONDS = 1.0
+ALARMS_MAX_ABANDONED = 3
 _alarms_lock = threading.Lock()
-_alarms_commit_lock = threading.Lock()
 _alarms_stop = threading.Event()
 _alarms_state = {
-    "generation": 0, "started": False, "running": False, "cycleStartedAt": 0.0,
-    "lastRunAt": 0.0, "lastCycleSeconds": 0.0, "maxCycleSeconds": 0.0, "runs": 0,
-    "errors": 0, "restarts": 0, "overruns": 0, "skippedPending": 0, "staleDiscarded": 0,
-    "lastError": "",
+    "generation": 0, "started": False, "running": False, "heartbeat": 0.0, "lastRunAt": 0.0,
+    "lastCycleSeconds": 0.0, "maxCycleSeconds": 0.0, "runs": 0, "commits": 0, "errors": 0,
+    "restarts": 0, "stuck": 0, "overruns": 0, "preservedPending": 0, "skippedPending": 0,
+    "staleRejected": 0, "abandonedAlive": 0, "lastError": "",
 }
 _alarms_threads: dict[str, threading.Thread | None] = {"worker": None, "watchdog": None}
+_abandoned: list[threading.Thread] = []
+
+
+def _stuck_after() -> float:
+    """Idade máxima do heartbeat antes de declarar o worker travado."""
+    return max(ALARMS_REFRESH_SECONDS, ALARMS_DEADLINE_SECONDS - ALARMS_REFRESH_SECONDS - ALARMS_WATCHDOG_SECONDS)
+
+
+def _store_supports_fence() -> bool:
+    params = inspect.signature(industrial_store.refresh_observed_alarms).parameters
+    return "preserve_generator_ids" in params and "commit_guard" in params
 
 
 def _current_token(token: int) -> bool:
@@ -143,30 +160,48 @@ def _current_token(token: int) -> bool:
         return _alarms_state["started"] and _alarms_state["generation"] == token
 
 
+class _StaleWorker(RuntimeError):
+    """Worker com token antigo (modo sem commit_guard)."""
+
+
 def _refresh_alarms_once(token: int) -> None:
     with _alarms_lock:
         _alarms_state["running"] = True
-        _alarms_state["cycleStartedAt"] = time.monotonic()
     try:
         generators = overlay_generators(db.list_generators())
-        if any(item.get("telemetryPending") for item in generators):
-            # Gerador ainda sem amostra (cold start/binding novo): não há estado comprovado.
-            # Preserva os alarmes atuais e tenta no próximo ciclo.
-            with _alarms_lock:
-                _alarms_state["skippedPending"] += 1
-            return
-        with _alarms_commit_lock:
-            if not _current_token(token):
+        pending = sorted(str(g.get("id")) for g in generators if g.get("telemetryPending"))
+        if _store_supports_fence():
+            if pending:
                 with _alarms_lock:
-                    _alarms_state["staleDiscarded"] += 1
-                print("[alarms] observação de worker substituído descartada (token mudou)", flush=True)
+                    _alarms_state["preservedPending"] += 1
+            industrial_store.refresh_observed_alarms(
+                generators,
+                preserve_generator_ids=pending,
+                commit_guard=lambda: _current_token(token),
+            )
+        else:
+            # Store sem suporte (PR de banco ainda não aplicado): modo seguro anterior.
+            if pending:
+                with _alarms_lock:
+                    _alarms_state["skippedPending"] += 1
                 return
+            if not _current_token(token):
+                raise _StaleWorker("worker de alarmes invalidado")
             industrial_store.refresh_observed_alarms(generators)
-    except Exception as exc:  # noqa: BLE001 - um ciclo com erro não derruba o worker
         with _alarms_lock:
-            _alarms_state["errors"] += 1
-            _alarms_state["lastError"] = f"{type(exc).__name__}: {exc}"
-        print(f"[alarms] falha ao atualizar alarmes observados: {exc}", flush=True)
+            _alarms_state["commits"] += 1
+    except Exception as exc:  # noqa: BLE001 - um ciclo com erro não derruba o worker
+        rejected = type(exc).__name__ in {"AlarmCommitRejected", "_StaleWorker"}
+        with _alarms_lock:
+            if rejected:
+                _alarms_state["staleRejected"] += 1
+            else:
+                _alarms_state["errors"] += 1
+                _alarms_state["lastError"] = f"{type(exc).__name__}: {exc}"
+        if rejected:
+            print("[alarms] gravação de worker invalidado recusada (token mudou)", flush=True)
+        else:
+            print(f"[alarms] falha ao atualizar alarmes observados: {exc}", flush=True)
     finally:
         with _alarms_lock:
             if _alarms_state["generation"] == token:
@@ -177,27 +212,30 @@ def _refresh_alarms_once(token: int) -> None:
 
 def _alarms_worker(token: int) -> None:
     next_start = time.monotonic()
+    min_rest = min(1.0, ALARMS_REFRESH_SECONDS / 2)
     while not _alarms_stop.is_set() and _current_token(token):
         started = time.monotonic()
         _refresh_alarms_once(token)
-        elapsed = time.monotonic() - started
+        finished = time.monotonic()
+        elapsed = finished - started
         with _alarms_lock:
-            if _alarms_state["generation"] == token:
-                _alarms_state["lastCycleSeconds"] = round(elapsed, 3)
-                _alarms_state["maxCycleSeconds"] = max(_alarms_state["maxCycleSeconds"], round(elapsed, 3))
-                if elapsed > ALARMS_REFRESH_SECONDS:
-                    _alarms_state["overruns"] += 1
-        if elapsed > ALARMS_REFRESH_SECONDS:
-            print(f"[alarms] ciclo de alarmes levou {elapsed:.1f}s (período {ALARMS_REFRESH_SECONDS:.0f}s)", flush=True)
-        # Período fixo: o próximo início é o anterior + período (trabalho + espera), não
-        # "período depois do fim". Atraso não acumula: se estourou, roda já.
-        next_start = max(next_start + ALARMS_REFRESH_SECONDS, time.monotonic())
+            if _alarms_state["generation"] != token:
+                return
+            _alarms_state["heartbeat"] = finished
+            _alarms_state["lastCycleSeconds"] = round(elapsed, 3)
+            _alarms_state["maxCycleSeconds"] = max(_alarms_state["maxCycleSeconds"], round(elapsed, 3))
+            if elapsed > ALARMS_REFRESH_SECONDS:
+                _alarms_state["overruns"] += 1
+        # Período fixo (trabalho + espera); estouro não acumula, mas sempre há um descanso
+        # mínimo para trabalho lento repetido não virar laço sem pausa.
+        next_start = max(next_start + ALARMS_REFRESH_SECONDS, finished + (min_rest if elapsed > ALARMS_REFRESH_SECONDS else 0.0))
         _alarms_stop.wait(max(0.0, next_start - time.monotonic()))
 
 
 def _spawn_worker_locked(reason: str) -> None:
     _alarms_state["generation"] += 1
     _alarms_state["running"] = False
+    _alarms_state["heartbeat"] = time.monotonic()
     if reason != "startup":
         _alarms_state["restarts"] += 1
         print(f"[alarms] worker de alarmes recriado pelo watchdog: {reason}", flush=True)
@@ -210,23 +248,40 @@ def _spawn_worker_locked(reason: str) -> None:
 
 
 def _check_worker() -> None:
-    """Recria o worker SOMENTE se a thread morreu. Worker vivo nunca é substituído."""
+    """Watchdog: recria worker morto ou travado (heartbeat velho), com token novo."""
     with _alarms_lock:
         if not _alarms_state["started"] or _alarms_stop.is_set():
             return
+        _abandoned[:] = [t for t in _abandoned if t.is_alive()]
+        _alarms_state["abandonedAlive"] = len(_abandoned)
         worker = _alarms_threads["worker"]
         if worker is None or not worker.is_alive():
             _spawn_worker_locked("thread parada")
             return
-        busy = _alarms_state["running"] and time.monotonic() - _alarms_state["cycleStartedAt"]
-    if busy and busy > ALARMS_CYCLE_LIMIT_SECONDS:
-        # Só sinaliza: substituir uma thread viva criaria escrita concorrente. A pilha sai
-        # com `kill -USR1 <pid>` (faulthandler).
-        print(f"[alarms] ciclo de alarmes em andamento há {busy:.0f}s", flush=True)
+        age = time.monotonic() - _alarms_state["heartbeat"]
+        if age <= _stuck_after():
+            return
+        if not _store_supports_fence():
+            # Sem commit_guard no store, substituir uma thread viva permitiria gravação
+            # concorrente: só sinaliza (o PR de banco habilita a substituição).
+            if _alarms_state["stuck"] % 30 == 0:
+                print(f"[alarms] worker travado há {age:.0f}s (store sem commit_guard)", flush=True)
+            _alarms_state["stuck"] += 1
+            return
+        if len(_abandoned) >= ALARMS_MAX_ABANDONED:
+            if _alarms_state["stuck"] % 30 == 0:
+                print(f"[alarms] worker travado há {age:.0f}s e {len(_abandoned)} threads abandonadas "
+                      "ainda vivas; sem novo worker (use kill -USR1 para a pilha)", flush=True)
+            _alarms_state["stuck"] += 1
+            return
+        _alarms_state["stuck"] += 1
+        _abandoned.append(worker)  # o token muda em _spawn_worker_locked: o antigo nunca grava
+        _alarms_state["abandonedAlive"] = len(_abandoned)
+        _spawn_worker_locked(f"ciclo travado há {age:.0f}s")
 
 
 def _alarms_watchdog() -> None:
-    while not _alarms_stop.wait(ALARMS_REFRESH_SECONDS):
+    while not _alarms_stop.wait(ALARMS_WATCHDOG_SECONDS):
         try:
             _check_worker()
         except Exception as exc:  # noqa: BLE001
@@ -249,7 +304,7 @@ def start_alarms_worker() -> None:
 def stop_alarms_worker() -> None:
     with _alarms_lock:
         _alarms_state["started"] = False
-        _alarms_state["generation"] += 1  # invalida o token: nada mais é gravado
+        _alarms_state["generation"] += 1  # invalida o token: commit_guard recusa o resto
         _alarms_stop.set()
         threads = [t for t in _alarms_threads.values() if t is not None]
     for thread in threads:
@@ -263,7 +318,7 @@ def alarms_worker_status() -> dict:
 
 @router.get("/api/industrial/alarms")
 def alarms(activeOnly: bool = True, user: dict = Depends(require_view)):
-    _check_worker()  # vigia extra, sem esperar; o refresh NÃO depende deste GET
+    # Só lê. O refresh e o watchdog rodam em fundo, independentes de tráfego.
     return industrial_store.list_alarms(activeOnly)
 
 
