@@ -131,6 +131,14 @@ def serve(conn):
             conn.sendall(b"\r\n" + body_for("values"))
             return
         if kind in {"redirect307", "redirect302"}:
+            # Lê o corpo do POST antes de responder: fechar com dado não lido gera RST.
+            head, _, body = req.partition(b"\r\n\r\n")
+            length = int(re.search(rb"(?i)content-length:\s*(\d+)", head).group(1)) if b"ength" in head else 0
+            while len(body) < length:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
             code = b"307 Temporary Redirect" if kind == "redirect307" else b"302 Found"
             conn.sendall(b"HTTP/1.0 " + code + b"\r\nLocation: http://127.0.0.1:%d/STEAL.HTM\r\n\r\n" % other_port)
             return
