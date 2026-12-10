@@ -100,9 +100,57 @@ async def api_waits_pipeline_and_reports_in_progress():
     print("A04 API espera contrato + margem e responde 'em andamento' (não 'falhou'): OK")
 
 
+async def stop_long_contract_answers_before_web_limit():
+    """Revisão Q01 #284: STOP com contrato 35 s não pode passar do limite do frontend."""
+    import re
+    import time
+
+    api_ts = Path(__file__).resolve().parents[2] / "frontend" / "src" / "lib" / "api.ts"
+    text = api_ts.read_text(encoding="utf-8")
+    match = re.search(r"/commands/\$\{action\}`[\s\S]*?\},\s*([\d_]+),\s*\)", text, re.S)
+    assert match, "timeout do POST de comando não encontrado em frontend/src/lib/api.ts"
+    frontend_ms = int(match.group(1).replace("_", ""))
+    transport_margin = 3.0
+    worst_api = control.COMMAND_CONNECT_SECONDS + 0.75 + control.COMMAND_RESPONSE_BUDGET_SECONDS
+    assert worst_api + transport_margin < frontend_ms / 1000, (worst_api, frontend_ms)
+
+    seen = {}
+
+    async def pending_socket(_path, payload, timeout):
+        seen["timeout"] = timeout
+        raise control.CommandPendingError("Comando enviado à bridge; confirmação não recebida")
+
+    generator = {"id": "gen-a04b", "tag": "GMG-A04B", "rapid_device_num": 205}
+    contract = {"executor": "ig200_privileged", "timeoutSeconds": 35}  # STOP IG4 de 35 s
+    with patch.object(control, "command_contract", return_value=({}, contract)), patch.object(
+        control, "_send_socket_command", pending_socket
+    ):
+        result = await control.send_homologated_command(generator, "stop")
+    assert seen["timeout"] == control.COMMAND_RESPONSE_BUDGET_SECONDS, seen
+    assert result["state"] == "in_progress"
+
+    # Tempo real: bridge silenciosa, orçamento curto -> "em andamento" dentro do orçamento.
+    with patch.object(control, "COMMAND_RESPONSE_BUDGET_SECONDS", 0.3), patch.object(
+        control, "command_contract", return_value=({}, contract)
+    ), patch.object(control, "CONTROL_SOCKET", str(socket_file)), patch.object(
+        control.asyncio, "open_unix_connection", silent_bridge, create=True
+    ):
+        started = time.monotonic()
+        result = await control.send_homologated_command(generator, "stop")
+        elapsed = time.monotonic() - started
+    assert result["state"] == "in_progress", result
+    # _send_socket_command espera no mínimo 3 s pela leitura; o orçamento nunca é excedido.
+    assert elapsed < max(3.0, 0.3) + 1.0, f"resposta deveria sair no orçamento, levou {elapsed:.2f}s"
+    print(
+        f"A04 STOP 35 s responde em até {worst_api:.2f}s (< {frontend_ms / 1000:g}s do frontend "
+        f"com {transport_margin:g}s de transporte); medido com orçamento curto: {elapsed:.2f}s: OK"
+    )
+
+
 async def main():
     await socket_timeouts_have_messages()
     await api_waits_pipeline_and_reports_in_progress()
+    await stop_long_contract_answers_before_web_limit()
 
 
 asyncio.run(main())

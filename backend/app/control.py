@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from . import domain_store, ibcom_web, ig4_prod, ignt_basebox, il4_amf25, icnt
@@ -111,6 +112,15 @@ def _validated_controller_firmware(generator: dict, pack: dict) -> str:
 # RCG-06 A04: a bridge gasta o próprio prazo de feedback (15/30 s) DEPOIS das leituras
 # e escritas prévias. A API espera o contrato + esta margem antes de desistir.
 COMMAND_PIPELINE_MARGIN_SECONDS = 15.0
+# Revisão Q01 do #284: a resposta HTTP tem de chegar ANTES do limite da camada web
+# (frontend/src/lib/api.ts: 45 s no POST de comando; proxy /api: 240 s). A espera pelo
+# socket é limitada a este orçamento; se a bridge ainda estiver executando, a API
+# responde "em andamento" e a bridge conclui o comando (sem cancelar) e registra o evento.
+# Pior caso total: conexão (3 s) + pausa BaseBox (0,75 s) + orçamento.
+COMMAND_CONNECT_SECONDS = 3.0
+COMMAND_RESPONSE_BUDGET_SECONDS = max(
+    5.0, float(os.environ.get("RC_COMMAND_RESPONSE_BUDGET_SECONDS", "35"))
+)
 
 
 class CommandPendingError(TimeoutError):
@@ -126,7 +136,7 @@ async def _send_socket_command(socket_path: Path, payload: dict, timeout: float 
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(str(socket_path)),
-                timeout=3,
+                timeout=COMMAND_CONNECT_SECONDS,
             )
         except TimeoutError as exc:
             raise TimeoutError("Bridge de controle não aceitou a conexão em 3 s; comando não enviado") from exc
@@ -296,7 +306,7 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
             raise ValueError(f"STOP bloqueado: motor já está parado/abaixo de 100 rpm ({rpm:g})")
 
     timeout = float(contract.get("timeoutSeconds") or 20)
-    wait_seconds = timeout + COMMAND_PIPELINE_MARGIN_SECONDS
+    wait_seconds = min(timeout + COMMAND_PIPELINE_MARGIN_SECONDS, COMMAND_RESPONSE_BUDGET_SECONDS)
     payload = {
         "device": rapid_device,
         "action": action,
