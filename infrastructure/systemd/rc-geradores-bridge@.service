@@ -24,7 +24,20 @@ Before=scadacomm6.service
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# (d) Readiness e watchdog ATIVOS (RCG-07 FAB-0091; codigo E01 1181b27):
+# - READY=1 so depois do socket de controle, do socket IG4 LAB e dos listeners da 1a
+#   reconciliacao: com Before=scadacomm6, o Rapid so parte com as 250xx abertas;
+# - WATCHDOG=1 de uma task do proprio event loop a cada min(WatchdogSec/3, 10 s) = 10 s:
+#   loop travado por 30 s -> systemd aborta (SIGABRT) e Restart=always sobe de novo;
+# - STOPPING=1 no encerramento. NotifyAccess=main: so o processo principal (o python;
+#   no template o `env` faz exec, mesmo PID) pode notificar.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+# Partida: init do banco + 2 sockets + 1a reconciliacao (bind de ate 500 portas).
+# Sem READY em 60 s = falha e reinicio com backoff. Limite > WatchdogSec, para que um
+# start lento nao seja confundido com loop travado; a medicao em systemd real fica no H09.
+TimeoutStartSec=60
 User=rcgeradores
 Group=rcgeradores
 WorkingDirectory=/opt/rc-geradores/backend
@@ -64,10 +77,6 @@ TimeoutStopSec=30
 # sobre 500 modems e fica muito abaixo de fs.nr_open (1048576). O padrao do
 # systemd (soft 1024) estoura perto de 200-250 portas ativas.
 LimitNOFILE=16384
-# (d) Watchdog/readiness: ativar SO quando o codigo enviar sd_notify (E01):
-#   Type=notify
-#   NotifyAccess=main
-#   WatchdogSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

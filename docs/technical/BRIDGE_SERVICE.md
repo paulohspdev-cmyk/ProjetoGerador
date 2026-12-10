@@ -53,15 +53,29 @@ Expor isso no painel e trabalho do setor de observabilidade.
 
 Erro de configuracao (N19): o processo falha na importacao e reinicia com backoff ate 60 s. Nao entra em laco de 3 s.
 
-## (d) Watchdog e readiness (preparado, NAO ativo)
+## (d) Watchdog e readiness (ATIVO; codigo do E01 em `fix/rcg07-bridge-sd-notify` 1181b27)
 
-Ativar so quando o codigo da bridge enviar `READY=1` e `WATCHDOG=1` (sd_notify, E01):
+```ini
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+TimeoutStartSec=60
+```
 
-    Type=notify
-    NotifyAccess=main
-    WatchdogSec=30
+| Mensagem | Quando o codigo envia | Efeito |
+|---|---|---|
+| `READY=1` | Depois do socket de controle, do socket IG4 LAB e dos listeners da 1a reconciliacao | O start so conclui com as portas abertas. Com `Before=scadacomm6`, o Rapid so parte depois disso (H09: "0 READY antes dos listeners"). |
+| `WATCHDOG=1` | Task do proprio event loop, a cada min(`WatchdogSec`/3, 10 s) = 10 s | Loop travado por 30 s: o systemd aborta (SIGABRT) e o `Restart=always` sobe de novo (H09: reacao <= 30 s). |
+| `STOPPING=1` | No encerramento | Parada registrada |
 
-O teste bloqueia `WatchdogSec` ou `Type=notify` sem `sd_notify` no codigo. Sem isso o systemd nunca concluiria o start, ou mataria a bridge a cada 30 s.
+- `NotifyAccess=main`: so o processo principal notifica. No template, o `env` do `ExecStart` faz exec do python, que mantem o mesmo PID.
+- `TimeoutStartSec=60`: sem READY em 60 s, a partida falha e reinicia com backoff. Esta acima do `WatchdogSec`, para que um start lento nao seja confundido com loop travado.
+- **Deploy:** a mudanca da unit reinicia a bridge, e com `Type=notify` o `systemctl restart` espera o READY. Release com codigo sem sd_notify e unit notify falharia no start, e o deploy faria rollback. O teste `backend/tests/bridge_service_unit.py` impede essa combinacao no repositorio: exige `READY=1`, `WATCHDOG=1` e `NOTIFY_SOCKET` no codigo.
+- **Ordem de merge:** esta branch (`fix/rcg07-servico-unit-notify`) contem o merge de `1181b27`. Ela entra depois, ou junto, da branch do E01.
+- **Nao medido:**
+  - em systemd real: tempo ate o READY com 500 portas, reacao do watchdog e recuperacao em <= 45 s;
+  - se o temporizador do watchdog arma antes do READY. Se armar, a partida precisa terminar em menos de 30 s;
+  - esses itens ficam para o ensaio H09.
 
 ## Instalacao
 
