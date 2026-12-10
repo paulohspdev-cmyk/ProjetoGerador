@@ -83,9 +83,9 @@ O diario (`/var/lib/rc-geradores/command-state.json`, codigo do E01) guarda os c
 
    | Resultado | Significado | Acao |
    |---|---|---|
-   | `DIARIO OK` | Diario presente | Nada a fazer. **Nao** rodar `init`. |
+   | `DIARIO OK` | Diario presente e TODAS as entradas no schema/enum estrito da bridge (mesma regra do codigo do E01) | Nada a fazer. **Nao** rodar `init`. |
    | `DIARIO PRIMEIRA_INSTALACAO` | Sem diario, sem sentinela, sem registro de init e sem nenhum evento de comando no banco | Passo 2 |
-   | `DIARIO PERDA_SUSPEITA` ou `DIARIO ILEGIVEL` | Ha historico de comando ou marcador, mas o diario sumiu ou esta ilegivel | **Nao** e 1a instalacao. Ir para a secao 5. |
+   | `DIARIO PERDA_SUSPEITA` ou `DIARIO ILEGIVEL` | Ha historico de comando ou marcador, mas o diario sumiu; ou o diario nao e JSON objeto; ou alguma entrada esta fora do schema/enum (a bridge bloqueia todos os comandos) | **Nao** e 1a instalacao. Ir para a secao 5. |
 
 2. So com `PRIMEIRA_INSTALACAO`, numa 1a instalacao autorizada: criar o diario vazio como usuario do servico, com o env de producao, sem expor segredos na linha de comando.
 

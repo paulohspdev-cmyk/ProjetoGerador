@@ -305,6 +305,99 @@ with tempfile.TemporaryDirectory(prefix="rc-journal-") as tmp:
                        capture_output=True, text=True)
     assert r.returncode == 0 and "DIARIO OK" in r.stdout, r
 
+# 3e. Schema/enum estritos do diario = os MESMOS 10 desvios do teste do E01
+# (backend/tests/bridge_command_states.py, caso 17): todos ILEGIVEL, arquivo intacto.
+import json as _json
+import math as _math
+import time as _time
+
+NOW_S = _time.time()
+IDENT = {"executor": "ig200_privileged", "model": "ig200", "port": 15001, "unit": 1}
+GOOD = {"state": "indeterminate", "action": "start", "at": int(NOW_S), "identity": IDENT}
+DEVIATIONS = {
+    "estado desconhecido": {**GOOD, "state": "resolved"},
+    "estado confirmed": {**GOOD, "state": "confirmed"},
+    "acao invalida": {**GOOD, "action": "test"},
+    "carimbo NaN": {**GOOD, "at": float("nan")},
+    "carimbo futuro": {**GOOD, "at": NOW_S + 86400},
+    "carimbo bool": {**GOOD, "at": True},
+    "campo extra": {**GOOD, "extra": 1},
+    "sem identidade": {k: v for k, v in GOOD.items() if k != "identity"},
+    "identidade com unit texto": {**GOOD, "identity": {**IDENT, "unit": "1"}},
+    "executor desconhecido": {**GOOD, "identity": {**IDENT, "executor": "x"}},
+}
+assert len(DEVIATIONS) == 10
+EXTRA_CASES = {
+    "valido com host": {**GOOD, "identity": {**IDENT, "host": "10.0.0.1"}},
+    "host nao texto": {**GOOD, "identity": {**IDENT, "host": 1}},
+    "port bool": {**GOOD, "identity": {**IDENT, "port": True}},
+    "identidade extra": {**GOOD, "identity": {**IDENT, "x": 1}},
+    "at zero": {**GOOD, "at": 0},
+    "at Infinity": {**GOOD, "at": float("inf")},
+    "at texto": {**GOOD, "at": "1"},
+    "entrada nao objeto": [],
+    "estado sent stop": {**GOOD, "state": "sent", "action": "stop"},
+    "estado expired": {**GOOD, "state": "expired"},
+}
+with tempfile.TemporaryDirectory(prefix="rc-journal-schema-") as tmp:
+    base = Path(tmp)
+    dbs = base / "s.db"
+    con = sqlite3.connect(dbs)
+    con.executescript(
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, actor TEXT, action TEXT NOT NULL);"
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, message TEXT NOT NULL, created_at INTEGER NOT NULL);"
+    )
+    con.close()
+    jf = base / "command-state.json"
+    for label, entry in DEVIATIONS.items():
+        content = _json.dumps({"G-1": entry}, allow_nan=True)
+        jf.write_text(content, encoding="utf-8")
+        verdict, _ = mod.journal_state(jf, dbs, now=NOW_S)
+        assert verdict == "ILEGIVEL", (label, verdict)
+        assert jf.read_text(encoding="utf-8") == content, label
+    # uma entrada ruim entre validas tambem = ILEGIVEL (a bridge bloqueia todos)
+    jf.write_text(_json.dumps({"G-1": GOOD, "G-2": {**GOOD, "state": "resolved"}}), encoding="utf-8")
+    assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "ILEGIVEL"
+    jf.write_text(_json.dumps({"": GOOD}), encoding="utf-8")
+    assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "ILEGIVEL", "chave vazia"
+    jf.write_text(_json.dumps({"G-1": GOOD, "G-2": EXTRA_CASES["valido com host"]}), encoding="utf-8")
+    assert mod.journal_state(jf, dbs, now=NOW_S)[0] == "OK"
+
+# Paridade com o validador do E01, extraido por AST do codigo (sem importar o app).
+# Fonte: backend/app/bridge.py da arvore, ou RC_E01_BRIDGE_SOURCE. Sem o validador na
+# arvore (branch sem o codigo do E01), a paridade e registrada como nao verificada.
+E01_SOURCE = Path(os.environ.get("RC_E01_BRIDGE_SOURCE", str(ROOT / "backend" / "app" / "bridge.py")))
+e01_tree = ast.parse(E01_SOURCE.read_text(encoding="utf-8"))
+NEEDED = {"_valid_command_entry", "UNRESOLVED_COMMAND_STATES", "COMMAND_STATE_ACTIONS",
+          "COMMAND_IDENTITY_REQUIRED", "COMMAND_STATE_FUTURE_TOLERANCE_SECONDS"}
+picked = [
+    node for node in e01_tree.body
+    if (isinstance(node, ast.FunctionDef) and node.name in NEEDED)
+    or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in NEEDED for t in node.targets))
+]
+found = {n.name if isinstance(n, ast.FunctionDef) else n.targets[0].id for n in picked}
+if found == NEEDED:
+    ns = {"math": _math, "time": _time}
+    exec(compile(ast.Module(body=picked, type_ignores=[]), str(E01_SOURCE), "exec"), ns)
+    e01_valid = ns["_valid_command_entry"]
+    assert set(ns["UNRESOLVED_COMMAND_STATES"]) == set(mod.JOURNAL_STATES)
+    assert set(ns["COMMAND_STATE_ACTIONS"]) == set(mod.JOURNAL_ACTIONS)
+    assert ns["COMMAND_IDENTITY_REQUIRED"] == mod.JOURNAL_IDENTITY_REQUIRED
+    assert ns["COMMAND_STATE_FUTURE_TOLERANCE_SECONDS"] == mod.JOURNAL_FUTURE_TOLERANCE_SECONDS
+    cases = {"valido": GOOD, **DEVIATIONS, **EXTRA_CASES}
+    for label, entry in cases.items():
+        for key in ("G-1", "", 7):
+            mine = mod.valid_journal_entry(key, entry, _time.time())
+            theirs = e01_valid(key, entry)
+            assert mine == theirs, (label, key, mine, theirs)
+    # o conjunto de executores tambem e o mesmo: cada um aceito/recusado igual
+    for executor in (*mod.JOURNAL_EXECUTORS, "x", "IG200_PRIVILEGED"):
+        entry = {**GOOD, "identity": {**IDENT, "executor": executor}}
+        assert mod.valid_journal_entry("G", entry) == e01_valid("G", entry), executor
+    print(f"Paridade com o validador do E01 ({E01_SOURCE.name}): {len(cases) * 3} casos iguais")
+else:
+    print(f"Paridade com o validador do E01: NAO verificada (sem _valid_command_entry em {E01_SOURCE})")
+
 # Caminhos vindos do EnvironmentFile (so as 3 chaves de caminho; segredos ignorados).
 with tempfile.TemporaryDirectory(prefix="rc-envp-") as tmp:
     envf = Path(tmp, "rc.env")

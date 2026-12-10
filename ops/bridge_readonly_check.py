@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
@@ -154,6 +155,46 @@ JOURNAL_FILE = Path(os.environ.get(
 JOURNAL_INIT_ACTION = "command_state_journal_initialized"
 JOURNAL_RECENT_HOURS = 72  # mesma janela do init do E01 (COMMAND_STATE_INIT_RECENT_HOURS)
 
+# Replica EXATA da validacao do diario na bridge (E01, backend/app/bridge.py
+# _valid_command_entry, fix/rcg07-comandos-estados-bridge f23602e). Nao importa o app
+# (efeitos colaterais/migracao); a paridade e provada no teste extraindo a funcao do
+# codigo do E01 por AST e rodando as duas sobre os mesmos casos.
+JOURNAL_STATES = frozenset({"sent", "indeterminate", "expired"})
+JOURNAL_ACTIONS = frozenset({"start", "stop"})
+JOURNAL_IDENTITY_REQUIRED = {"executor": str, "model": str, "port": int, "unit": int}
+JOURNAL_EXECUTORS = (
+    "ig200_privileged", "comap_privileged", "icnt_privileged",
+    "ignt_basebox_privileged", "il4_amf25_privileged",
+)
+JOURNAL_FUTURE_TOLERANCE_SECONDS = 300
+
+
+def valid_journal_entry(key, value, now: float | None = None) -> bool:
+    now = time.time() if now is None else now
+    if not isinstance(key, str) or not key or not isinstance(value, dict):
+        return False
+    if set(value) != {"state", "action", "at", "identity"}:
+        return False
+    if value["state"] not in JOURNAL_STATES or value["action"] not in JOURNAL_ACTIONS:
+        return False
+    at = value["at"]
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        return False
+    if not 0 < at <= now + JOURNAL_FUTURE_TOLERANCE_SECONDS:
+        return False
+    identity = value["identity"]
+    if not isinstance(identity, dict):
+        return False
+    allowed = set(JOURNAL_IDENTITY_REQUIRED) | {"host"}
+    if not set(JOURNAL_IDENTITY_REQUIRED) <= set(identity) <= allowed:
+        return False
+    for field, kind in JOURNAL_IDENTITY_REQUIRED.items():
+        if isinstance(identity[field], bool) or not isinstance(identity[field], kind):
+            return False
+    if "host" in identity and not isinstance(identity["host"], str):
+        return False
+    return identity["executor"] in JOURNAL_EXECUTORS
+
 
 def _reject_json_constant(name: str):
     raise ValueError(f"{name} nao e JSON valido")
@@ -162,12 +203,14 @@ def _reject_json_constant(name: str):
 def journal_state(journal: Path, db: Path, now: float | None = None) -> tuple[str, list[str]]:
     """Classifica o diario de pendencias sem escrever nada.
 
-    OK                  diario presente e JSON objeto (schema completo: a bridge valida);
+    OK                  diario presente, JSON objeto e TODAS as entradas no schema/enum
+                        estrito da bridge (mesma regra; pendencias validas sao listadas);
     PRIMEIRA_INSTALACAO sem diario, sem sentinela, sem registro de init e sem NENHUM
                         evento de comando no banco: unico caso para `init --confirm`;
     PERDA_SUSPEITA      sem diario, mas com sentinela, registro de init ou historico
                         de comando: NAO inicializar; seguir o procedimento de perda;
-    ILEGIVEL            diario presente mas nao e JSON objeto: procedimento de perda.
+    ILEGIVEL            diario presente mas nao e JSON objeto, ou alguma entrada fora do
+                        schema/enum (a bridge bloqueia TODOS os comandos): procedimento de perda.
     """
     now = time.time() if now is None else now
     facts: list[str] = []
@@ -199,7 +242,11 @@ def journal_state(journal: Path, db: Path, now: float | None = None) -> tuple[st
         if not isinstance(data, dict):
             facts.append("conteudo nao e objeto JSON")
             return "ILEGIVEL", facts
-        facts.append(f"pendencias registradas: {len(data)}")
+        invalid = sum(1 for key, value in data.items() if not valid_journal_entry(key, value, now))
+        if invalid:
+            facts.append(f"entradas fora do schema/enum da bridge: {invalid} de {len(data)}")
+            return "ILEGIVEL", facts
+        facts.append(f"pendencias registradas (validas): {len(data)}")
         return "OK", facts
     if sentinel.exists() or init_marker or total:
         return "PERDA_SUSPEITA", facts
