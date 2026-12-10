@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from . import domain_store, ibcom_web, ig4_prod, ignt_basebox, il4_amf25, icnt
@@ -108,19 +109,61 @@ def _validated_controller_firmware(generator: dict, pack: dict) -> str:
     return firmware
 
 
+# RCG-06 A04: a bridge gasta o próprio prazo de feedback (15/30 s) DEPOIS das leituras
+# e escritas prévias. A API espera o contrato + esta margem antes de desistir.
+COMMAND_PIPELINE_MARGIN_SECONDS = 15.0
+# Revisão Q01 do #284: a resposta HTTP tem de chegar ANTES do limite da camada web
+# (frontend/src/lib/api.ts: 45 s no POST de comando; proxy /api: 240 s). A espera pelo
+# socket é limitada a este orçamento; se a bridge ainda estiver executando, a API
+# responde "em andamento" e a bridge conclui o comando (sem cancelar) e registra o evento.
+# Pior caso total: conexão (3 s) + pausa BaseBox (0,75 s) + orçamento.
+COMMAND_CONNECT_SECONDS = 3.0
+# Teto rígido (revisão Q01 R2): 45 s do POST no frontend - 3 s de transporte - 3 s de conexão
+# - 0,75 s de pausa BaseBox = 38,25 s; fixado em 35 s. O ambiente só pode REDUZIR a espera.
+COMMAND_RESPONSE_BUDGET_MAX_SECONDS = 35.0
+COMMAND_RESPONSE_BUDGET_MIN_SECONDS = 5.0
+
+
+def _command_response_budget(raw: str | None) -> float:
+    try:
+        value = float(raw) if raw not in (None, "") else COMMAND_RESPONSE_BUDGET_MAX_SECONDS
+    except ValueError:
+        value = COMMAND_RESPONSE_BUDGET_MAX_SECONDS
+    if value != value:  # NaN
+        value = COMMAND_RESPONSE_BUDGET_MAX_SECONDS
+    return min(COMMAND_RESPONSE_BUDGET_MAX_SECONDS, max(COMMAND_RESPONSE_BUDGET_MIN_SECONDS, value))
+
+
+COMMAND_RESPONSE_BUDGET_SECONDS = _command_response_budget(
+    os.environ.get("RC_COMMAND_RESPONSE_BUDGET_SECONDS")
+)
+
+
+class CommandPendingError(TimeoutError):
+    """Comando entregue à bridge, mas a resposta não chegou no prazo (estado incerto)."""
+
+
 async def _send_socket_command(socket_path: Path, payload: dict, timeout: float = 20.0) -> dict:
     if not socket_path.exists():
         raise ConnectionError(f"Socket de controle indisponível: {socket_path}")
 
     reader = writer = None
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(str(socket_path)),
-            timeout=3,
-        )
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(socket_path)),
+                timeout=COMMAND_CONNECT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError("Bridge de controle não aceitou a conexão em 3 s; comando não enviado") from exc
         writer.write((json.dumps(payload) + "\n").encode("utf-8"))
         await writer.drain()
-        raw = await asyncio.wait_for(reader.readline(), timeout=max(3.0, timeout))
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=max(3.0, timeout))
+        except TimeoutError as exc:
+            raise CommandPendingError(
+                f"Comando enviado à bridge; confirmação não recebida em {max(3.0, timeout):g} s"
+            ) from exc
         if not raw:
             raise ConnectionError("Bridge encerrou a conexão sem resposta")
         result = json.loads(raw.decode("utf-8"))
@@ -134,6 +177,29 @@ async def _send_socket_command(socket_path: Path, payload: dict, timeout: float 
                 await writer.wait_closed()
             except Exception:
                 pass
+
+
+async def _send_or_pending(payload: dict, wait_seconds: float) -> dict:
+    """Envia o comando; se a bridge não responder no prazo, devolve "em andamento".
+
+    RCG-06 A04: antes a API respondia 409 com mensagem vazia (str(TimeoutError()))
+    e auditava "failed" com o motor parando, e o operador repetia o comando. O
+    comando já foi entregue: o estado real precisa ser conferido antes de repetir.
+    """
+    try:
+        return await _send_socket_command(Path(CONTROL_SOCKET), payload, timeout=wait_seconds)
+    except CommandPendingError as exc:
+        return {
+            "ok": False,
+            "accepted": True,
+            "feedback_confirmed": False,
+            "action": payload.get("action"),
+            "state": "in_progress",
+            "reason": (
+                f"{str(payload.get('action') or '').upper()} em andamento: {exc}. "
+                "Confira o estado do gerador antes de repetir o comando."
+            ),
+        }
 
 
 def command_contract(generator: dict, action: str) -> tuple[dict, dict]:
@@ -256,6 +322,7 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
             raise ValueError(f"STOP bloqueado: motor já está parado/abaixo de 100 rpm ({rpm:g})")
 
     timeout = float(contract.get("timeoutSeconds") or 20)
+    wait_seconds = min(timeout + COMMAND_PIPELINE_MARGIN_SECONDS, COMMAND_RESPONSE_BUDGET_SECONDS)
     payload = {
         "device": rapid_device,
         "action": action,
@@ -266,22 +333,27 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
         payload["generator_id"] = str(generator.get("id") or "")
 
     if executor == "ignt_basebox_privileged":
-        ibcom_web.suspend_for_control(str(generator.get("id") or ""), seconds=50)
+        ibcom_web.suspend_for_control(
+            str(generator.get("id") or ""), seconds=max(50, int(wait_seconds) + 5)
+        )
         try:
             await asyncio.sleep(0.75)
-            result = await _send_socket_command(
-                Path(CONTROL_SOCKET),
-                payload,
-                timeout=timeout,
-            )
+            result = await _send_or_pending(payload, wait_seconds)
         finally:
             ibcom_web.resume_after_control(str(generator.get("id") or ""), delay_seconds=2)
     else:
-        result = await _send_socket_command(
-            Path(CONTROL_SOCKET),
-            payload,
-            timeout=timeout,
-        )
+        result = await _send_or_pending(payload, wait_seconds)
+    if result.get("state") == "in_progress":
+        return {
+            **result,
+            "contract": {
+                "schema": 4,
+                "executor": executor,
+                "action": action,
+                "timeoutSeconds": int(timeout),
+                "feedback": contract.get("feedback") or {},
+            },
+        }
     return {
         **result,
         "ok": bool(result.get("accepted") and result.get("feedback_confirmed")),

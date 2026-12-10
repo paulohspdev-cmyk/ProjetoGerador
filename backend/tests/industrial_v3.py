@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import os
 import tempfile
 from pathlib import Path
@@ -141,3 +143,17 @@ assert by_port[15002]["todayBytes"] == 300
 
 print("RC Geradores industrial v3 smoke: OK")
 tmp.cleanup()
+
+# RCG-06 A04: API espera contrato + margem e responde "em andamento" em vez de "falhou".
+command_timeout = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_timeout.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=120,
+    check=False,
+)
+assert command_timeout.returncode == 0, command_timeout.stdout
+print("Prazo de comando API x bridge (RCG-06 A04): OK")
