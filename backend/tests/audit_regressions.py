@@ -1618,3 +1618,34 @@ assert _token_allows_generator(authenticated, {"id": "id-other", "tag": "GEN-OTH
 assert platform_store.revoke_api_token(token_item["id"]) is True
 assert platform_store.authenticate_api_token(raw_token) is None
 print("API token lifecycle regression: OK")
+
+# RCG-06 B01/A06: parada de listener com cliente conectado e isolamento por porta.
+# Roda em processo próprio porque a bridge lê o ambiente no import.
+bridge_stop_env = os.environ.copy()
+bridge_stop_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+bridge_stop = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "bridge_stop_resilience.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env=bridge_stop_env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=120,
+    check=False,
+)
+assert bridge_stop.returncode == 0, bridge_stop.stdout
+print("Bridge stop/isolamento por porta (RCG-06 B01/A06): OK")
+
+# RCG-06 A03/M01/M02: travas e robustez dos comandos START/STOP na bridge.
+command_guards = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_guards.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env=bridge_stop_env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=120,
+    check=False,
+)
+assert command_guards.returncode == 0, command_guards.stdout
+print("Travas de comando na bridge (RCG-06 A03/M01/M02): OK")

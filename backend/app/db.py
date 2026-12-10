@@ -442,6 +442,32 @@ def _validate_generator_network_identity(record: dict) -> None:
         raise ValueError("Transporte serial exige dispositivo, por exemplo /dev/ttyUSB0")
 
 
+class GeneratorTagConflictError(ValueError):
+    """Tag de gerador já usada por um asset que não é o espelho dele (RCG-06 B02)."""
+
+
+def _validate_generator_tag_against_assets(conn, record: dict) -> None:
+    """Invariante tag de gerador x asset, checada DENTRO da transação de escrita.
+
+    Roda sob BEGIN IMMEDIATE junto com o INSERT/UPDATE do gerador; o lado asset
+    (domain_store.create_asset/update_asset) faz a checagem simétrica na própria
+    transação. Como o SQLite serializa escritores, não há janela entre checar e gravar.
+    """
+    tag = str(record.get("tag") or "").strip()
+    if not tag:
+        return
+    conflict = conn.execute(
+        "SELECT id FROM assets WHERE tag=? COLLATE NOCASE "
+        "AND (legacy_generator_id IS NULL OR legacy_generator_id<>?)",
+        (tag, str(record.get("id") or "")),
+    ).fetchone()
+    if conflict:
+        raise GeneratorTagConflictError(
+            f"Tag {tag.upper()} já é usada pelo asset {conflict[0]}; "
+            "escolha outra tag para o gerador ou renomeie o asset"
+        )
+
+
 def _validate_domain_connection_conflicts(conn, record: dict) -> None:
     """Evita gravar no legado uma identidade que o domínio v3 recusaria.
 
@@ -459,6 +485,8 @@ def _validate_domain_connection_conflicts(conn, record: dict) -> None:
     }
     if present != required_tables:
         return
+
+    _validate_generator_tag_against_assets(conn, record)
 
     generator_id = str(record.get("id") or "")
     mirror_id = f"conn-{generator_id}" if generator_id else ""

@@ -28,6 +28,8 @@ LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
 TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
 RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
+# Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
+STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
 CONTROL_SOCKET = os.environ.get("RC_RAPID_CONTROL_SOCKET", "/run/rc-geradores/control.sock")
 ENABLE_IG200_CONTROL = os.environ.get("RC_ENABLE_IG200_CONTROL", "0").strip() == "1"
 ENABLE_IG4_PROD_CONTROL = os.environ.get("RC_ENABLE_IG4_PROD_CONTROL", "0").strip() == "1"
@@ -111,6 +113,67 @@ ICNT_STOP_RETURN = 0x000002FE
 
 def log(message):
     print(f"[rapid-bridge] {message}", flush=True)
+
+
+async def close_writer(writer, timeout=None):
+    """Fecha um StreamWriter sem esperar indefinidamente pelo peer; aborta no limite."""
+    if writer is None:
+        return
+    try:
+        writer.close()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(writer.wait_closed(), STOP_TIMEOUT if timeout is None else timeout)
+    except Exception:
+        transport = getattr(writer, "transport", None)
+        if transport is not None:
+            try:
+                transport.abort()
+            except Exception:
+                pass
+
+
+async def close_server(server, writers=(), label="listener"):
+    """Encerra um listener com clientes conectados sem travar (RCG-06 B01).
+
+    No Python >= 3.12.1, ``Server.wait_closed()`` só retorna depois que todas as
+    conexões aceitas caem. Por isso os clientes são fechados antes da espera, e a
+    espera tem limite: um listener nunca bloqueia a reconciliação nem o SIGTERM.
+    """
+    if server is None:
+        return
+    server.close()
+    close_clients = getattr(server, "close_clients", None)  # Python >= 3.13
+    if close_clients is not None:
+        try:
+            close_clients()
+        except Exception:
+            pass
+    writers = list(writers)
+    pending = [close_writer(writer) for writer in writers]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    try:
+        await asyncio.wait_for(server.wait_closed(), STOP_TIMEOUT)
+    except TimeoutError:
+        abort_clients = getattr(server, "abort_clients", None)  # Python >= 3.13
+        if abort_clients is not None:
+            try:
+                abort_clients()
+            except Exception:
+                pass
+        # Python 3.12 não tem abort_clients: aborta manualmente os transports conhecidos.
+        # Todo stream aceito está rastreado ou se fecha sozinho (flag _closing), então
+        # não sobra sessão antiga viva depois do stop.
+        for writer in writers:
+            transport = getattr(writer, "transport", None)
+            if transport is not None:
+                try:
+                    transport.abort()
+                except Exception:
+                    pass
+        log(f"{label}: conexões não encerraram em {STOP_TIMEOUT:g}s; transports abortados")
 
 
 def mbap(tid, unit, pdu):
@@ -314,6 +377,24 @@ async def _il4_read_rpm(reader, writer, tid: int, unit: int) -> tuple[int, int]:
     return rpm, tid
 
 
+# RCG-06 A03: BaseBox e InteliLite 4 falam direto com a controladora (fora do
+# BridgePort), então não passavam pela trava por Unit de execute_privileged_command.
+# Dois comandos simultâneos liam o mesmo RPM e escreviam o comando duas vezes.
+_direct_command_locks: dict[str, asyncio.Lock] = {}
+
+
+async def run_exclusive_direct_command(generator: dict, command, action: str) -> dict:
+    """Executa um comando direto com no máximo um comando em curso por gerador."""
+    key = str(generator.get("id") or generator.get("tag") or "")
+    if not key:
+        raise PermissionError("gerador sem identidade para trava de comando")
+    lock = _direct_command_locks.setdefault(key, asyncio.Lock())
+    if lock.locked():
+        raise PermissionError("comando já em andamento para esta controladora")
+    async with lock:
+        return await command(generator, action)
+
+
 async def il4_amf25_command(generator: dict, action: str) -> dict:
     if action not in il4_amf25.ACTIONS:
         raise ValueError("ação InteliLite 4 AMF25 inválida")
@@ -417,7 +498,10 @@ async def il4_amf25_command(generator: dict, action: str) -> dict:
             await asyncio.sleep(0.5)
             try:
                 rpm_after, tid = await _il4_read_rpm(reader, writer, tid, unit)
+            except ConnectionError:
+                break  # fluxo MBAP perdido: feedback não pode mais ser lido nesta sessão
             except Exception:
+                tid += 1  # RCG-06 M02: nunca reusar o tid de uma leitura que expirou
                 continue
             if action == "start":
                 feedback_confirmed = rpm_after > 100
@@ -457,16 +541,34 @@ def _ignt_access_pdu(code: str) -> bytes:
     ) + payload
 
 
-async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int) -> bytes:
-    header = await asyncio.wait_for(reader.readexactly(7), timeout=4.0)
-    tid, proto, length, unit = struct.unpack(">HHHB", header)
-    if tid != expected_tid or proto != 0 or unit != expected_unit:
-        raise ValueError(
-            f"MBAP BaseBox inválido tid={tid} proto={proto} unit={unit}"
-        )
-    if length < 2 or length > 260:
-        raise ValueError(f"MBAP BaseBox length inválido: {length}")
-    return await asyncio.wait_for(reader.readexactly(length - 1), timeout=4.0)
+async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int, timeout: float = 4.0) -> bytes:
+    """Lê a resposta MBAP do tid esperado consumindo sempre o frame inteiro (RCG-06 M02).
+
+    Resposta atrasada de uma requisição anterior (outro tid/unit) é lida até o fim e
+    descartada, mantendo o fluxo alinhado. Frame com cabeçalho impossível ou cortado
+    no meio não tem como ser realinhado: vira ConnectionError (sessão deve ser refeita).
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError()
+        header = await asyncio.wait_for(reader.readexactly(7), timeout=remaining)
+        tid, proto, length, unit = struct.unpack(">HHHB", header)
+        if proto != 0 or length < 2 or length > 260:
+            raise ConnectionError(
+                f"MBAP BaseBox fora de sincronia proto={proto} length={length}; sessão descartada"
+            )
+        try:
+            pdu = await asyncio.wait_for(
+                reader.readexactly(length - 1), timeout=max(0.5, deadline - loop.time())
+            )
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+            raise ConnectionError("MBAP BaseBox cortado no meio do frame; sessão descartada") from exc
+        if tid == expected_tid and unit == expected_unit:
+            return pdu
+        log(f"MBAP BaseBox: resposta atrasada descartada tid={tid} unit={unit} (esperado tid={expected_tid})")
 
 
 async def _ignt_tcp_request(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
@@ -620,7 +722,10 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
             await asyncio.sleep(0.5)
             try:
                 last_state, tid = await _ignt_snapshot(reader, writer, tid, unit)
+            except ConnectionError:
+                break  # fluxo MBAP perdido: feedback não pode mais ser lido nesta sessão
             except Exception:
+                tid += 4  # RCG-06 M02: pula os tids que o snapshot pode ter consumido
                 continue
             if action == "start":
                 feedback_confirmed = bool(
@@ -656,6 +761,8 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
 
 
 class BridgePort:
+    _closing = False
+
     def __init__(self, remote_port):
         self.remote_port = int(remote_port)
         self.local_port = self.remote_port + LOCAL_OFFSET
@@ -668,6 +775,10 @@ class BridgePort:
             )
         self.remote_server = None
         self.local_server = None
+        self.local_writers = set()
+        # RCG-06 (Q01 #273): ligado antes do primeiro await do stop(); stream entregue
+        # a um handler depois disso é fechado na entrada, sem registrar sessão.
+        self._closing = False
         self.remote_reader = None
         self.remote_writer = None
         self.remote_peer = None
@@ -717,26 +828,46 @@ class BridgePort:
         }
 
     async def start(self):
-        self.remote_server = await asyncio.start_server(self.accept_remote, REMOTE_BIND, self.remote_port)
+        # RCG-06 (Q01 #273): os dois binds acontecem SEM aceitar conexões
+        # (start_serving=False não chama listen()); só depois de ambos darem certo
+        # os listeners passam a servir. Falha no segundo bind não deixa modem pendurado.
+        self._closing = False
+        remote_server = await asyncio.start_server(
+            self.accept_remote, REMOTE_BIND, self.remote_port, start_serving=False
+        )
         try:
-            self.local_server = await asyncio.start_server(self.accept_local, LOCAL_BIND, self.local_port)
+            local_server = await asyncio.start_server(
+                self.accept_local, LOCAL_BIND, self.local_port, start_serving=False
+            )
         except Exception:
-            self.remote_server.close()
-            await self.remote_server.wait_closed()
-            self.remote_server = None
+            await close_server(remote_server, (), f"porta {self.remote_port} (rollback)")
+            raise
+        self.remote_server = remote_server
+        self.local_server = local_server
+        try:
+            await remote_server.start_serving()
+            await local_server.start_serving()
+        except Exception:
+            await self.stop()
             raise
         log(f"porta {self.remote_port}: modem em {REMOTE_BIND}:{self.remote_port}; Rapid SCADA em {LOCAL_BIND}:{self.local_port}")
 
     async def stop(self):
-        if self.remote_server:
-            self.remote_server.close()
-            await self.remote_server.wait_closed()
-            self.remote_server = None
-        if self.local_server:
-            self.local_server.close()
-            await self.local_server.wait_closed()
-            self.local_server = None
+        # RCG-06 B01: parar de aceitar, derrubar modem e sessões Rapid e só então
+        # esperar os listeners (com limite). A ordem antiga esperava wait_closed()
+        # com o modem conectado e congelava a reconciliação inteira.
+        self._closing = True  # antes de qualquer await
+        remote_server, self.remote_server = self.remote_server, None
+        local_server, self.local_server = self.local_server, None
+        for server in (remote_server, local_server):
+            if server is not None:
+                server.close()
         await self.clear_remote()
+        local_writers = list(self.local_writers)
+        self.local_writers.clear()
+        label = f"porta {self.remote_port}"
+        await close_server(remote_server, (), label)
+        await close_server(local_server, local_writers, f"porta local {self.local_port}")
 
     async def clear_remote(self, only_writer=None):
         writer = self.remote_writer
@@ -747,13 +878,12 @@ class BridgePort:
         self.remote_peer = None
         self.connected_at = None
         if writer:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await close_writer(writer)
 
     async def accept_remote(self, reader, writer):
+        if self._closing:
+            await close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         old = self.remote_writer
         self.remote_reader = reader
@@ -762,11 +892,7 @@ class BridgePort:
         self.connected_at = int(time.time())
         self.connection_count += 1
         if old and old is not writer:
-            try:
-                old.close()
-                await old.wait_closed()
-            except Exception:
-                pass
+            await close_writer(old)
         log(f"porta {self.remote_port}: modem conectado de {peer}")
         try:
             await writer.wait_closed()
@@ -1248,8 +1374,12 @@ class BridgePort:
         }
 
     async def accept_local(self, reader, writer):
+        if self._closing:
+            await close_writer(writer)
+            return
         peer = writer.get_extra_info("peername")
         log(f"porta local {self.local_port}: Rapid SCADA conectado de {peer}")
+        self.local_writers.add(writer)
         try:
             while not reader.at_eof():
                 header = await reader.readexactly(7)
@@ -1265,11 +1395,8 @@ class BridgePort:
         except Exception as exc:
             log(f"porta local {self.local_port}: sessão encerrada por erro: {exc}")
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            self.local_writers.discard(writer)
+            await close_writer(writer)
             log(f"porta local {self.local_port}: Rapid SCADA desconectado")
 
 
@@ -1351,10 +1478,10 @@ async def handle_control(reader, writer):
             result = await port_bridge.execute_privileged_command(executor, unit, action)
             controller_label = "IG4"
         elif executor == "ignt_basebox_privileged":
-            result = await ignt_basebox_command(generator, action)
+            result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
             controller_label = "IG-NT BaseBox"
         elif executor == "il4_amf25_privileged":
-            result = await il4_amf25_command(generator, action)
+            result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
             controller_label = "InteliLite 4 AMF25"
         else:
             result = await port_bridge.execute_privileged_command(executor, unit, action)
