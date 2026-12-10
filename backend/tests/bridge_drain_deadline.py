@@ -108,6 +108,31 @@ async def main():
     assert port.snapshot()["queueTimeouts"] == port.queue_timeouts
     print(f"Fila do lock retida: exceção 6 (ocupado) em {waited:.2f}s, nada enviado: OK")
 
+    # 2b) Q01 rev.29 / H06: 32 pedidos simultâneos com o lock retido. No máximo 8 esperam; os
+    #     outros 24 recebem exceção 6 IMEDIATA, sem entrar na fila e sem envio.
+    modem3 = StuckModem()
+    attach(port, modem3)
+    port._clear_unit_backoff()
+    rejected_before = port.queue_full_rejections
+    await port.remote_lock.acquire()
+    peak = []
+    tasks = [asyncio.create_task(port.transact(100 + i, 1, READ_1)) for i in range(32)]
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    peak.append(port.queue_waiters)
+    immediate = [t for t in tasks if t.done()]
+    assert port.queue_waiters == 8, port.queue_waiters
+    assert len(immediate) == 24 and all(t.result() == bridge.exception_pdu(3, 6) for t in immediate)
+    assert port.queue_full_rejections == rejected_before + 24
+    results = await asyncio.gather(*tasks)
+    port.remote_lock.release()
+    assert all(r == bridge.exception_pdu(3, 6) for r in results) and modem3.sent == []
+    assert port.queue_waiters == 0
+    snap = port.snapshot()
+    assert snap["queueLimit"] == 8 and snap["queueFullRejections"] == port.queue_full_rejections
+    print("32 pedidos simultâneos: 8 na fila, 24 com exceção 6 imediata (sem fila e sem envio); "
+          "métrica queueFullRejections=24: OK")
+
     # 3) RTU: leitura Rapid e caminho privilegiado com drain retido -> DrainTimeout, sessão abortada.
     rtu_port = rt.HardenedRtuBridgePort(15999)
     for label, call in (

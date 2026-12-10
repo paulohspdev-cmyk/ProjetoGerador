@@ -51,6 +51,8 @@ keepalive_stats = {"applied": 0, "failed": 0}
 DRAIN_TIMEOUT = float(_env_int("RC_BRIDGE_DRAIN_TIMEOUT", 5, 1, 60))
 QUEUE_TIMEOUT = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, TIMEOUT)), 1, 60))
 drain_stats = {"timeouts": 0}
+# H06 (Q01 rev.29): fila máxima por porta; o pedido além do limite não entra na fila.
+QUEUE_LIMIT = _env_int("RC_BRIDGE_QUEUE_LIMIT", 8, 1, 8)
 
 
 class DrainTimeout(ConnectionError):

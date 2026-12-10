@@ -588,6 +588,8 @@ class HardenedBridgePort(bridge.BridgePort):
         self._unit_last_response_at: dict[int, int] = {}
         self.unit_backoff_skips = 0
         self.queue_timeouts = 0
+        self.queue_waiters = 0
+        self.queue_full_rejections = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -715,12 +717,19 @@ class HardenedBridgePort(bridge.BridgePort):
             return bridge.exception_pdu(function, 1)
 
         unit = int(unit)
-        # RCG-07 I1: orçamento de ponta a ponta inclui a fila do lock da porta.
+        # RCG-07 I1/H06: fila limitada em QUANTIDADE (no máximo QUEUE_LIMIT esperando) e em
+        # DURAÇÃO (QUEUE_TIMEOUT). Fila cheia: exceção 6 imediata, sem entrar na fila nem enviar.
+        if self.remote_lock.locked() and self.queue_waiters >= bridge.QUEUE_LIMIT:
+            self.queue_full_rejections += 1
+            return bridge.exception_pdu(function, 6)
+        self.queue_waiters += 1
         try:
             await asyncio.wait_for(self.remote_lock.acquire(), bridge.QUEUE_TIMEOUT)
         except asyncio.TimeoutError:
             self.queue_timeouts += 1
             return bridge.exception_pdu(function, 6)  # Server Device Busy: nada enviado
+        finally:
+            self.queue_waiters -= 1
         try:
             return await self._transact_holding_lock(unit, function, pdu)
         finally:
@@ -797,6 +806,9 @@ class HardenedBridgePort(bridge.BridgePort):
             "unitBackoffMaxSeconds": UNIT_BACKOFF_MAX,
             "unitBackoffSkips": self.unit_backoff_skips,
             "queueTimeouts": self.queue_timeouts,
+            "queueWaiters": self.queue_waiters,
+            "queueLimit": bridge.QUEUE_LIMIT,
+            "queueFullRejections": self.queue_full_rejections,
             "unitHealth": self._unit_health_snapshot(),
         }
 
