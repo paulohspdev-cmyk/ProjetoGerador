@@ -146,4 +146,16 @@ alarms_fence = subprocess.run(
     check=False,
 )
 assert alarms_fence.returncode == 0, alarms_fence.stdout
-print("Alarmes: preservação por gerador e commit_guard (RCG-06 FAB-0071): OK")
+print("Alarmes: preservação por gerador e barreira de geração no SQLite (RCG-06 FAB-0071): OK")
+
+alarms_escalate = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "alarms_escalate_split.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert alarms_escalate.returncode == 0, alarms_escalate.stdout
+print("Alarmes: escalonamento sem escrita de alarmes (RCG-06 FAB-0071 R5): OK")
