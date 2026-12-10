@@ -49,7 +49,7 @@ export type CommandResult = {
   ok: boolean;
   accepted: boolean;
   feedback_confirmed?: boolean | undefined;
-  state?: "confirmed" | "failed" | "rejected" | undefined;
+  state?: "confirmed" | "failed" | "rejected" | "in_progress" | undefined;
   action?: string | undefined;
   reason?: string | undefined;
   return_value?: string | undefined;
@@ -488,7 +488,7 @@ export const rcApi = {
           method: "POST",
           body: JSON.stringify({ confirmation: action.toUpperCase() }),
         },
-        45_000,
+        60_000,
       ),
     metrics: (id: string) =>
       request<RapidMetric[]>(`/api/generators/${encodeURIComponent(id)}/metrics`),
