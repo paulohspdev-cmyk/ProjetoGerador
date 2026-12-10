@@ -599,3 +599,16 @@ tag_guard = subprocess.run(
 )
 assert tag_guard.returncode == 0, tag_guard.stdout
 print("Tag de gerador x asset nas rotas (RCG-06 B02/A08): OK")
+
+# RCG-06 FAB-0071: IB-COM sem busy-loop (parser linear, teto por página, backoff).
+ibcom_cpu = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "ibcom_cpu_idle.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=240,
+    check=False,
+)
+assert ibcom_cpu.returncode == 0, ibcom_cpu.stdout
+print("IB-COM sem busy-loop com página truncada/timeout (RCG-06 FAB-0071): OK")
