@@ -30,6 +30,9 @@ STATUS_FILE = Path(os.environ.get("RC_BRIDGE_STATUS_FILE", "/run/rc-geradores/br
 CONNECT_RATE_LIMIT = max(1, int(os.environ.get("RC_RAPID_CONNECT_RATE_LIMIT", "30")))
 REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER", "30")))
 REQUIRE_ALLOWLIST = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
+# RCG-07 Setor 4 (3) / I2: modems simultâneos em espera numa porta de admissão.
+ADMISSION_MAX_PEERS = bridge._env_int("RC_BRIDGE_ADMISSION_MAX_PEERS", 16, 1, 256)
+ADMISSION_READ_CYCLE = 10.0  # ciclo de "ainda em espera" (touch) do modem em admissão
 UNIT_BACKOFF_BASE = max(0.5, float(os.environ.get("RC_RAPID_UNIT_BACKOFF_BASE", "5")))
 UNIT_BACKOFF_MAX = max(
     UNIT_BACKOFF_BASE,
@@ -399,7 +402,7 @@ class RtuSessionBarrier(ConnectionError):
     """RCG-06 A01: Unit voltou a responder após timeout; sessão TCP fechada sem entregar dados."""
 
 
-class RtuSessionChanged(TimeoutError):
+class RtuSessionChanged(bridge.MbapSessionChanged):
     """RCG-06 A01: o par reader/writer mudou durante a transação; nada entregue nem enviado."""
 
 
@@ -434,6 +437,9 @@ class ModemAdmissionPort:
         self._writers: set = set()
         self._peers: dict[int, dict] = {}
         self._attempts = defaultdict(deque)
+        self._attempts_pruned_at = 0.0
+        self.rejected_connections = 0
+        self.persistence_errors = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -452,15 +458,31 @@ class ModemAdmissionPort:
         return any(address in network for network in self.allowed_networks)
 
     def _rate_allowed(self, address, now: float) -> bool:
+        # I2/M03: tentativas expiram; origens sem tentativa na janela saem do mapa.
+        if now - self._attempts_pruned_at >= bridge.ATTEMPT_WINDOW_SECONDS:
+            bridge.prune_attempts(self._attempts, now)
+            self._attempts_pruned_at = now
         key = str(address)
         bucket = self._attempts[key]
-        cutoff = now - 60.0
+        cutoff = now - bridge.ATTEMPT_WINDOW_SECONDS
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= CONNECT_RATE_LIMIT:
             return False
         bucket.append(now)
         return True
+
+    def _persist(self, action, address, **kwargs) -> None:
+        """Persistência do peer é auditoria: falha é contada/logada e nunca derruba a conexão."""
+        try:
+            action(self.remote_port, str(address), **kwargs)
+        except Exception as exc:
+            self.persistence_errors += 1
+            if self.persistence_errors == 1 or self.persistence_errors % 100 == 0:
+                bridge.log(
+                    f"porta {self.remote_port}: falha ao registrar peer de admissão "
+                    f"({self.persistence_errors}x): {type(exc).__name__}: {exc}"
+                )
 
     async def start(self):
         self._closing = False
@@ -484,20 +506,18 @@ class ModemAdmissionPort:
             await asyncio.gather(*(bridge.close_writer(w) for w in writers), return_exceptions=True)
 
     async def _reject(self, writer, peer, reason: str):
+        # I2: fecha primeiro; o registro da rejeição não pode impedir o fechamento.
+        self.rejected_connections += 1
+        await bridge.close_writer(writer)
         address = self._peer_ip(peer)
         if address is not None:
-            traffic_store.record_bridge_peer(
-                self.remote_port,
-                str(address),
-                accepted=False,
-                reason=reason,
-            )
-        await bridge.close_writer(writer)
+            self._persist(traffic_store.record_bridge_peer, address, accepted=False, reason=reason)
 
     async def accept_remote(self, reader, writer):
         if self._closing:
             await bridge.close_writer(writer)
             return
+        bridge.configure_keepalive(writer)  # RCG-07 Setor 4 (1)
         peer = writer.get_extra_info("peername")
         address = self._peer_ip(peer)
         now_mono = time.monotonic()
@@ -507,38 +527,37 @@ class ModemAdmissionPort:
         if not self._rate_allowed(address, now_mono):
             await self._reject(writer, peer, "limite de conexões por minuto excedido")
             return
+        if len(self._writers) >= ADMISSION_MAX_PEERS:
+            await self._reject(writer, peer, f"limite de {ADMISSION_MAX_PEERS} modems em espera na porta")
+            return
 
         now_epoch = int(time.time())
         key = id(writer)
-        self._writers.add(writer)
-        self._peers[key] = {
-            "remoteIp": str(address),
-            "connectedAt": now_epoch,
-            "lastSeenAt": now_epoch,
-            "bytesRx": 0,
-        }
-        traffic_store.record_bridge_peer(
-            self.remote_port,
-            str(address),
-            accepted=True,
-            reason="admission_connected",
-        )
-
+        # I2/M03: registro e limpeza no MESMO try/finally, desde a entrada (sem resíduo).
         try:
+            self._writers.add(writer)
+            self._peers[key] = {
+                "remoteIp": str(address),
+                "connectedAt": now_epoch,
+                "lastSeenAt": now_epoch,
+                "bytesRx": 0,
+            }
+            self._persist(
+                traffic_store.record_bridge_peer, address,
+                accepted=True, reason="admission_connected",
+            )
             while True:
                 try:
-                    data = await asyncio.wait_for(reader.read(4096), timeout=10.0)
+                    data = await asyncio.wait_for(reader.read(4096), timeout=ADMISSION_READ_CYCLE)
                 except TimeoutError:
                     data = None
                 now_epoch = int(time.time())
                 current = self._peers.get(key)
                 if current is not None:
                     current["lastSeenAt"] = now_epoch
-                traffic_store.touch_bridge_peer(
-                    self.remote_port,
-                    str(address),
-                    reason="admission_waiting",
-                    now=now_epoch,
+                self._persist(
+                    traffic_store.touch_bridge_peer, address,
+                    reason="admission_waiting", now=now_epoch,
                 )
                 if data is None:
                     continue
@@ -565,6 +584,10 @@ class ModemAdmissionPort:
             "peers": peers,
             "peerAllowlistEnabled": bool(self.allowed_networks),
             "peerAllowlistSource": self.allowlist_source,
+            "rejectedConnections": self.rejected_connections,
+            "persistenceErrors": self.persistence_errors,
+            "trackedOrigins": len(self._attempts),
+            "maxWaitingPeers": ADMISSION_MAX_PEERS,
         }
 
 
@@ -580,12 +603,18 @@ class HardenedBridgePort(bridge.BridgePort):
         super().__init__(remote_port)
         self.allowed_networks, self.allowlist_source = _networks_for_port(remote_port)
         self._attempts = defaultdict(deque)
+        self._attempts_pruned_at = 0.0
         self.rejected_connections = 0
         self._unit_consecutive_timeouts: dict[int, int] = {}
         self._unit_backoff_until: dict[int, float] = {}
         self._unit_last_timeout_at: dict[int, int] = {}
         self._unit_last_response_at: dict[int, int] = {}
         self.unit_backoff_skips = 0
+        self.queue_timeouts = 0
+        self.queue_waiters = 0
+        self.queue_occupancy = 0
+        self._rapid_holding = False
+        self.queue_full_rejections = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -612,13 +641,10 @@ class HardenedBridgePort(bridge.BridgePort):
         if len(bucket) >= CONNECT_RATE_LIMIT:
             return False
         bucket.append(now)
-        if len(self._attempts) > 2048:
-            for old_key in list(self._attempts):
-                old_bucket = self._attempts[old_key]
-                while old_bucket and old_bucket[0] < cutoff:
-                    old_bucket.popleft()
-                if not old_bucket:
-                    self._attempts.pop(old_key, None)
+        # I2/M03: expiração por tempo (não só acima de 2048 origens).
+        if len(self._attempts) > 2048 or now - self._attempts_pruned_at >= bridge.ATTEMPT_WINDOW_SECONDS:
+            bridge.prune_attempts(self._attempts, now)
+            self._attempts_pruned_at = now
         return True
 
     def _active_peer_is_protected(self, incoming, now_epoch: int) -> bool:
@@ -713,60 +739,88 @@ class HardenedBridgePort(bridge.BridgePort):
             return bridge.exception_pdu(function, 1)
 
         unit = int(unit)
-        async with self.remote_lock:
-            loop = asyncio.get_running_loop()
-            now_mono = loop.time()
-            until = self._unit_backoff_until.get(unit, 0.0)
-            if until > now_mono:
-                self.unit_backoff_skips += 1
-                return bridge.exception_pdu(function, 11)
-
-            writer = self.remote_writer
+        # RCG-07 I1/H06: fila limitada em QUANTIDADE (no máximo QUEUE_LIMIT esperando) e em
+        # DURAÇÃO (QUEUE_TIMEOUT). Fila cheia: exceção 6 imediata, sem entrar na fila nem enviar.
+        # Q01 rev.30: ocupação própria (em uso + esperando), contada ANTES de tentar o lock e
+        # descontada no finally, independente de lock.locked() (sem corrida no handoff). Um
+        # comando segurando o lock (fora do transact) ocupa a vaga de "em uso".
+        foreign_holder = 1 if (self.remote_lock.locked() and not self._rapid_holding) else 0
+        if self.queue_occupancy + foreign_holder >= 1 + bridge.QUEUE_LIMIT:
+            self.queue_full_rejections += 1
+            return bridge.exception_pdu(function, 6)
+        self.queue_occupancy += 1
+        try:
+            self.queue_waiters += 1
             try:
-                response = await self.request_locked(unit, pdu)
-                self._unit_consecutive_timeouts[unit] = 0
-                self._unit_backoff_until.pop(unit, None)
-                self._unit_last_response_at[unit] = int(time.time())
-                return response
-            except RtuSessionChanged as exc:
-                bridge.log(
-                    f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}; "
-                    "nada entregue, próxima tentativa usa a sessão nova"
-                )
-                return bridge.exception_pdu(function, 11)
+                await asyncio.wait_for(self.remote_lock.acquire(), bridge.QUEUE_TIMEOUT)
             except asyncio.TimeoutError:
-                self.timeouts += 1
-                failures = int(self._unit_consecutive_timeouts.get(unit, 0)) + 1
-                self._unit_consecutive_timeouts[unit] = failures
-                delay = min(UNIT_BACKOFF_MAX, UNIT_BACKOFF_BASE * (2 ** min(failures - 1, 8)))
-                self._unit_backoff_until[unit] = loop.time() + delay
-                self._unit_last_timeout_at[unit] = int(time.time())
-                bridge.log(
-                    f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; "
-                    f"backoff {delay:.1f}s sem derrubar os demais Units"
-                )
-                return bridge.exception_pdu(function, 11)
-            except (ConnectionError, asyncio.IncompleteReadError) as exc:
-                self.errors += 1
-                # Quando o modem cai, o Rapid SCADA continua consultando a porta local.
-                # Sem backoff isso gerava centenas de erros por minuto e inundava o journal.
-                # Uma nova sessão remota limpa o backoff imediatamente em accept_remote().
-                self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
-                bridge.log(
-                    f"porta {self.remote_port}: conexão perdida Unit {unit} FC{function:02d}: "
-                    f"{type(exc).__name__}; backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
-                )
-                await self.clear_remote(only_writer=writer)
-                return bridge.exception_pdu(function, 11)
-            except Exception as exc:
-                self.errors += 1
-                self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
-                bridge.log(
-                    f"porta {self.remote_port}: erro remoto Unit {unit} FC{function:02d}: {exc}; "
-                    f"backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
-                )
-                await self.clear_remote(only_writer=writer)
-                return bridge.exception_pdu(function, 11)
+                self.queue_timeouts += 1
+                return bridge.exception_pdu(function, 6)  # Server Device Busy: nada enviado
+            finally:
+                self.queue_waiters -= 1
+            self._rapid_holding = True
+            try:
+                return await self._transact_holding_lock(unit, function, pdu)
+            finally:
+                self._rapid_holding = False
+                self.remote_lock.release()
+        finally:
+            self.queue_occupancy -= 1
+
+    async def _transact_holding_lock(self, unit, function, pdu):
+        loop = asyncio.get_running_loop()
+        now_mono = loop.time()
+        until = self._unit_backoff_until.get(unit, 0.0)
+        if until > now_mono:
+            self.unit_backoff_skips += 1
+            return bridge.exception_pdu(function, 11)
+
+        writer = self.remote_writer
+        try:
+            response = await self.request_locked(unit, pdu)
+            self._unit_consecutive_timeouts[unit] = 0
+            self._unit_backoff_until.pop(unit, None)
+            self._unit_last_response_at[unit] = int(time.time())
+            return response
+        except bridge.MbapSessionChanged as exc:  # RTU (A01) e MBAP (RCG-07 B1)
+            bridge.log(
+                f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}; "
+                "nada entregue, próxima tentativa usa a sessão nova"
+            )
+            return bridge.exception_pdu(function, 11)
+        except asyncio.TimeoutError:
+            self.timeouts += 1
+            failures = int(self._unit_consecutive_timeouts.get(unit, 0)) + 1
+            self._unit_consecutive_timeouts[unit] = failures
+            delay = min(UNIT_BACKOFF_MAX, UNIT_BACKOFF_BASE * (2 ** min(failures - 1, 8)))
+            self._unit_backoff_until[unit] = loop.time() + delay
+            self._unit_last_timeout_at[unit] = int(time.time())
+            bridge.log(
+                f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; "
+                f"backoff {delay:.1f}s sem derrubar os demais Units"
+            )
+            return bridge.exception_pdu(function, 11)
+        except (ConnectionError, asyncio.IncompleteReadError) as exc:
+            self.errors += 1
+            # Quando o modem cai, o Rapid SCADA continua consultando a porta local.
+            # Sem backoff isso gerava centenas de erros por minuto e inundava o journal.
+            # Uma nova sessão remota limpa o backoff imediatamente em accept_remote().
+            self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
+            bridge.log(
+                f"porta {self.remote_port}: conexão perdida Unit {unit} FC{function:02d}: "
+                f"{type(exc).__name__}; backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
+            )
+            await self.clear_remote(only_writer=writer)
+            return bridge.exception_pdu(function, 11)
+        except Exception as exc:
+            self.errors += 1
+            self._unit_backoff_until[unit] = loop.time() + UNIT_BACKOFF_MAX
+            bridge.log(
+                f"porta {self.remote_port}: erro remoto Unit {unit} FC{function:02d}: {exc}; "
+                f"backoff {UNIT_BACKOFF_MAX:.1f}s até nova sessão"
+            )
+            await self.clear_remote(only_writer=writer)
+            return bridge.exception_pdu(function, 11)
 
     def snapshot(self):
         return {
@@ -783,6 +837,11 @@ class HardenedBridgePort(bridge.BridgePort):
             "unitBackoffBaseSeconds": UNIT_BACKOFF_BASE,
             "unitBackoffMaxSeconds": UNIT_BACKOFF_MAX,
             "unitBackoffSkips": self.unit_backoff_skips,
+            "queueTimeouts": self.queue_timeouts,
+            "queueWaiters": self.queue_waiters,
+            "queueOccupancy": self.queue_occupancy,
+            "queueLimit": bridge.QUEUE_LIMIT,
+            "queueFullRejections": self.queue_full_rejections,
             "unitHealth": self._unit_health_snapshot(),
         }
 
@@ -825,6 +884,19 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self.rtu_session_reopens = 0
         self.rtu_blocked_without_probe = 0
         self.rtu_correlation_resets = 0
+        # Q01 rev.24: escrita enviada sem eco válido -> sessão suja; nada mais é enviado nela.
+        self._rtu_pending_write_reader = None
+        self.rtu_pending_write_closes = 0
+
+    def _forget_session(self, reader) -> None:
+        # Q01 rev.25: soltar referências ao reader da sessão encerrada (estado/eco pendente).
+        if reader is None:
+            return
+        if self._rtu_state_reader is reader:
+            self._rtu_state_reader = None
+            self._rtu_stale = {}
+        if self._rtu_pending_write_reader is reader:
+            self._rtu_pending_write_reader = None
 
     def _rtu_session_state(self) -> None:
         reader = self.remote_reader
@@ -841,8 +913,11 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self._rtu_dirty = True
         self._rtu_stale.setdefault(int(unit), set()).add((int(function), int(byte_count)))
 
-    async def _read_rtu_frame(self, reader, deadline: float):
-        """Lê um frame RTU completo com CRC válido: (unit, function, byte_count|None, frame)."""
+    async def _read_rtu_frame(self, reader, deadline: float, allow_echo: bool = False):
+        """Lê um frame RTU completo com CRC válido: (unit, function, byte_count|None, frame).
+
+        ``allow_echo`` (só no caminho privilegiado): aceita eco FC06/FC16 de 8 bytes.
+        """
         loop = asyncio.get_running_loop()
 
         async def read_exactly(count: int) -> bytes:
@@ -858,6 +933,10 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         unit, function = head[0], head[1]
         if function & 0x80:
             frame = head + await read_exactly(3)
+            _validate_rtu_crc(frame)
+            return unit, function, None, frame
+        if allow_echo and function in (6, 16):
+            frame = head + await read_exactly(6)
             _validate_rtu_crc(frame)
             return unit, function, None, frame
         if function not in bridge.READ_FUNCTIONS:
@@ -979,7 +1058,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self.rtu_liveness_probes += 1
         self._check_rtu_pair(reader, writer, "antes do envio da sonda")
         writer.write(frame)
-        await writer.drain()
+        await bridge.drain_with_deadline(writer, f"porta {self.remote_port} sonda RTU")
         self.bytes_tx += len(frame)
         self.last_tx_at = int(time.time())
         self._check_rtu_pair(reader, writer, "após o envio da sonda")
@@ -1057,8 +1136,21 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 ) from exc
             raise
 
+    async def _close_if_pending_write(self, reader, writer, label: str) -> None:
+        """Escrita anterior sem eco nesta sessão: fecha ANTES de qualquer novo envio."""
+        if self._rtu_pending_write_reader is not None and self._rtu_pending_write_reader is reader:
+            self.rtu_pending_write_closes += 1
+            self._rtu_pending_write_reader = None
+            bridge.log(
+                f"porta {self.remote_port}: eco de escrita pendente nesta sessão; fechando antes de "
+                f"{label} (nada enviado)"
+            )
+            await self.clear_remote(only_writer=writer)
+            raise RtuCorrelationLost(f"eco de escrita pendente; sessão encerrada antes de {label}")
+
     async def _request_rtu_pair(self, unit, pdu, reader, writer):
         function = pdu[0]
+        await self._close_if_pending_write(reader, writer, "leitura Rapid")
         self._rtu_session_state()
         if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
             # Nada recebido antes deste envio pode virar resposta dele.
@@ -1070,7 +1162,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self._check_rtu_pair(reader, writer, "antes do envio")
         frame = _rtu_frame(unit, pdu)
         writer.write(frame)
-        await writer.drain()
+        await bridge.drain_with_deadline(writer, f"porta {self.remote_port} RTU")
         self.bytes_tx += len(frame)
         self.last_tx_at = int(time.time())
         self._check_rtu_pair(reader, writer, "após o envio")
@@ -1109,6 +1201,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             "rtuSessionReopens": self.rtu_session_reopens,
             "rtuBlockedWithoutProbe": self.rtu_blocked_without_probe,
             "rtuCorrelationResets": self.rtu_correlation_resets,
+            "rtuPendingWriteCloses": self.rtu_pending_write_closes,
         }
 
     async def ig200_command(self, unit, action, password=None):
@@ -1116,145 +1209,103 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             "controle IG200 bloqueado no reverse TCP RTU; caminho Rapid disponível somente para FC03/FC04"
         )
 
-    async def _read_rtu_privileged_response(
-        self,
-        expected_unit: int,
-        expected_function: int,
-        expected_byte_count: int | None = None,
-    ) -> bytes:
+    async def _privileged_rtu_request_locked(self, unit: int, pdu: bytes, label: str) -> bytes:
+        """RCG-07 B2/N06: etapa de comando RTU (ICNT/IG4 LAB) DENTRO da barreira A01.
+
+        Mesmo par reader/writer do envio à resposta; drenagem até silêncio em sessão suja;
+        Unit bloqueado (timeout anterior, de leitura Rapid ou de comando) = recusa antes de
+        enviar; resposta com CRC, Unit/FC e forma exata da requisição (eco FC06/FC16 com o
+        mesmo endereço). Qualquer ambiguidade = falha fechada: leitura expirada bloqueia o Unit
+        (classe antiga), escrita expirada ou frame inesperado do mesmo Unit encerram a sessão.
+        """
+        if not pdu or pdu[0] not in {3, 6, 16}:
+            function = pdu[0] if pdu else 0
+            raise PermissionError(f"FC{function:02d} não permitida no {label}")
         reader = self.remote_reader
-        if reader is None:
+        writer = self.remote_writer
+        if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.rtu_timeout
-
-        async def read_exactly(count: int) -> bytes:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise asyncio.TimeoutError()
-            data = await asyncio.wait_for(reader.readexactly(count), remaining)
-            self.bytes_rx += len(data)
-            self.last_rx_at = int(time.time())
-            return data
-
-        while True:
-            head = await read_exactly(2)
-            unit, function = head[0], head[1]
-
-            if function & 0x80:
-                tail = await read_exactly(3)
-                frame = head + tail
-                _validate_rtu_crc(frame)
-                if unit == int(expected_unit) and function == (expected_function | 0x80):
-                    return frame[1:-2]
-                bridge.log(
-                    f"porta {self.remote_port}: descartando exceção RTU atrasada "
-                    f"Unit {unit} FC{function:02X}; esperado Unit {int(expected_unit)} "
-                    f"FC{expected_function:02d}"
+        unit = int(unit)
+        function = int(pdu[0])
+        is_write = function not in bridge.READ_FUNCTIONS
+        try:
+            await self._close_if_pending_write(reader, writer, label)
+            self._rtu_session_state()
+            if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
+                await self._drain_rtu_until_quiet(reader, writer)
+                self._check_rtu_pair(reader, writer, "após a drenagem")
+                self._rtu_dirty = False
+            if unit in self._rtu_stale:
+                self.rtu_blocked_without_probe += 1
+                raise RtuUnitBlocked(
+                    f"Unit {unit} bloqueado (resposta antiga possível); {label} recusado sem envio"
                 )
-                continue
-
-            if function in bridge.READ_FUNCTIONS:
-                byte_count_raw = await read_exactly(1)
-                byte_count = byte_count_raw[0]
-                if byte_count <= 0 or byte_count > 250:
-                    raise ValueError(f"byte count RTU inválido: {byte_count}")
-                tail = await read_exactly(byte_count + 2)
-                frame = head + byte_count_raw + tail
-                _validate_rtu_crc(frame)
-
-                matches = (
-                    unit == int(expected_unit)
-                    and function == int(expected_function)
-                    and (
-                        expected_byte_count is None
-                        or byte_count == int(expected_byte_count)
+            self._check_rtu_pair(reader, writer, "antes do envio")
+            frame = _rtu_frame(unit, pdu)
+            if is_write:
+                # Marcado ANTES do envio: timeout, cancelamento ou erro deixam a sessão suja.
+                self._rtu_pending_write_reader = reader
+            writer.write(frame)
+            await bridge.drain_with_deadline(writer, f"porta {self.remote_port} {label}")
+            self.bytes_tx += len(frame)
+            self.last_tx_at = int(time.time())
+            self._check_rtu_pair(reader, writer, "após o envio")
+            expected = bridge.expected_response_size(pdu)
+            deadline = asyncio.get_running_loop().time() + self.rtu_timeout
+            while True:
+                try:
+                    rx_unit, rx_function, byte_count, rx_frame = await self._read_rtu_frame(
+                        reader, deadline, allow_echo=True
                     )
-                )
-                if matches:
-                    return frame[1:-2]
-
-                bridge.log(
-                    f"porta {self.remote_port}: descartando leitura RTU atrasada no "
-                    f"caminho privilegiado Unit {unit} FC{function:02d} "
-                    f"byte_count={byte_count}; esperado Unit {int(expected_unit)} "
-                    f"FC{expected_function:02d}"
-                    + (
-                        f" byte_count={int(expected_byte_count)}"
-                        if expected_byte_count is not None
-                        else ""
-                    )
-                )
-                continue
-
-            if function in {6, 16}:
-                tail = await read_exactly(6)
-                frame = head + tail
-                _validate_rtu_crc(frame)
-                if unit == int(expected_unit) and function == int(expected_function):
-                    return frame[1:-2]
-                bridge.log(
-                    f"porta {self.remote_port}: descartando eco RTU atrasado "
-                    f"Unit {unit} FC{function:02d}; esperado Unit {int(expected_unit)} "
-                    f"FC{expected_function:02d}"
-                )
-                continue
-
-            raise PermissionError(
-                f"FC{function:02d} não permitida no caminho RTU privilegiado"
-            )
+                except ValueError as exc:
+                    # Q01 rev.24: função desconhecida/CRC/byte count = enquadramento perdido.
+                    self._check_rtu_pair(reader, writer, "durante a leitura")
+                    await self.clear_remote(only_writer=writer)
+                    raise RtuCorrelationLost(f"{label}: {exc}; sessão encerrada") from exc
+                except asyncio.CancelledError:
+                    # Cancelamento externo (ex.: wait_for do executor): leitura vira classe antiga;
+                    # escrita fica pendente (fechamento antes do próximo envio).
+                    if not is_write and expected is not None:
+                        self._mark_rtu_stale(reader, unit, function, expected - 2)
+                    raise
+                except asyncio.TimeoutError:
+                    self._check_rtu_pair(reader, writer, "durante a leitura")
+                    if function in bridge.READ_FUNCTIONS and expected is not None:
+                        self._mark_rtu_stale(reader, unit, function, expected - 2)
+                    else:
+                        # Eco de escrita pode chegar depois: sessão encerrada (nova sessão drena).
+                        await self.clear_remote(only_writer=writer)
+                    raise
+                self._check_rtu_pair(reader, writer, "durante a leitura")
+                if rx_unit != unit:
+                    self._log_discarded_rtu(rx_unit, rx_function, byte_count, "outro Unit")
+                    continue
+                response = rx_frame[1:-2]
+                try:
+                    bridge.validate_response_shape(pdu, response)
+                except ValueError as exc:
+                    # Mesmo Unit com função/forma de outra requisição: não há como correlacionar.
+                    self._log_discarded_rtu(rx_unit, rx_function, byte_count, "forma divergente")
+                    await self.clear_remote(only_writer=writer)
+                    raise RtuCorrelationLost(f"{label}: {exc}; sessão encerrada") from exc
+                self._check_rtu_pair(reader, writer, "antes de entregar a resposta")
+                if is_write and self._rtu_pending_write_reader is reader:
+                    self._rtu_pending_write_reader = None  # eco idêntico ao pedido recebido
+                return response
+        except (RtuSessionChanged, RtuUnitBlocked, RtuCorrelationLost, asyncio.TimeoutError):
+            raise
+        except Exception as exc:
+            if self.remote_reader is not reader or self.remote_writer is not writer:
+                raise RtuSessionChanged(
+                    f"durante {label} ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
 
     async def _icnt_privileged_request_locked(self, unit: int, pdu: bytes) -> bytes:
-        if not pdu or pdu[0] not in {3, 6, 16}:
-            function = pdu[0] if pdu else 0
-            raise PermissionError(
-                f"FC{function:02d} não permitida no executor InteliCompact NT"
-            )
-        writer = self.remote_writer
-        if self.remote_reader is None or writer is None or writer.is_closing():
-            raise ConnectionError("modem desconectado")
-
-        function = int(pdu[0])
-        frame = _rtu_frame(unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-
-        expected_byte_count = None
-        if function in bridge.READ_FUNCTIONS and len(pdu) >= 5:
-            register_count = struct.unpack(">H", pdu[3:5])[0]
-            expected_byte_count = int(register_count) * 2
-
-        return await self._read_rtu_privileged_response(
-            int(unit),
-            function,
-            expected_byte_count=expected_byte_count,
-        )
+        return await self._privileged_rtu_request_locked(unit, pdu, "executor InteliCompact NT")
 
     async def _ig4_lab_request_locked(self, unit: int, pdu: bytes) -> bytes:
-        if not pdu or pdu[0] not in {3, 6, 16}:
-            function = pdu[0] if pdu else 0
-            raise PermissionError(f"FC{function:02d} não permitida no socket IG4 LAB")
-        writer = self.remote_writer
-        if self.remote_reader is None or writer is None or writer.is_closing():
-            raise ConnectionError("modem desconectado")
-
-        frame = _rtu_frame(unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-        expected_byte_count = None
-        if int(pdu[0]) in bridge.READ_FUNCTIONS and len(pdu) >= 5:
-            register_count = struct.unpack(">H", pdu[3:5])[0]
-            expected_byte_count = int(register_count) * 2
-        return await self._read_rtu_privileged_response(
-            int(unit),
-            int(pdu[0]),
-            expected_byte_count=expected_byte_count,
-        )
+        return await self._privileged_rtu_request_locked(unit, pdu, "socket IG4 LAB")
 
     async def _ig4_lab_read_locked(self, unit: int, address: int, count: int = 1) -> list[int]:
         response = await self._ig4_lab_request_locked(unit, bridge.read_holding_pdu(address, count))
@@ -1453,7 +1504,7 @@ async def handle_ig4_lab_control(reader, writer):
     finally:
         try:
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+            await bridge.drain_with_deadline(writer, "socket IG4 LAB")
         except Exception:
             pass
         writer.close()
@@ -1576,12 +1627,29 @@ async def _stop_isolated(item, label: str) -> None:
         bridge.log(f"{label}: falha ao encerrar; seguindo: {type(exc).__name__}: {exc}")
 
 
+def prune_all_attempts(now: float | None = None) -> int:
+    """Manutenção periódica (Q01 rev.32): expira _attempts de todas as portas, com ou sem tráfego."""
+    now = time.monotonic() if now is None else now
+    removed = 0
+    for item in list(bridge.bridges.values()) + list(admission_ports.values()):
+        attempts = getattr(item, "_attempts", None)
+        if attempts is None:
+            continue
+        removed += bridge.prune_attempts(attempts, now)
+        item._attempts_pruned_at = now
+    return removed
+
+
 async def reconcile_reverse_tcp():
     while True:
         try:
             await reconcile_once()
         except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
             bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
+        try:
+            prune_all_attempts()  # manutenção a cada passada, independente de tráfego
+        except Exception as exc:
+            bridge.log(f"poda de tentativas falhou: {type(exc).__name__}: {exc}")
         await asyncio.sleep(bridge.RECONCILE_SECONDS)
 
 
