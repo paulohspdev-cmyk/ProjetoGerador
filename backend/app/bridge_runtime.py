@@ -1560,25 +1560,52 @@ async def stop_ig4_lab_control_server():
 
 status_stats = {
     "writes": 0, "errors": 0, "lastWriteMs": None, "lastWrittenAt": None, "lastError": None,
+    "generatorErrors": 0, "portErrors": 0, "planErrors": 0, "lastPlanError": None,
 }
 
 
 def _status_generators(enabled: list[dict]) -> dict[int, list[dict]]:
     """Dados de gerador do status (packs/framing): calculados fora do loop, junto do plano."""
+    # L02/N15 (RCG-07 Setor 4.6): o erro de UM gerador (pack inválido, cadastro torto) fica na
+    # linha dele; o status das demais portas/geradores continua sendo publicado.
     by_port: dict[int, list[dict]] = {}
     for generator in enabled:
-        port = int(generator.get("listen_port") or 0)
-        by_port.setdefault(port, []).append(
-            {
-                "generatorId": generator["id"],
-                "tag": generator.get("tag") or generator["id"],
-                "unit": int(generator.get("modbus_unit") or 1),
-                "rapidDeviceNum": generator.get("rapid_device_num"),
-                "transport": generator.get("transport"),
-                "remoteFraming": _remote_framing_for_generator(generator),
-            }
-        )
+        try:
+            port = int(generator.get("listen_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        entry = {
+            "generatorId": generator.get("id"),
+            "tag": generator.get("tag") or generator.get("id"),
+            "unit": 1,
+            "rapidDeviceNum": generator.get("rapid_device_num"),
+            "transport": generator.get("transport"),
+            "remoteFraming": None,
+        }
+        try:
+            entry["unit"] = int(generator.get("modbus_unit") or 1)
+            entry["remoteFraming"] = _remote_framing_for_generator(generator)
+        except Exception as exc:
+            entry["statusError"] = f"{type(exc).__name__}: {exc}"
+            status_stats["generatorErrors"] = status_stats.get("generatorErrors", 0) + 1
+        by_port.setdefault(port, []).append(entry)
     return by_port
+
+
+def _port_status(port: int, item, by_port: dict[int, list[dict]]) -> dict:
+    generators = sorted(by_port.get(port, []), key=lambda x: (x["unit"], str(x["tag"])))
+    try:
+        return {
+            **item.snapshot(),
+            "peerAllowlistEnabled": bool(getattr(item, "allowed_networks", [])),
+            "peerAllowlistSource": getattr(item, "allowlist_source", "none"),
+            "peerAllowedCidrs": [str(network) for network in getattr(item, "allowed_networks", [])],
+            "generators": generators,
+        }
+    except Exception as exc:
+        # L02: uma porta com snapshot quebrado não derruba o status das outras.
+        status_stats["portErrors"] = status_stats.get("portErrors", 0) + 1
+        return {"remotePort": port, "statusError": f"{type(exc).__name__}: {exc}", "generators": generators}
 
 
 def _write_status_file(payload: dict) -> None:
@@ -1628,15 +1655,13 @@ def _status_payload(by_port: dict[int, list[dict]]) -> dict:
         "admissionPorts": [
             item.snapshot() for _, item in sorted(admission_ports.items())
         ],
-        "ports": [
-            {
-                **item.snapshot(),
-                "peerAllowlistEnabled": bool(getattr(item, "allowed_networks", [])),
-                "peerAllowlistSource": getattr(item, "allowlist_source", "none"),
-                "peerAllowedCidrs": [str(network) for network in getattr(item, "allowed_networks", [])],
-                "generators": sorted(by_port.get(port, []), key=lambda x: (x["unit"], x["tag"])),
-            }
-            for port, item in sorted(bridge.bridges.items())
+        "ports": [_port_status(port, item, by_port) for port, item in sorted(bridge.bridges.items())],
+        # L02: gerador sem listener (pack inválido, framing misto, allowlist) continua visível.
+        "unlistenedGenerators": [
+            {**entry, "listenPort": port}
+            for port, entries in sorted(by_port.items())
+            if port not in bridge.bridges
+            for entry in entries
         ],
         "persistence": bridge.persistence.snapshot(),
         "statusPublisher": dict(status_stats),
@@ -1700,6 +1725,14 @@ async def reconcile_reverse_tcp(*, first_pass_done: bool = False):
                 await reconcile_once()
             except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
                 bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
+                # L02: o status não congela. Publica as portas vivas com a última lista de geradores
+                # conhecida e a degradação visível (statusPublisher.planErrors/lastPlanError).
+                status_stats["planErrors"] = status_stats.get("planErrors", 0) + 1
+                status_stats["lastPlanError"] = f"{type(exc).__name__}: {exc}"
+                try:
+                    await publish_status(_last_status_generators)
+                except Exception as publish_exc:
+                    bridge.log(f"status após falha da reconciliação não publicado: {publish_exc}")
             else:
                 await sd_report_degraded_async()
         try:
@@ -1840,6 +1873,16 @@ async def sd_watchdog_loop(interval: float) -> None:
         await asyncio.sleep(interval)
 
 
+def _listen_port(generator: dict) -> int:
+    try:
+        return int(generator.get("listen_port") or 0)
+    except (TypeError, ValueError):
+        return 0  # cadastro torto: fica fora do plano, sem derrubar a passada (L02)
+
+
+_last_status_generators: dict[int, list[dict]] = {}
+
+
 def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict]]]:
     """Banco, bindings e packs — roda numa thread (Setor 4.4: nada disso no event loop)."""
     enabled = [
@@ -1847,7 +1890,7 @@ def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict
         for g in db.list_generators()
         if g.get("enabled")
         and g.get("transport") == "reverse_tcp"
-        and 1 <= int(g.get("listen_port") or 0) <= 65535
+        and 1 <= _listen_port(g) <= 65535
     ]
 
     by_port: dict[int, list[dict]] = {}
@@ -1857,7 +1900,11 @@ def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict
 
     wanted: dict[int, str] = {}
     for port, generators in sorted(by_port.items()):
-        allowed_networks, allowlist_source = _networks_for_port(port)
+        try:
+            allowed_networks, allowlist_source = _networks_for_port(port)
+        except Exception as exc:
+            bridge.log(f"porta {port}: allowlist inválida; listener bloqueado: {exc}")
+            continue
         if REQUIRE_ALLOWLIST and not allowed_networks:
             bridge.log(
                 f"porta {port}: listener bloqueado; RC_RAPID_REQUIRE_ALLOWLIST=1 "
@@ -1881,7 +1928,9 @@ def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict
 
 
 async def reconcile_once():
+    global _last_status_generators
     enabled, wanted, status_generators = await asyncio.to_thread(_plan_reverse_tcp)
+    _last_status_generators = status_generators
 
     claimed_ports = set(wanted)
     for port in sorted(claimed_ports):

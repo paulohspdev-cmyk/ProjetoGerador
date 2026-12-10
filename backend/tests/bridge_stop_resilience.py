@@ -310,3 +310,12 @@ _sd = _sd_subprocess.run(
 )
 assert _sd.returncode == 0, _sd.stdout
 print("sd_notify da bridge (RCG-07 FAB-0091 d): OK")
+
+# RCG-07 Setor 4 (6) / L02: erro de um gerador/porta não congela o status (processo separado).
+_l02 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_status_isolation.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _l02.returncode == 0, _l02.stdout
+print("Status isolado por gerador/porta (RCG-07 Setor 4.6 / L02): OK")
