@@ -105,3 +105,20 @@ assert restored["listen_port"] == 15006 and restored["modbus_unit"] == 10
 assert state["active"] is True
 
 print("RC Geradores transação de reconfiguração: OK")
+
+# RCG-06 FAB-0078: domain-sync sem 'database is locked' com escritor concorrente.
+import subprocess as _ds_subprocess  # noqa: E402
+import sys as _ds_sys  # noqa: E402
+from pathlib import Path as _DsPath  # noqa: E402
+
+domain_sync_locked = _ds_subprocess.run(
+    [_ds_sys.executable, str(_DsPath(__file__).resolve().parent / "domain_sync_locked.py")],
+    cwd=_DsPath(__file__).resolve().parents[1],
+    stdout=_ds_subprocess.PIPE,
+    stderr=_ds_subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert domain_sync_locked.returncode == 0, domain_sync_locked.stdout
+print("domain-sync sem 'database is locked' (RCG-06 FAB-0078): OK")

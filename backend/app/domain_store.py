@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 import uuid
 from typing import Any
@@ -197,12 +198,42 @@ def sync_legacy_generators(require_generator_id: str | None = None) -> int:
     manter o rollback; as demais linhas continuam tolerantes.
     """
     init_domain_db()
-    generators = db.list_generators()
-    count = 0
-    now = _now()
-    skipped: list[dict] = []
+    try:
+        count, skipped = _sync_round()
+    except sqlite3.OperationalError as exc:
+        # RCG-06 FAB-0078: BEGIN IMMEDIATE esperou o busy_timeout e o banco seguiu ocupado
+        # (ex.: bridge escrevendo no startup). Uma nova rodada inteira, depois de uma pausa.
+        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            raise
+        print(f"[domain-sync] banco ocupado ({exc}); repetindo a sincronização", flush=True)
+        time.sleep(0.5)
+        count, skipped = _sync_round()  # inventário relido dentro da nova transação
+    LAST_SYNC_SKIPPED[:] = skipped
+    if require_generator_id is not None:
+        for item in skipped:
+            if item["generatorId"] == require_generator_id:
+                raise ValueError(f"Espelho do gerador no domínio v3 falhou: {item['reason']}")
+    return count
 
+
+def _sync_round() -> tuple[int, list[dict]]:
+    """Uma rodada de espelhamento numa única transação BEGIN IMMEDIATE.
+
+    RCG-06 FAB-0078: com a transação DEFERRED (o 1º SAVEPOINT), a sincronização lia e só
+    depois escrevia; em WAL, se outro processo confirmava uma escrita nesse meio tempo, a
+    promoção para escrita falhava na hora com "database is locked" (SQLITE_BUSY_SNAPSHOT, sem
+    busy_timeout). BEGIN IMMEDIATE pega o lock de escrita antes da 1ª leitura: o outro
+    escritor espera (ou esta rodada espera o busy_timeout no BEGIN).
+
+    Q01 R5: o inventário de geradores e o ``now`` são lidos DENTRO da transação, depois do
+    BEGIN IMMEDIATE, a cada tentativa: um inventário velho nunca sobrescreve espelho mais novo.
+    """
+    count = 0
+    skipped: list[dict] = []
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        generators = db.list_generators(conn)
+        now = _now()
         for generator in generators:
             conn.execute("SAVEPOINT sync_generator")
             try:
@@ -221,12 +252,7 @@ def sync_legacy_generators(require_generator_id: str | None = None) -> int:
             conn.execute("RELEASE SAVEPOINT sync_generator")
             if mirrored:
                 count += 1
-    LAST_SYNC_SKIPPED[:] = skipped
-    if require_generator_id is not None:
-        for item in skipped:
-            if item["generatorId"] == require_generator_id:
-                raise ValueError(f"Espelho do gerador no domínio v3 falhou: {item['reason']}")
-    return count
+    return count, skipped
 
 
 def _sync_one_generator(conn, generator: dict, now: int) -> bool:
