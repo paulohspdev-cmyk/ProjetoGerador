@@ -13,12 +13,17 @@ import { GeneratorDetailProfessionalTop } from "./detail/GeneratorDetailProfessi
 import { useGeneratorDetailData } from "./detail/useGeneratorDetailData";
 import "./generator-detail.css";
 
+type CommandBanner = {
+  tone: "success" | "warning" | "error";
+  text: string;
+};
+
 export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const { can } = useAuth();
   const { refresh } = useGenerators();
   const confirmCmd = useCommandGuard();
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [message, setMessage] = useState<CommandBanner | null>(null);
   const [plans, setPlans] = useState<MaintenancePlan[]>([]);
   const [maintenanceError, setMaintenanceError] = useState("");
 
@@ -59,14 +64,28 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     if (action === "stop") return model.runningKnown && model.running === true;
     return true;
   };
-  const command = async (action: IndustrialCommandAction) => {
-    const label = action.toUpperCase().replaceAll("_", " ");
-    if (!can("operate")) {
-      setMessage("Seu perfil não possui permissão para operar o gerador.");
-      return;
+  const blockReason = (action: IndustrialCommandAction, label: string): string | null => {
+    if (!can("operate")) return "Seu perfil não possui permissão para operar o gerador.";
+    if (!configured) return "Gerador não está configurado ou está desativado.";
+    if (!operationallyReachable) return "Gerador sem comunicação ou com telemetria desatualizada.";
+    if (gen.capabilities?.[action] !== true)
+      return `${label} não está homologado para esta controladora.`;
+    if (action === "start") {
+      if (!model.runningKnown) return "Estado do motor desconhecido; aguarde a telemetria.";
+      if (model.running === true) return "O gerador já está em operação.";
     }
-    if (!canAction(action)) {
-      setMessage(`${label} não está homologado para esta controladora.`);
+    if (action === "stop") {
+      if (!model.runningKnown) return "Estado do motor desconhecido; aguarde a telemetria.";
+      if (model.running === false) return "O gerador já está parado.";
+    }
+    return null;
+  };
+  const command = async (action: IndustrialCommandAction) => {
+    if (commandBusy) return;
+    const label = action.toUpperCase().replaceAll("_", " ");
+    const blocked = blockReason(action, label);
+    if (blocked) {
+      setMessage({ tone: "error", text: blocked });
       return;
     }
     if (!confirmCmd(label)) return;
@@ -79,22 +98,52 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
         result.rpm_after != null
           ? ` · RPM após comando: ${Math.round(result.rpm_after)} · sincronizando telemetria`
           : " · aguardando sincronização da telemetria";
-      setMessage(
-        `${result.reason || `Comando ${label} aceito pelo controlador`}${rpmConfirmation}`,
-      );
+      const confirmed = result.ok === true && result.feedback_confirmed === true;
+      const failed =
+        result.ok === false || result.state === "failed" || result.state === "rejected";
+      if (confirmed) {
+        setMessage({
+          tone: "success",
+          text: `${result.reason || `Comando ${label} confirmado pelo controlador`}${rpmConfirmation}`,
+        });
+      } else if (failed) {
+        setMessage({
+          tone: "error",
+          text: `${result.reason || `Comando ${label} rejeitado ou sem confirmação física`}${rpmConfirmation}`,
+        });
+      } else {
+        setMessage({
+          tone: "warning",
+          text: `${result.reason || `Comando ${label} enviado sem confirmação física`}${rpmConfirmation}`,
+        });
+      }
       await refresh();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Falha ao executar o comando.");
+      setMessage({
+        tone: "error",
+        text: error instanceof Error ? error.message : "Falha ao executar o comando.",
+      });
     } finally {
       setCommandBusy(null);
     }
   };
 
+  const bannerToneClass =
+    message?.tone === "error"
+      ? "border-offline/50 bg-offline/15 text-offline"
+      : message?.tone === "warning"
+        ? "border-alert/50 bg-alert/15 text-alert"
+        : "border-online/50 bg-online/15 text-online";
+
   return (
     <article className="gen-detail-professional gen-detail-fit scroll-slim relative min-h-0 min-w-0 flex-1 overflow-hidden">
       {message && (
-        <div className="absolute right-3 top-3 z-20 flex max-w-md items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/10 px-4 py-3 text-sm">
-          <span>{message}</span>
+        <div
+          role={message.tone === "error" ? "alert" : "status"}
+          data-command-tone={message.tone}
+          className={`absolute right-3 top-3 z-20 flex max-w-md items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${bannerToneClass}`}
+        >
+          <span>{message.text}</span>
           <button
             type="button"
             onClick={() => setMessage(null)}
