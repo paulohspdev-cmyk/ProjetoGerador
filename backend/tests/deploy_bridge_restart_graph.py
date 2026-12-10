@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-") as tmp:
 
     write("infrastructure/systemd/rc-geradores-bridge.service",
           "[Service]\nExecStart=/opt/x/.venv/bin/python -m app.entry\n")
-    write("backend/app/__init__.py", "")
+    write("backend/app/__init__.py", "CONST = 1\n")
     write("backend/app/entry.py", "from . import alpha\nfrom .beta import B\nimport app.gamma\nfrom app import delta, CONST\n")
     write("backend/app/alpha.py", "from app.epsilon import E\n")
     for name in ("beta", "gamma", "delta", "epsilon", "unrelated"):
@@ -106,6 +106,35 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-") as tmp:
         assert rc == 0 and hits == ["backend/app/gamma.py"], "dependencia removida no release deve reiniciar"
         rc, _ = decide(["backend/app/unrelated.py"], "--repo", tmp, "--old", old, "--new", new)
         assert rc == 1
+        # Rename de dependencia (Q01 FAB-0092): com --no-renames, como no deploy, o
+        # caminho antigo aparece e esta no grafo da revisao anterior -> reiniciar.
+        # O import antigo e mantido de proposito (candidato incompleto): a revisao
+        # nova fica com dependencia obrigatoria ausente, o que tambem e erro -> reinicia.
+        subprocess.run([*git, "mv", "backend/app/epsilon.py", "backend/app/epsilon2.py"], check=True)
+        subprocess.run([*git, "commit", "-qm", "rename"], check=True)
+        renamed = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        with_renames = subprocess.run([*git, "diff", "--name-only", new, renamed], capture_output=True, text=True, check=True).stdout
+        assert with_renames.split() == ["backend/app/epsilon2.py"], with_renames  # o que a regra anterior via
+        no_renames = subprocess.run([*git, "diff", "--name-only", "--no-renames", new, renamed], capture_output=True, text=True, check=True).stdout
+        result = run("--repo", tmp, "--old", new, "--new", renamed, "--changed-from-stdin", stdin=no_renames)
+        assert result.returncode == 2 and "obrigatoria ausente" in result.stderr, result
+        # Rename completo (import atualizado): o caminho antigo ainda dispara o restart.
+        write("backend/app/alpha.py", "from app.epsilon2 import E\n")
+        subprocess.run([*git, "commit", "-qam", "import novo"], check=True)
+        fixed = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        no_renames = subprocess.run([*git, "diff", "--name-only", "--no-renames", new, fixed], capture_output=True, text=True, check=True).stdout
+        rc, hits = decide(no_renames.split(), "--repo", tmp, "--old", new, "--new", fixed)
+        assert rc == 0 and "backend/app/epsilon.py" in hits and "backend/app/epsilon2.py" in hits, hits
+        # So o caminho novo (deteccao de rename) tambem reinicia, pois epsilon2 esta no grafo novo.
+        rc, _ = decide(["backend/app/epsilon2.py"], "--repo", tmp, "--old", new, "--new", fixed)
+        assert rc == 0
+        # Delete de dependencia sem ajustar o import: erro -> reiniciar.
+        subprocess.run([*git, "rm", "-q", "backend/app/delta.py"], check=True)
+        write("backend/app/entry.py", "from . import alpha\nfrom app import delta\n")
+        subprocess.run([*git, "commit", "-qam", "delete"], check=True)
+        deleted = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        bad = run("--repo", tmp, "--old", fixed, "--new", deleted, "--changed-from-stdin", stdin="backend/app/delta.py\n")
+        assert bad.returncode == 2 and "nao e modulo nem nome do pacote" in bad.stderr, bad
         # revisao inexistente: erro (2) e o deploy trata como reiniciar
         bad = run("--repo", tmp, "--old", "deadbeef", "--new", new, "--changed-from-stdin", stdin="x\n")
         assert bad.returncode == 2, bad
@@ -113,6 +142,7 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-") as tmp:
 # 4. O deploy usa o analisador e nao a regex fixa; erro = restart (falha segura).
 deploy = DEPLOY.read_text(encoding="utf-8")
 assert "bridge_restart_deps.py" in deploy
+assert "diff --name-only --no-renames" in deploy, "sem --no-renames o caminho antigo de um rename some da lista"
 assert "backend/app/(bridge|bridge_runtime|config" not in deploy, "regex fixa antiga voltou ao deploy"
 assert "BRIDGE_DEPS_RC == 1" in deploy and "FALHA SEGURA" in deploy
 preserve_block = deploy.split("BRIDGE_DEPS_RC == 1", 1)[1].split("elif", 1)[0]

@@ -198,7 +198,8 @@ echo "Commit: ${COMMIT}"
 # RCG-07 FAB-0091 (E01 N10): o conjunto vem do grafo de imports do ExecStart da
 # unit (ops/bridge_restart_deps.py), calculado na revisão anterior e na nova.
 # Qualquer erro na análise mantém o restart (falha segura).
-CHANGED_FILES="$(git -c safe.directory="${BASE}" -C "${BASE}" diff --name-only "${PREV_HEAD}" "${COMMIT}")"
+# --no-renames: rename vira remocao + adicao; o caminho antigo tambem entra (Q01 FAB-0092).
+CHANGED_FILES="$(git -c safe.directory="${BASE}" -C "${BASE}" diff --name-only --no-renames "${PREV_HEAD}" "${COMMIT}")"
 BRIDGE_DEPS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bridge_restart_deps.py"
 BRIDGE_DEPS_RC=0
 BRIDGE_DEPS_HITS="$(python3 "${BRIDGE_DEPS_SCRIPT}" --repo "${BASE}" --old "${PREV_HEAD}" --new "${COMMIT}" --changed-from-stdin <<<"${CHANGED_FILES}")" || BRIDGE_DEPS_RC=$?

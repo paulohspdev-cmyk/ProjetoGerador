@@ -15,6 +15,10 @@ O conjunto de arquivos que exige restart e DERIVADO, nao uma lista fixa:
 O grafo e calculado na revisao ANTERIOR e na NOVA e unido: adicionar, alterar ou
 remover uma dependencia em qualquer lado reinicia a bridge.
 
+A lista de alterados deve vir de `git diff --name-only --no-renames`: um rename
+aparece como remocao (caminho antigo, presente no grafo da revisao anterior) mais
+adicao, e reinicia a bridge. Com deteccao de rename o git so emitiria o caminho novo.
+
 Uso no deploy (le as revisoes pelo git, sem checkout):
     bridge_restart_deps.py --repo BASE --old PREV_HEAD --new COMMIT --changed-from-stdin
 Saida: 0 = reiniciar (imprime os arquivos que motivam), 1 = preservar a bridge,
@@ -91,41 +95,79 @@ def module_file(tree: Tree, name: str) -> str | None:
     return None
 
 
-def imported_modules(source: str, path: str) -> set[str]:
-    found: set[str] = set()
+def imported_modules(source: str, path: str) -> tuple[set[str], set[str]]:
+    """Retorna (modulos obrigatorios, nomes que podem ser modulo ou simbolo do pacote).
+
+    `from .x import y`, `from app.x import y` e `import app.x` exigem o modulo x.
+    `from . import n` / `from app import n` aceitam n como submodulo OU como nome
+    definido em app/__init__.py; qualquer outra coisa e dependencia ausente.
+    """
+    required: set[str] = set()
+    package_names: set[str] = set()
     for node in ast.walk(ast.parse(source, filename=path)):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            if node.level == 1 or module == "app" or module.startswith("app."):
-                rel = module[len("app"):].lstrip(".") if module.startswith("app") and node.level == 0 else module
+            if node.level == 1 or (node.level == 0 and (module == "app" or module.startswith("app."))):
+                rel = module[len("app"):].lstrip(".") if node.level == 0 else module
                 if rel:
-                    found.add(rel.split(".")[0])
+                    required.add(rel.split(".")[0])
                 else:
-                    found.update(alias.name.split(".")[0] for alias in node.names)
+                    package_names.update(alias.name.split(".")[0] for alias in node.names)
             elif node.level > 1:
                 raise RuntimeError(f"import relativo acima do pacote app em {path}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("app."):
-                    found.add(alias.name.split(".")[1])
-    return found
+                    required.add(alias.name.split(".")[1])
+    return required, package_names
+
+
+def package_defines(tree: "Tree", name: str) -> bool:
+    source = tree.read(f"{APP_DIR}/__init__.py")
+    if not source:
+        return False
+    for node in ast.parse(source).body:
+        targets: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            targets = [node.name]
+        elif isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            targets = [(a.asname or a.name).split(".")[0] for a in node.names]
+        if name in targets:
+            return True
+    return False
 
 
 def dependency_files(tree: Tree) -> tuple[set[str], set[str]]:
-    """Retorna (arquivos exatos, prefixos de diretorio) que exigem restart."""
+    """Retorna (arquivos exatos, prefixos de diretorio) que exigem restart.
+
+    Dependencia obrigatoria ausente na revisao e erro (o deploy reinicia por
+    falha segura), nunca um arquivo a menos no conjunto.
+    """
     files: set[str] = {f"{APP_DIR}/__init__.py"} if tree.read(f"{APP_DIR}/__init__.py") is not None else set()
     prefixes: set[str] = set()
-    pending, seen = [entry_module(tree)], set()
+    entry = entry_module(tree)
+    pending: list[tuple[str, bool, str]] = [(entry, True, UNIT_PATH)]
+    seen: set[str] = set()
     while pending:
-        name = pending.pop()
+        name, required, origin = pending.pop()
         if name in seen:
             continue
-        seen.add(name)
         path = module_file(tree, name)
         if path is None:
-            continue  # nome importado de dentro de um modulo (from . import CONST) ou modulo externo
+            if required:
+                raise RuntimeError(f"dependencia obrigatoria ausente: app.{name} (importada por {origin})")
+            if not package_defines(tree, name):
+                raise RuntimeError(f"'{name}' importado de app por {origin} nao e modulo nem nome do pacote")
+            continue  # simbolo definido em app/__init__.py (ja esta no conjunto)
+        seen.add(name)
         files.add(path)
-        pending.extend(imported_modules(tree.read(path) or "", path))
+        required_mods, package_names = imported_modules(tree.read(path) or "", path)
+        pending.extend((mod, True, path) for mod in required_mods)
+        pending.extend((mod, False, path) for mod in package_names)
         for dep in DATA_DEPS.get(name, ()):
             (prefixes if dep.endswith("/") else files).add(dep)
     for item in RUNTIME_FILES:
