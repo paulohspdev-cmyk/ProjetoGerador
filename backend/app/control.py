@@ -460,21 +460,26 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
 def classify_command_result(result: dict) -> str:
     """Estado explícito do comando a partir da resposta da bridge (RCG-07 FAB-0089 B3/N08).
 
-    Sucesso ("confirmed") SÓ com accepted e feedback_confirmed verdadeiros, mesmo que a bridge
-    declare outra coisa (revisão Q01 05): aceito sem feedback = expired; "confirmed" incoerente
-    sem aceite = indeterminate. Bridge antiga (sem "state") é classificada pelo que respondeu.
+    - "confirmed" SÓ com accepted is True e feedback_confirmed is True (revisão Q01 05);
+    - "rejected" SÓ com recusa explícita da bridge (state/commandState == "rejected") (revisão
+      Q01 09): resposta vazia, ilegível ou sem estado e sem aceite depois do envio é
+      "indeterminate" — a bridge antiga usa o mesmo formato para "recusado" e "falhou após a
+      escrita", então não comprova recusa;
+    - aceito sem feedback = "expired"; estado desconhecido = "indeterminate".
     """
+    if not isinstance(result, dict) or not result:
+        return "indeterminate"
     explicit = str(result.get("commandState") or result.get("state") or "")
     accepted = result.get("accepted") is True
     feedback = result.get("feedback_confirmed") is True
-    if explicit == "confirmed" or (not explicit and accepted):
+    if explicit == "rejected":
+        return "rejected"
+    if explicit == "in_progress":
+        return "sent"
+    if explicit in ("sent", "indeterminate", "expired"):
+        return explicit
+    if explicit in ("confirmed", ""):
         if accepted and feedback:
             return "confirmed"
         return "expired" if accepted else "indeterminate"
-    if explicit == "in_progress":
-        return "sent"
-    if explicit in COMMAND_TERMINAL_STATES or explicit == "sent":
-        return explicit
-    if explicit:
-        return "indeterminate"  # estado desconhecido nunca é lido como recusa
-    return "rejected"
+    return "indeterminate"  # estado desconhecido nunca é lido como recusa

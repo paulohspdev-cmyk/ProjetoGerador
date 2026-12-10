@@ -149,8 +149,19 @@ assert classify({"state": "confirmed", "accepted": True, "feedback_confirmed": F
 assert classify({"state": "confirmed", "accepted": True, "feedback_confirmed": "true"}) == "expired"
 assert classify({"state": "confirmed", "accepted": True, "feedback_confirmed": True}) == "confirmed"
 assert classify({"state": "valor-novo", "accepted": False}) == "indeterminate"
-assert classify({"accepted": False}) == "rejected"
+assert classify({"accepted": False}) == "indeterminate"  # sem recusa explícita (revisão Q01 09)
+assert classify({"state": "rejected", "accepted": False}) == "rejected"
+assert classify({}) == "indeterminate"
 r = run(reply=bridge_reply(ok=True, state="confirmed", accepted=False, feedback_confirmed=False))
 assert r["commandState"] == "indeterminate" and r["ok"] is False and r["state"] == "in_progress", r
 print("'confirmed' sem aceite/feedback = indeterminate/expired; estado desconhecido = indeterminate: OK")
+
+# 12) Revisão Q01 09: resposta vazia/sem estado depois do envio nunca é recusa.
+for reply in (b"{}\n", b"null\n", b"[]\n", bridge_reply(ok=False, accepted=False, error="bridge antiga")):
+    r = run(reply=reply)
+    assert r["commandState"] in ("indeterminate", "sent") and r["state"] == "in_progress", (reply, r)
+r = run(reply=bridge_reply(ok=False, accepted=False, state="rejected", error="intertravamento"))
+assert r["commandState"] == "rejected" and r["state"] == "rejected", r
+print("Resposta vazia/nula/sem estado após o envio = indeterminado ('não repita'); rejected só com "
+      "recusa explícita da bridge: OK")
 print("RC Geradores estados explícitos do comando na API (FAB-0089 B3/N08): OK")
