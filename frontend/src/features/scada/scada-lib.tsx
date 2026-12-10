@@ -298,13 +298,24 @@ export function RapidScadaScreen() {
 }
 
 export function DiagnosticScreen() {
-  const { generators } = useGenerators();
+  const { generators, ready: generatorsReady } = useGenerators();
   const { data, error, loading } = useRemote<SystemDiagnostics | null>(
     () => rcApi.system.diagnostics(),
     null,
   );
   const connected = generators.filter((g) => isGeneratorConnected(g)).length;
   const offline = Math.max(0, generators.length - connected);
+  const hasFieldData = generatorsReady && generators.length > 0;
+  const fieldTone = !hasFieldData
+    ? "text-muted-foreground"
+    : offline > 0
+      ? "text-offline"
+      : "text-online";
+  const fieldValue = !generatorsReady
+    ? "Carregando…"
+    : generators.length > 0
+      ? `${connected}/${generators.length}`
+      : "N/D";
   return (
     <ScreenBody>
       <Panel title="Diagnóstico real">
@@ -320,11 +331,8 @@ export function DiagnosticScreen() {
                 Disco: <b>{data.host.disk ? `${data.host.disk.usedPercent}%` : "N/D"}</b>
               </div>
               <div className="rounded-md border border-border p-2">
-                Geradores comunicando:{" "}
-                <b className={offline > 0 ? "text-offline" : "text-online"}>
-                  {generators.length ? `${connected}/${generators.length}` : data.generators.length}
-                </b>
-                {offline > 0 && (
+                Geradores comunicando: <b className={fieldTone}>{fieldValue}</b>
+                {hasFieldData && offline > 0 && (
                   <span className="ml-1 text-offline">({offline} sem comunicar)</span>
                 )}
               </div>

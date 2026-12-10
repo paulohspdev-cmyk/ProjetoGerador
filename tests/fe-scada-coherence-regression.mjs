@@ -61,11 +61,20 @@ assert.ok(
 
 const libSrc = readFileSync("frontend/src/features/scada/scada-lib.tsx", "utf8");
 assert.ok(
-  libSrc.includes("useGenerators()") &&
+  (libSrc.includes("useGenerators()") &&
     libSrc.includes('label: "Config. Comm"') &&
     libSrc.includes('label: "Campo online"') &&
-    libSrc.includes("Geradores comunicando:"),
-  "FAB-0071 item 19: RapidScadaScreen e DiagnosticScreen devem exibir comunicação real de campo",
+    libSrc.includes("Geradores comunicando:") &&
+    libSrc.includes("const hasFieldData = generatorsReady && generators.length > 0;") &&
+    libSrc.includes('!hasFieldData ? "text-muted-foreground"')) ||
+    libSrc.includes('? "text-muted-foreground"'),
+  "FAB-0071 item 19/Q01: DiagnosticScreen sem dados do provider deve ficar neutro (Carregando…/N/D), nunca verde",
+);
+assert.ok(
+  !libSrc.includes(
+    "generators.length ? `${connected}/${generators.length}` : data.generators.length",
+  ),
+  "FAB-0071/Q01: DiagnosticScreen não pode usar data.generators.length como se fosse 'comunicando'",
 );
 
 console.log("FAB-0071 scada coherence behavioral regression: OK");
