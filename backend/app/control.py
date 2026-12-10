@@ -129,7 +129,7 @@ def _command_response_budget(raw: str | None) -> float:
         value = float(raw) if raw not in (None, "") else COMMAND_RESPONSE_BUDGET_MAX_SECONDS
     except ValueError:
         value = COMMAND_RESPONSE_BUDGET_MAX_SECONDS
-    if value != value:  # NaN
+    if value != value or value <= 0:  # NaN, zero, negativo e -inf são inválidos -> teto
         value = COMMAND_RESPONSE_BUDGET_MAX_SECONDS
     return min(COMMAND_RESPONSE_BUDGET_MAX_SECONDS, max(COMMAND_RESPONSE_BUDGET_MIN_SECONDS, value))
 

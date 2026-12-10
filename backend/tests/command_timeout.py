@@ -117,7 +117,8 @@ async def stop_long_contract_answers_before_web_limit():
     # Clamp (Q01 R2): override de ambiente nunca passa do teto; só reduz.
     budget = control._command_response_budget
     for raw, expected in (("60", 35.0), ("1e9", 35.0), ("inf", 35.0), ("nan", 35.0), ("abc", 35.0),
-                          (None, 35.0), ("", 35.0), ("20", 20.0), ("1", 5.0), ("-3", 5.0)):
+                          (None, 35.0), ("", 35.0), ("20", 20.0), ("1", 5.0), ("0.5", 5.0),
+                          ("-3", 35.0), ("-inf", 35.0), ("0", 35.0), ("-0", 35.0)):
         assert budget(raw) == expected, (raw, budget(raw))
     import importlib
     import os
