@@ -9,6 +9,11 @@ import type { IndustrialAlarm } from "@/lib/industrial-api";
 import { cn } from "@/lib/utils";
 
 import { useGenerators } from "./GeneratorsProvider";
+import {
+  IN_PROGRESS_COOLDOWN_MS,
+  setCommandCooldown,
+  useCommandCooldown,
+} from "./command-cooldown";
 import { readGeneratorTelemetry } from "./generator-health";
 import { displayGeneratorName, hasFreshMetric, metricNumber } from "./generator-metrics";
 import { hasPositiveMeasurement, isPositiveMeasurement } from "./generator-presence";
@@ -143,6 +148,8 @@ export type CardCommandFeedback = {
   text: string;
 };
 
+export { IN_PROGRESS_COOLDOWN_MS };
+
 export function classifyCardCommandFeedback(
   label: string,
   result: {
@@ -152,6 +159,12 @@ export function classifyCardCommandFeedback(
     reason?: string | null | undefined;
   },
 ): CardCommandFeedback {
+  if (result.state === "in_progress") {
+    return {
+      tone: "warning",
+      text: result.reason || `Comando ${label} em andamento, aguarde — não repita o comando`,
+    };
+  }
   const failed = result.ok === false || result.state === "failed" || result.state === "rejected";
   const confirmed = !failed && result.ok === true && result.feedback_confirmed === true;
   if (confirmed) {
@@ -349,8 +362,13 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
     [gen, industrialAlarms],
   );
 
+  const inProgressCooldown = useCommandCooldown(gen.id, runningKnown, running);
+
   const canOperate =
-    can("operate") && !gen.telemetryStale && (gen.status === "online" || gen.status === "alerta");
+    can("operate") &&
+    inProgressCooldown === null &&
+    !gen.telemetryStale &&
+    (gen.status === "online" || gen.status === "alerta");
   const canAction = (action: IndustrialCommandAction) =>
     canOperate && gen.capabilities?.[action] === true;
   const canStart = canAction("start") && runningKnown && !running;
@@ -358,13 +376,22 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
 
   const runCommand = async (action: IndustrialCommandAction) => {
     const label = action.toUpperCase().replaceAll("_", " ");
-    if (!canAction(action) || commandBusy || !confirmCmd(label)) return;
+    if (!canAction(action) || commandBusy || inProgressCooldown !== null || !confirmCmd(label))
+      return;
 
     setCommandBusy(action);
     setCommandMessage(null);
     try {
       const result = await rcApi.generators.command(gen.id, action);
-      setCommandMessage(classifyCardCommandFeedback(label, result));
+      const feedback = classifyCardCommandFeedback(label, result);
+      if (result.state === "in_progress") {
+        setCommandCooldown(gen.id, {
+          action,
+          expectedRunning: action === "start" ? true : action === "stop" ? false : null,
+          message: feedback.text,
+        });
+      }
+      setCommandMessage(feedback);
       await refresh();
     } catch (error) {
       setCommandMessage({
@@ -479,32 +506,40 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         busy={commandBusy}
         onCommand={(action) => void runCommand(action)}
       />
-      {commandMessage && (
-        <p
-          role={commandMessage.tone === "error" ? "alert" : "status"}
-          data-command-tone={commandMessage.tone}
-          className={cn(
-            "vref-command-message flex items-center justify-between gap-2",
-            commandMessage.tone === "error"
-              ? "text-offline"
-              : commandMessage.tone === "warning"
-                ? "text-alert"
-                : "text-online",
-          )}
-        >
-          <span>{commandMessage.text}</span>
-          {commandMessage.tone !== "success" && (
-            <button
-              type="button"
-              onClick={() => setCommandMessage(null)}
-              aria-label="Fechar aviso de comando"
-              className="shrink-0 rounded px-1 text-xs hover:bg-white/10"
-            >
-              ×
-            </button>
-          )}
-        </p>
-      )}
+      {(() => {
+        const visibleFeedback =
+          commandMessage ??
+          (inProgressCooldown
+            ? { tone: "warning" as const, text: inProgressCooldown.message }
+            : null);
+        if (!visibleFeedback) return null;
+        return (
+          <p
+            role={visibleFeedback.tone === "error" ? "alert" : "status"}
+            data-command-tone={visibleFeedback.tone}
+            className={cn(
+              "vref-command-message flex items-center justify-between gap-2",
+              visibleFeedback.tone === "error"
+                ? "text-offline"
+                : visibleFeedback.tone === "warning"
+                  ? "text-alert"
+                  : "text-online",
+            )}
+          >
+            <span>{visibleFeedback.text}</span>
+            {commandMessage && visibleFeedback.tone !== "success" && (
+              <button
+                type="button"
+                onClick={() => setCommandMessage(null)}
+                aria-label="Fechar aviso de comando"
+                className="shrink-0 rounded px-1 text-xs hover:bg-white/10"
+              >
+                ×
+              </button>
+            )}
+          </p>
+        );
+      })()}
 
       <VerticalEngine
         oil={oil}

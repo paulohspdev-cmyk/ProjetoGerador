@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+﻿import { expect, test, type Page } from "@playwright/test";
 
 import { ensureApprovedModem } from "./modem-fixture";
 
@@ -533,7 +533,7 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
   await expect(card).toHaveAttribute("data-gcb-state-source", "unknown");
   await page.clock.install();
 
-  const feedback = card.locator(".vref-command-message");
+  const feedback = card.locator("[data-command-tone]");
 
   // 1. START rejeitado explícito (accepted: false, state: "rejected") -> erro persistente > 4000 ms
   page.once("dialog", (dialog) => dialog.accept());
@@ -621,5 +621,127 @@ test("card vertical exibe erro de alarmes em HTTP 503 e limpa ao recuperar", asy
     document.dispatchEvent(new Event("visibilitychange"));
   });
   await expect(alarmBanner).toHaveCount(0);
+  await page.unrouteAll({ behavior: "wait" });
+});
+
+test("card vertical trata state=in_progress como aviso e bloqueia repetição durante cooldown", async ({
+  page,
+}) => {
+  await login(page);
+  expect(201).toBe(
+    await createGenerator(page, {
+      tag: "VERTINPROG",
+      controller: "DSE DSE8620 MKII",
+      listenPort: 15121,
+      modbusUnit: 94,
+      rapidDeviceNum: 701,
+    }),
+  );
+  const response = await page.request.get("/api/generators");
+  expect(response.ok()).toBe(true);
+  const rows = await response.json();
+  let simulatedRpm = 0;
+  await page.route("**/api/generators", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({
+      json: rows.map((gen: Record<string, unknown>) =>
+        gen.tag === "VERTINPROG"
+          ? {
+              ...gen,
+              status: "online",
+              telemetryStale: false,
+              powerTopology: "genset_only",
+              metrics: { rpm: simulatedRpm, power_kw: 0, current_l1: 0, voltage_l1: 0 },
+              definedMetrics: ["rpm", "power_kw", "current_l1", "voltage_l1"],
+              capabilities: { start: true, stop: true },
+            }
+          : gen,
+      ),
+    });
+  });
+
+  await page.route("**/api/generators/*/commands/start", (route) =>
+    route.fulfill({
+      json: {
+        ok: false,
+        accepted: true,
+        feedback_confirmed: false,
+        state: "in_progress",
+        reason: "START em andamento, aguarde — não repita",
+      },
+    }),
+  );
+  await page.route("**/api/generators/*/commands/stop", (route) =>
+    route.fulfill({
+      json: {
+        ok: false,
+        accepted: true,
+        feedback_confirmed: false,
+        state: "in_progress",
+        reason: "STOP em andamento, aguarde — não repita",
+      },
+    }),
+  );
+
+  const created = rows.find((gen: Record<string, unknown>) => gen.tag === "VERTINPROG") as
+    { id: string } | undefined;
+  expect(created?.id).toBeTruthy();
+
+  await page.clock.install();
+
+  // 1. START in_progress na tela de DETALHE -> aviso + botão START desabilitado
+  await page.goto(`/p/geradores/${created!.id}`);
+  const detailStartBtn = page.getByRole("button", { name: "START", exact: true });
+  await expect(detailStartBtn).toBeEnabled();
+  page.once("dialog", (dialog) => dialog.accept());
+  await detailStartBtn.click();
+  await expect(page.locator('[data-command-tone="warning"]')).toContainText(
+    "START em andamento, aguarde — não repita",
+  );
+  await expect(detailStartBtn).toBeDisabled();
+
+  // 2. Navega para o CARD do mesmo gerador -> aviso e bloqueio PERSISTEM entre telas
+  await page.goto("/p/geradores");
+  await openGeneratorTools(page);
+  await page.locator('input[aria-label="Buscar gerador"]:visible').first().fill("VERTINPROG");
+  const card = page.locator('[data-controller-vendor="dse"]').filter({ hasText: "VERTINPROG" });
+  await expect(card).toBeVisible();
+  const feedback = card.locator("[data-command-tone]");
+  const startBtn = card.getByRole("button", { name: "START", exact: true });
+  const stopBtn = card.getByRole("button", { name: "STOP", exact: true });
+  await expect(feedback).toContainText("START em andamento, aguarde — não repita");
+  await expect(feedback).toHaveAttribute("data-command-tone", "warning");
+  await expect(startBtn).toBeDisabled();
+
+  // 3. Remonta o DETALHE -> bloqueio e aviso ainda preservados (sessionStorage + timestamp absoluto)
+  await page.goto(`/p/geradores/${created!.id}`);
+  await expect(page.getByRole("button", { name: "START", exact: true })).toBeDisabled();
+  await expect(page.locator('[data-command-tone="warning"]')).toContainText(
+    "START em andamento, aguarde — não repita",
+  );
+
+  // 4. Volta ao CARD, avança 60 s -> cooldown expira e START volta a habilitar
+  await page.goto("/p/geradores");
+  await openGeneratorTools(page);
+  await page.locator('input[aria-label="Buscar gerador"]:visible').first().fill("VERTINPROG");
+  await expect(startBtn).toBeDisabled();
+  await page.clock.fastForward(61000);
+  await expect(startBtn).toBeEnabled();
+
+  // 5. Motor passa a operar (rpm=1800) e STOP -> in_progress no CARD: aviso + STOP desabilitado
+  simulatedRpm = 1800;
+  await page.clock.fastForward(15200);
+  await expect(stopBtn).toBeEnabled();
+  page.once("dialog", (dialog) => dialog.accept());
+  await stopBtn.click();
+  await expect(feedback).toContainText("STOP em andamento, aguarde — não repita");
+  await expect(feedback).toHaveAttribute("data-command-tone", "warning");
+  await expect(stopBtn).toBeDisabled();
+
+  // 6. Quando telemetria confirma motor parado (rpm=0), cooldown libera antes dos 60 s
+  simulatedRpm = 0;
+  await page.clock.fastForward(15200);
+  await expect(startBtn).toBeEnabled();
+
   await page.unrouteAll({ behavior: "wait" });
 });
