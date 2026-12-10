@@ -34,6 +34,68 @@ REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER"
 REQUIRE_ALLOWLIST = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
 # RCG-07 Setor 4 (3) / I2: modems simultâneos em espera numa porta de admissão.
 ADMISSION_MAX_PEERS = bridge._env_int("RC_BRIDGE_ADMISSION_MAX_PEERS", 16, 1, 256)
+# RCG-07 Setor 4 (9) / RK05 (H12): o teto fixo de 256 portas de admissão (e faixa de 256) impedia
+# o caso 1:1 com 500-1000 geradores. Agora configurável, padrão 1024 (faixa 1-4096). Com mil
+# portas o recurso crítico passa a ser descritor de arquivo: há um teto GLOBAL de modems em espera
+# somando todas as portas, limitado a 75 % do limite efetivo de FDs do processo (H12: pico <= 75 %
+# dos FDs, 0 EMFILE), descontados listeners e uma reserva para a operação industrial.
+ADMISSION_MAX_PORTS = bridge._env_int("RC_BRIDGE_ADMISSION_MAX_PORTS", 1024, 1, 4096)
+ADMISSION_MAX_TOTAL_PEERS = bridge._env_int("RC_BRIDGE_ADMISSION_MAX_TOTAL_PEERS", 2048, 1, 65536)
+FD_RESERVED_FOR_OPERATION = 256  # banco, status, sockets de controle, sessões industriais
+admission_waiting_total = 0
+_admission_blocked_logged: set[int] = set()
+
+
+def fd_soft_limit() -> int | None:
+    try:
+        import resource  # POSIX
+
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        return None if soft == resource.RLIM_INFINITY else int(soft)
+    except Exception:
+        return None
+
+
+FD_SOFT_LIMIT = fd_soft_limit()
+
+
+def compact_ports(ports) -> str:
+    """'15001-15999,16005' em vez de mil números no log."""
+    items = sorted(ports)
+    parts, start, prev = [], None, None
+    for port in items:
+        if start is None:
+            start = prev = port
+        elif port == prev + 1:
+            prev = port
+        else:
+            parts.append(f"{start}-{prev}" if prev != start else str(start))
+            start = prev = port
+    if start is not None:
+        parts.append(f"{start}-{prev}" if prev != start else str(start))
+    return ",".join(parts) or "-"
+
+
+def admission_fd_warning(fd_limit: int | None, ports: int) -> str | None:
+    if not fd_limit:
+        return None
+    budget = int(fd_limit * 0.75) - FD_RESERVED_FOR_OPERATION
+    if ports + ADMISSION_MAX_PEERS > budget:
+        return (f"ALERTA: {ports} portas de admissão para limite de FDs {fd_limit} "
+                f"(orçamento 75% = {budget}); aumente LimitNOFILE ou reduza as portas")
+    return None
+
+
+def admission_total_peer_cap(fd_limit: int | None = None, listeners: int | None = None) -> int:
+    """Teto global de modems em espera: configurado, limitado ao orçamento de FDs (75 %)."""
+    fd_limit = FD_SOFT_LIMIT if fd_limit is None else fd_limit
+    cap = ADMISSION_MAX_TOTAL_PEERS
+    if fd_limit:
+        if listeners is None:
+            listeners = len(admission_ports) + 2 * len(bridge.bridges)
+        budget = int(fd_limit * 0.75) - listeners - FD_RESERVED_FOR_OPERATION
+        cap = min(cap, budget)
+    return max(1, cap)
 ADMISSION_READ_CYCLE = 10.0  # ciclo de "ainda em espera" (touch) do modem em admissão
 UNIT_BACKOFF_BASE = max(0.5, float(os.environ.get("RC_RAPID_UNIT_BACKOFF_BASE", "5")))
 UNIT_BACKOFF_MAX = max(
@@ -118,8 +180,11 @@ def _parse_admission_ports(raw: str) -> set[int]:
             start, end = int(start_text), int(end_text)
             if start > end:
                 raise RuntimeError(f"Faixa de portas de admissão invertida: {token}")
-            if end - start > 255:
-                raise RuntimeError(f"Faixa de portas de admissão ampla demais: {token}")
+            if end - start + 1 > ADMISSION_MAX_PORTS:
+                raise RuntimeError(
+                    f"Faixa de portas de admissão ampla demais: {token} "
+                    f"(máximo {ADMISSION_MAX_PORTS}; RC_BRIDGE_ADMISSION_MAX_PORTS)"
+                )
             candidates = range(start, end + 1)
         else:
             if not token.isdigit():
@@ -129,8 +194,11 @@ def _parse_admission_ports(raw: str) -> set[int]:
             if not 1 <= port <= 65535:
                 raise RuntimeError(f"Porta de admissão fora da faixa: {port}")
             ports.add(port)
-    if len(ports) > 256:
-        raise RuntimeError("No máximo 256 portas de admissão podem ser configuradas")
+    if len(ports) > ADMISSION_MAX_PORTS:
+        raise RuntimeError(
+            f"No máximo {ADMISSION_MAX_PORTS} portas de admissão podem ser configuradas "
+            f"({len(ports)} pedidas; RC_BRIDGE_ADMISSION_MAX_PORTS)"
+        )
     return ports
 
 
@@ -442,6 +510,7 @@ class ModemAdmissionPort:
         self._attempts_pruned_at = 0.0
         self.rejected_connections = 0
         self.persistence_errors = 0
+        self.global_cap_rejections = 0
 
     @staticmethod
     def _peer_ip(peer):
@@ -501,7 +570,7 @@ class ModemAdmissionPort:
             bridge.REMOTE_BIND,
             self.remote_port,
         )
-        bridge.log(f"porta {self.remote_port}: admissão passiva de modem ativa")
+        # Registro agregado por passada na reconciliação (1000 portas = 1 linha, não 1000).
 
     async def stop(self):
         # RCG-06 B01: fechar os modems em espera ANTES de esperar o listener.
@@ -540,11 +609,20 @@ class ModemAdmissionPort:
         if len(self._writers) >= ADMISSION_MAX_PEERS:
             await self._reject(writer, peer, f"limite de {ADMISSION_MAX_PEERS} modems em espera na porta")
             return
+        global admission_waiting_total
+        total_cap = admission_total_peer_cap()
+        if admission_waiting_total >= total_cap:
+            self.global_cap_rejections += 1
+            await self._reject(writer, peer, f"teto global de {total_cap} modems em espera (orçamento de FDs)")
+            return
 
         now_epoch = int(time.time())
         key = id(writer)
+        counted = False
         # I2/M03: registro e limpeza no MESMO try/finally, desde a entrada (sem resíduo).
         try:
+            admission_waiting_total += 1
+            counted = True
             self._writers.add(writer)
             self._peers[key] = {
                 "remoteIp": str(address),
@@ -578,6 +656,8 @@ class ModemAdmissionPort:
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
+            if counted:
+                admission_waiting_total -= 1
             self._writers.discard(writer)
             self._peers.pop(key, None)
             await bridge.close_writer(writer)
@@ -598,6 +678,7 @@ class ModemAdmissionPort:
             "persistenceErrors": self.persistence_errors,
             "trackedOrigins": len(self._attempts),
             "maxWaitingPeers": ADMISSION_MAX_PEERS,
+            "globalCapRejections": self.global_cap_rejections,
         }
 
 
@@ -1768,6 +1849,13 @@ def _status_payload(by_port: dict[int, list[dict]]) -> dict:
             "ig4ProdControlEnabled": ig4_prod.enabled(),
             "ig4ProdAllowlist": sorted(ig4_prod.allowlist()),
         },
+        "admissionLimits": {
+            "configuredPorts": len(ADMISSION_PORTS),
+            "maxPorts": ADMISSION_MAX_PORTS,
+            "waitingTotal": admission_waiting_total,
+            "maxTotalWaiting": admission_total_peer_cap(),
+            "fdSoftLimit": FD_SOFT_LIMIT,
+        },
         "admissionPorts": [
             _admission_status(port, item) for port, item in sorted(admission_ports.items())
         ],
@@ -2075,20 +2163,32 @@ async def reconcile_once():
         await _stop_isolated(item, f"porta {port}")
         bridge.log(f"porta {port}: ponte removida")
 
+    global _admission_blocked_logged
     desired_admission = ADMISSION_PORTS - claimed_ports
+    opened: list[int] = []
+    blocked: list[int] = []
     for port in sorted(desired_admission):
         if port in admission_ports:
             continue
         allowed_networks, _ = _networks_for_port(port)
         if REQUIRE_ALLOWLIST and not allowed_networks:
-            bridge.log(
-                f"porta {port}: admissão bloqueada; allowlist obrigatória não configurada"
-            )
+            blocked.append(port)
             continue
         item = await _start_isolated("admissão", port, ModemAdmissionPort)
         if item is None:
             continue
         admission_ports[port] = item
+        opened.append(port)
+    # Setor 4.9: com até milhares de portas, 1 linha agregada por passada; bloqueio só quando muda.
+    if opened:
+        bridge.log(f"admissão passiva de modem ativa em {len(opened)} porta(s): {compact_ports(opened)}")
+    if set(blocked) != _admission_blocked_logged:
+        if blocked:
+            bridge.log(
+                f"admissão bloqueada em {len(blocked)} porta(s) (allowlist obrigatória não "
+                f"configurada): {compact_ports(blocked)}"
+            )
+        _admission_blocked_logged = set(blocked)
 
     for port in list(admission_ports):
         if port in desired_admission:
@@ -2112,11 +2212,16 @@ async def main():
         "framing remoto definido por Controller Pack; "
         f"allowlist_global={'ativa' if REMOTE_ALLOWED_NETWORKS else 'não configurada'}; "
         f"allowlists_por_porta={sorted(PORT_ALLOWED_NETWORKS)}; "
-        f"portas_admissao={sorted(ADMISSION_PORTS)}; "
+        f"portas_admissao={len(ADMISSION_PORTS)} [{compact_ports(ADMISSION_PORTS)}]; "
+        f"teto_espera_global={admission_total_peer_cap(listeners=len(ADMISSION_PORTS))}; "
+        f"limite_fds={FD_SOFT_LIMIT or 'N/D'}; "
         f"require_allowlist={'sim' if REQUIRE_ALLOWLIST else 'não'}; "
         f"IG4_LAB={'ativo' if ig4_lab.enabled() else 'desabilitado'}; "
         f"IG4_PROD={'ativo' if ig4_prod.enabled() else 'desabilitado'}"
     )
+    fd_warning = admission_fd_warning(FD_SOFT_LIMIT, len(ADMISSION_PORTS))
+    if fd_warning:
+        bridge.log(fd_warning)
     await bridge.start_control_server()
     await start_ig4_lab_control_server()
     watchdog_task = None

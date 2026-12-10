@@ -355,3 +355,12 @@ _p4 = _ka_subprocess.run(
 )
 assert _p4.returncode == 0, _p4.stdout
 print("Log de conexão perdida sem repetição (RCG-07 Setor 4.8 / P4): OK")
+
+# RCG-07 Setor 4 (9) / RK05: admissão com >= 1000 portas (processo separado).
+_rk05 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_admission_scale.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _rk05.returncode == 0, _rk05.stdout
+print("Admissão com >= 1000 portas (RCG-07 Setor 4.9 / RK05): OK")
