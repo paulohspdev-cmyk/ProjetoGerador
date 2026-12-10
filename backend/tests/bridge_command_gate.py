@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 tmp = tempfile.TemporaryDirectory(prefix="rc-bridge-gate-")
@@ -17,6 +18,7 @@ os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "bridge-gate.db")
 os.environ["RC_ENABLE_IG4_PROD_CONTROL"] = "1"
 os.environ["RC_IG4_PROD_ALLOWLIST"] = "gen-933f3fc0da8a"
 os.environ["RC_ENABLE_IG200_CONTROL"] = "1"
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS", None)
 
 from app import bridge, db  # noqa: E402
 from app.controller_library import list_controller_packs  # noqa: E402
@@ -106,9 +108,55 @@ for pack in list_controller_packs():
         except PermissionError:
             verdicts[(pack["model"], action)] = False
 opened = {model for (model, _action), ok in verdicts.items() if ok}
-assert opened == {"InteliGen 200", "InteliGen NT BaseBox", "InteliLite 4 AMF 25", "InteliCompact NT"}, opened
+assert opened == {"InteliGen 200"}, opened
 assert not verdicts[("IG4 200", "start")] and not verdicts[("IG4 200", "stop")]
-print("Política na bridge (mesma da API): liberado só IG200, BaseBox, IL4 AMF 25, ICNT: OK")
+print("Política na bridge em operação normal (mesma da API): liberado só IG200; BaseBox/IL4/ICNT "
+      "pendentes bloqueados (H05): OK")
+
+# Modo de validação em campo pelo socket: BaseBox só executa com janela do próprio gerador, e
+# cada uso é auditado antes da escrita; falha de auditoria = nada executado.
+from datetime import datetime, timezone  # noqa: E402
+
+BASEBOX = {"id": "gen-basebox", "tag": "G-BB", "controller_model": "InteliGen NT BaseBox",
+           "listen_port": 502, "modbus_unit": 1}
+bridge.ENABLE_IGNT_BASEBOX_CONTROL = True
+bridge.resolve_ignt_basebox_control = lambda generator_id, device: BASEBOX
+direct = []
+
+
+async def fake_direct(generator, command, action):
+    direct.append((generator["id"], action))
+    return {"ok": True, "accepted": True, "feedback_confirmed": True, "reason": "fake"}
+
+
+bridge.run_exclusive_direct_command = fake_direct
+audits = []
+bridge.db.add_audit = lambda *args: audits.append(args)
+request = {"confirm": "REMOTE_CONTROL_CONFIRMED", "action": "start",
+           "executor": "ignt_basebox_privileged", "generator_id": "gen-basebox", "device": 300}
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS", None)
+response = asyncio.run(call(request))
+assert response["ok"] is False and "modo de validação em campo" in response["error"] and direct == [], response
+expiry = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+os.environ["RC_FIELD_VALIDATION_WINDOWS"] = f"gen-outro@{expiry}"
+response = asyncio.run(call(request))
+assert response["ok"] is False and direct == [], response
+os.environ["RC_FIELD_VALIDATION_WINDOWS"] = f"gen-basebox@{expiry}"
+response = asyncio.run(call(request))
+assert response.get("accepted") is True and direct == [("gen-basebox", "start")], (response, direct)
+assert len(audits) == 1 and audits[0][1] == "command_start_field_validation_mode", audits
+
+
+def broken_audit(*args):
+    raise RuntimeError("database is locked")
+
+
+bridge.db.add_audit = broken_audit
+response = asyncio.run(call(request))
+assert response["ok"] is False and "auditoria" in response["error"] and len(direct) == 1, response
+os.environ.pop("RC_FIELD_VALIDATION_WINDOWS")
+print("Socket da bridge: BaseBox pendente só executa com janela do próprio gerador; uso auditado "
+      "antes da escrita; falha de auditoria = nada executado: OK")
 
 base = {
     "capabilities": {"start": True},

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import db, ignt_basebox, il4_amf25, icnt
 from .binding_store import load_runtime_bindings
-from .controller_library import command_homologation_block, pack_for_model
+from .controller_library import command_homologation_decision, pack_for_model
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_BIND", "0.0.0.0"))
@@ -112,13 +112,31 @@ ICNT_START_RETURN = 0x000001FF
 ICNT_STOP_RETURN = 0x000002FE
 
 
-# RCG-07 FAB-0089 (Q01 B5 / E01 N21): a bridge revalida, no socket, a homologação de comando
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21, H05): a bridge revalida, no socket, a homologação de comando
 # declarada no próprio pack. O socket é 0660: um processo do grupo pode chamá-lo sem passar pela
-# API. Regra única em controller_library.command_homologation_block (mesma da API).
-def require_pack_command_homologation(pack, action) -> None:
-    reason = command_homologation_block(pack, action)
-    if reason is not None:
-        raise PermissionError(f"controle bloqueado: {reason}")
+# API. Regra única em controller_library.command_homologation_decision (mesma da API): operação
+# normal só com field_validated; 1ª validação só no modo de validação em campo do gerador, e cada
+# uso é auditado ANTES da escrita (sem registro, nada é escrito).
+def require_pack_command_homologation(pack, action, generator=None) -> dict:
+    generator = generator or {}
+    decision = command_homologation_decision(pack, action, generator.get("id"))
+    if not decision["allowed"]:
+        raise PermissionError(f"controle bloqueado: {decision['reason']}")
+    if decision["mode"] == "field_validation":
+        expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(decision["expiresAt"])))
+        try:
+            db.add_audit(
+                "bridge",
+                f"command_{str(action).lower()}_field_validation_mode",
+                "generator",
+                str(generator.get("id") or ""),
+                f"{str(action).upper()} liberado pelo modo de validação em campo; janela expira {expires}",
+            )
+        except Exception as exc:
+            raise PermissionError(
+                "controle bloqueado: uso do modo de validação em campo não registrado na auditoria"
+            ) from exc
+    return decision
 
 
 def log(message):
@@ -1472,7 +1490,7 @@ async def handle_control(reader, writer):
             raise PermissionError(f"executor não permitido no socket: {executor or 'N/D'}")
 
         require_pack_command_homologation(
-            pack_for_model(generator.get("controller_model") or ""), action
+            pack_for_model(generator.get("controller_model") or ""), action, generator
         )
 
         port_bridge = None
