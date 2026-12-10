@@ -77,25 +77,30 @@ class ModbusBusSimulator:
         self._pending_epochs: dict[int, deque[tuple[int, int, int, int]]] = {
             int(u): deque() for u in self.units
         }
+        self._expired_epochs: set[int] = set()
 
     def register_outgoing_request(self, unit: int, epoch: int, fc: int, address: int, count: int) -> None:
         """Registra na fila do barramento a época alocada pelo cliente Rapid ao ENVIAR um pedido."""
         q = self._pending_epochs.setdefault(int(unit), deque())
         q.append((int(epoch), int(fc), int(address), int(count)))
 
-    def cancel_unforwarded_request(self, unit: int, epoch: int) -> bool:
-        """Remove uma época da fila somente se o pedido NÃO chegou à controladora (ex.: 0x0B de backoff na bridge)."""
-        q = self._pending_epochs.get(int(unit))
-        if not q:
-            return False
-        for item in list(q):
-            if item[0] == int(epoch):
-                q.remove(item)
-                return True
-        return False
+    def mark_request_expired(self, unit: int, epoch: int) -> None:
+        """Marca uma época como expirada (timeout ou Exception 0x0B) SEM removê-la da fila.
+
+        Um timeout ou 0x0B não comprova que o pedido deixou de poder chegar à controladora;
+        mantê-lo na fila garante que uma entrega tardia de A consuma a época expirada de A
+        e NUNCA consuma a época de um pedido posterior B.
+        """
+        self._expired_epochs.add(int(epoch))
+        if len(self._expired_epochs) > 50_000:
+            # Mantém as mais recentes em ensaios muito longos
+            self._expired_epochs = set(sorted(self._expired_epochs)[-25_000:])
+
+    def is_epoch_expired(self, epoch: int) -> bool:
+        return int(epoch) in self._expired_epochs
 
     def clear_pending_requests(self) -> None:
-        """Descarta pedidos pendentes que nunca alcançaram a controladora antes de um reset de sessão."""
+        """Descarta pedidos pendentes somente quando a sessão TCP do modem é fisicamente encerrada."""
         for q in self._pending_epochs.values():
             q.clear()
 

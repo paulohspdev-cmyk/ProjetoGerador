@@ -136,10 +136,9 @@ class RapidClient:
                 elapsed = (time.perf_counter() - started) * 1000.0
                 self.stats.client_timeouts += 1
                 self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
+                if self._bus is not None and req_epoch is not None:
+                    self._bus.mark_request_expired(unit, req_epoch)
                 await self._close()
-                # IMPORTANTE: NÃO cancela req_epoch da fila em timeout, pois o pedido A pode ainda
-                # estar em trânsito e ser servido depois; se a resposta de A chegar no envelope de B,
-                # B (expected_epoch != req_epoch de A) detectará STALE/DELAYED EPOCH VIOLATION!
                 return "timeout", elapsed, b""
             except (ConnectionError, OSError, asyncio.IncompleteReadError, ValueError):
                 elapsed = (time.perf_counter() - started) * 1000.0
@@ -159,11 +158,12 @@ class RapidClient:
                     self.stats.violation_samples.append(msg)
                 return "integrity_violation", elapsed, resp_pdu
 
-            # Se a bridge devolveu exceção 0x0B localmente (ex.: backoff ou modem desconectado)
-            # e o pedido nunca alcançou a controladora, remove req_epoch da fila.
+            # Q01 R9: Exceção 0x0B (gateway timeout) NÃO comprova que o pedido A deixou de poder
+            # chegar à controladora; portanto NUNCA remove req_epoch da fila — apenas marca como
+            # expirada para que qualquer entrega tardia de A seja acusada sem consumir a época de B.
             is_exception = bool(resp_pdu) and resp_pdu[0] == (fc | 0x80)
             if is_exception and self._bus is not None and req_epoch is not None:
-                self._bus.cancel_unforwarded_request(unit, req_epoch)
+                self._bus.mark_request_expired(unit, req_epoch)
 
             expected_epoch: int | None = req_epoch
             if expected_epoch is None and self._epoch_provider is not None:

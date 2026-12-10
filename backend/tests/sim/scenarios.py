@@ -598,8 +598,9 @@ async def run_fault_injection_suite() -> dict:
         await tcp_modem.drop_fin(pause_s=0.15)
         await rtu_modem.drop_rst(pause_s=0.15)
         t_drop = time.monotonic()
-        # Aguarda reconexão dos modems
+        # Aguarda reconexão dos modems e conclusão de accept_remote na bridge
         await asyncio.gather(tcp_modem.wait_connected(5.0), rtu_modem.wait_connected(5.0))
+        await asyncio.sleep(0.08)
         t_reconn = time.monotonic()
         # Mede tempo até 1ª leitura OK após reconexão (máx 6 s)
         tcp_rec_s: float | None = None

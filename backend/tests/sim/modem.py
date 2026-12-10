@@ -100,6 +100,7 @@ class ReverseTcpModem:
         self._writer = None
         self._reader = None
         self._connected_event.clear()
+        self.bus.clear_pending_requests()
         if writer is None:
             return
         try:
@@ -236,6 +237,7 @@ class ReverseTcpModem:
 
             self._reader = reader
             self._writer = writer
+            self.bus.clear_pending_requests()
             self.stats.connect_successes += 1
             self.stats.last_connected_at = time.monotonic()
             self._connected_event.set()
