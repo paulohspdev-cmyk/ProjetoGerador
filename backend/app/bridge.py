@@ -54,7 +54,8 @@ drain_stats = {"timeouts": 0}
 # H06 (Q01 rev.29): fila máxima por porta; o pedido além do limite não entra na fila.
 QUEUE_LIMIT = _env_int("RC_BRIDGE_QUEUE_LIMIT", 8, 1, 8)
 # RCG-07 Setor 4 (3) / I2: cliente Rapid local ocioso além deste prazo é desconectado.
-LOCAL_IDLE_TIMEOUT = float(_env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 300, 10, 3600))
+# H07 (Q01 rev.32): o Rapid consulta a cada 0,2-5 s; 30 s ocioso é seguro e é o máximo.
+LOCAL_IDLE_TIMEOUT = float(_env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 30, 5, 30))
 ATTEMPT_WINDOW_SECONDS = 60.0
 
 

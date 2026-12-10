@@ -22,10 +22,10 @@ tmp = tempfile.TemporaryDirectory(prefix="rc-admission-")
 os.environ["RC_DATA_DIR"] = tmp.name
 os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "adm.db")
 os.environ["RC_BRIDGE_ADMISSION_MAX_PEERS"] = "3"
-os.environ["RC_BRIDGE_LOCAL_IDLE_TIMEOUT"] = "10"
 # Ambiente próprio (independe de quem encadeia o teste).
 os.environ["RC_RAPID_REQUIRE_ALLOWLIST"] = "0"
 os.environ["RC_RAPID_CONNECT_RATE_LIMIT"] = "100"
+os.environ.pop("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", None)
 for _name in [k for k in os.environ if k.startswith("RC_RAPID_REMOTE_ALLOWED_CIDRS")]:
     os.environ.pop(_name)
 
@@ -110,7 +110,42 @@ async def main():
         assert list(port_obj._attempts) == ["10.2.0.1"], len(port_obj._attempts)
     print("_attempts: 500 origens expiradas após a janela de 60 s (admissão e ponte): OK")
 
-    # 6) Cliente Rapid local ocioso desconectado no prazo.
+    # 5b) Q01 rev.32: SEM tráfego novo, a manutenção periódica (cada passada da reconciliação)
+    #     expira o estado de todas as portas (ponte e admissão), inclusive se a passada falhar.
+    adm2, ponte2 = rt.ModemAdmissionPort(16005), rt.HardenedBridgePort(16006)
+    rt.admission_ports[16005] = adm2
+    bridge.bridges[16006] = ponte2
+    old_mono = rt.time.monotonic() - 120
+    for port_obj in (adm2, ponte2):
+        for i in range(200):
+            port_obj._attempts[f"10.3.0.{i}"] = deque([old_mono])
+    calls = []
+
+    async def fake_reconcile():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("passada ruim")
+        raise asyncio.CancelledError()
+
+    real_reconcile, real_interval = rt.reconcile_once, bridge.RECONCILE_SECONDS
+    rt.reconcile_once, bridge.RECONCILE_SECONDS = fake_reconcile, 0.05
+    try:
+        await rt.reconcile_reverse_tcp()
+    except asyncio.CancelledError:
+        pass
+    rt.reconcile_once, bridge.RECONCILE_SECONDS = real_reconcile, real_interval
+    assert not adm2._attempts and not ponte2._attempts, (len(adm2._attempts), len(ponte2._attempts))
+    rt.admission_ports.pop(16005)
+    bridge.bridges.pop(16006)
+    print("Sem tráfego (e com a passada falhando): manutenção periódica expirou 200 origens em "
+          "cada porta (admissão e ponte): OK")
+
+    # 6) Cliente Rapid local ocioso desconectado no prazo. H07: padrão e máximo 30 s.
+    assert bridge.LOCAL_IDLE_TIMEOUT == 30.0, bridge.LOCAL_IDLE_TIMEOUT
+    for raw, expected in (("300", 30), ("3600", 30), ("1", 5), ("20", 20), ("lixo", 30)):
+        os.environ["RC_BRIDGE_LOCAL_IDLE_TIMEOUT"] = raw
+        assert bridge._env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 30, 5, 30) == expected, raw
+    os.environ.pop("RC_BRIDGE_LOCAL_IDLE_TIMEOUT")
     bridge.LOCAL_IDLE_TIMEOUT = 0.3
     local_port = rt.HardenedBridgePort(16004)
     server = await asyncio.start_server(local_port.accept_local, "127.0.0.1", 0)

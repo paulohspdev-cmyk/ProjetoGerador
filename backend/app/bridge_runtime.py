@@ -1627,12 +1627,29 @@ async def _stop_isolated(item, label: str) -> None:
         bridge.log(f"{label}: falha ao encerrar; seguindo: {type(exc).__name__}: {exc}")
 
 
+def prune_all_attempts(now: float | None = None) -> int:
+    """Manutenção periódica (Q01 rev.32): expira _attempts de todas as portas, com ou sem tráfego."""
+    now = time.monotonic() if now is None else now
+    removed = 0
+    for item in list(bridge.bridges.values()) + list(admission_ports.values()):
+        attempts = getattr(item, "_attempts", None)
+        if attempts is None:
+            continue
+        removed += bridge.prune_attempts(attempts, now)
+        item._attempts_pruned_at = now
+    return removed
+
+
 async def reconcile_reverse_tcp():
     while True:
         try:
             await reconcile_once()
         except Exception as exc:  # RCG-06 A06: uma passada ruim não derruba a bridge
             bridge.log(f"reconciliação falhou; nova tentativa no próximo ciclo: {type(exc).__name__}: {exc}")
+        try:
+            prune_all_attempts()  # manutenção a cada passada, independente de tráfego
+        except Exception as exc:
+            bridge.log(f"poda de tentativas falhou: {type(exc).__name__}: {exc}")
         await asyncio.sleep(bridge.RECONCILE_SECONDS)
 
 
