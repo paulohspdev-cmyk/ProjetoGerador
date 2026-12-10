@@ -139,6 +139,41 @@ with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-") as tmp:
         bad = run("--repo", tmp, "--old", "deadbeef", "--new", new, "--changed-from-stdin", stdin="x\n")
         assert bad.returncode == 2, bad
 
+# 3b. Q01 revisao 02: imports feitos por app/__init__.py (reexportacao) e por
+# __init__ de subpacotes entram no grafo; relativo em subpacote resolve no subpacote.
+with tempfile.TemporaryDirectory(prefix="rc-bridge-deps-init-") as tmp:
+    base = Path(tmp)
+
+    def put(path: str, text: str) -> None:
+        target = base / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    put("infrastructure/systemd/rc-geradores-bridge.service", "[Service]\nExecStart=/x/python -m app.entry\n")
+    put("backend/app/__init__.py", "from .helper import VALUE\n")
+    put("backend/app/entry.py", "from app import VALUE\nfrom .sub.mod import X\n")
+    put("backend/app/helper.py", "from . import deep\nVALUE = 1\n")
+    put("backend/app/deep.py", "D = 1\n")
+    put("backend/app/sub/__init__.py", "from . import subinit_dep\n")
+    put("backend/app/sub/subinit_dep.py", "S = 1\n")
+    put("backend/app/sub/mod.py", "from . import sibling\nfrom .. import outside\nX = 1\n")
+    put("backend/app/sub/sibling.py", "Y = 1\n")
+    put("backend/app/outside.py", "Z = 1\n")
+    put("backend/app/sub/unused.py", "U = 1\n")
+    put("backend/app/sibling.py", "# mesmo nome no pacote raiz: nao e dependencia\n")
+    graph = listed("--root", tmp)
+    for needed in ("__init__.py", "helper.py", "deep.py", "sub/__init__.py", "sub/subinit_dep.py",
+                   "sub/mod.py", "sub/sibling.py", "outside.py"):
+        assert f"backend/app/{needed}" in graph, f"{needed} fora do grafo (import via __init__/subpacote)"
+    assert "backend/app/sub/unused.py" not in graph and "backend/app/sibling.py" not in graph, graph
+    rc, hits = decide(["backend/app/helper.py"], "--root", tmp)
+    assert rc == 0 and hits == ["backend/app/helper.py"], "reexportacao em app/__init__.py preservou a bridge"
+    rc, _ = decide(["backend/app/deep.py"], "--root", tmp)
+    assert rc == 0, "import transitivo do __init__ preservou a bridge"
+    (base / "backend/app/helper.py").unlink()
+    gone = run("--root", tmp, "--changed-from-stdin", stdin="backend/app/helper.py\n")
+    assert gone.returncode == 2 and "obrigatoria ausente" in gone.stderr, gone
+
 # 4. O deploy usa o analisador e nao a regex fixa; erro = restart (falha segura).
 deploy = DEPLOY.read_text(encoding="utf-8")
 assert "bridge_restart_deps.py" in deploy

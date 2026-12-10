@@ -83,47 +83,64 @@ def entry_module(tree: Tree) -> str:
             if "-m" in argv:
                 module = argv[argv.index("-m") + 1]
                 if module.startswith("app."):
-                    return module.split(".", 2)[1]
+                    return module[len("app."):]
             raise RuntimeError(f"ExecStart sem 'python -m app.<modulo>': {line}")
     raise RuntimeError("unit da bridge sem ExecStart")
 
 
-def module_file(tree: Tree, name: str) -> str | None:
-    for candidate in (f"{APP_DIR}/{name}.py", f"{APP_DIR}/{name}/__init__.py"):
-        if tree.read(candidate) is not None:
-            return candidate
+# Modulos sao nomes pontuados relativos ao pacote `app`: "" e o proprio pacote
+# (app/__init__.py), "bridge" e app.bridge, "sub.mod" e app.sub.mod.
+
+
+def module_file(tree: Tree, name: str) -> tuple[str, bool] | None:
+    """Arquivo do modulo e se ele e pacote (__init__.py)."""
+    base = f"{APP_DIR}/{name.replace('.', '/')}" if name else APP_DIR
+    if name and tree.read(f"{base}.py") is not None:
+        return f"{base}.py", False
+    if tree.read(f"{base}/__init__.py") is not None:
+        return f"{base}/__init__.py", True
     return None
 
 
-def imported_modules(source: str, path: str) -> tuple[set[str], set[str]]:
-    """Retorna (modulos obrigatorios, nomes que podem ser modulo ou simbolo do pacote).
+def join(*parts: str) -> str:
+    return ".".join(part for part in parts if part)
 
-    `from .x import y`, `from app.x import y` e `import app.x` exigem o modulo x.
-    `from . import n` / `from app import n` aceitam n como submodulo OU como nome
-    definido em app/__init__.py; qualquer outra coisa e dependencia ausente.
-    """
-    required: set[str] = set()
-    package_names: set[str] = set()
+
+def ancestors(name: str) -> list[str]:
+    """Pacotes que o Python importa antes de `name`: "", "a", "a.b" para "a.b.c"."""
+    parts = name.split(".") if name else []
+    return [".".join(parts[:i]) for i in range(len(parts))]
+
+
+def imports_of(source: str, path: str, module: str, is_package: bool) -> list[tuple[str, str | None]]:
+    """Lista (alvo, nome): alvo e um modulo obrigatorio; nome, quando presente, e
+    `from alvo import nome`, que pode ser submodulo alvo.nome ou simbolo do pacote."""
+    package = module if is_package else module.rpartition(".")[0]
+    found: list[tuple[str, str | None]] = []
     for node in ast.walk(ast.parse(source, filename=path)):
         if isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if node.level == 1 or (node.level == 0 and (module == "app" or module.startswith("app."))):
-                rel = module[len("app"):].lstrip(".") if node.level == 0 else module
-                if rel:
-                    required.add(rel.split(".")[0])
-                else:
-                    package_names.update(alias.name.split(".")[0] for alias in node.names)
-            elif node.level > 1:
-                raise RuntimeError(f"import relativo acima do pacote app em {path}")
+            mod = node.module or ""
+            if node.level == 0:
+                if mod != "app" and not mod.startswith("app."):
+                    continue
+                target = mod[len("app"):].lstrip(".")
+            else:
+                parts = package.split(".") if package else []
+                if node.level - 1 > len(parts):
+                    raise RuntimeError(f"import relativo acima do pacote app em {path}")
+                target = join(".".join(parts[: len(parts) - (node.level - 1)]), mod)
+            found.append((target, None))
+            found.extend((target, alias.name) for alias in node.names if alias.name != "*")
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("app."):
-                    required.add(alias.name.split(".")[1])
-    return required, package_names
+                if alias.name == "app" or alias.name.startswith("app."):
+                    found.append((alias.name[len("app"):].lstrip("."), None))
+    return found
 
 
-def package_defines(tree: "Tree", name: str) -> bool:
-    source = tree.read(f"{APP_DIR}/__init__.py")
+def package_defines(tree: Tree, package: str, name: str) -> bool:
+    located = module_file(tree, package)
+    source = tree.read(located[0]) if located else None
     if not source:
         return False
     for node in ast.parse(source).body:
@@ -144,30 +161,36 @@ def package_defines(tree: "Tree", name: str) -> bool:
 def dependency_files(tree: Tree) -> tuple[set[str], set[str]]:
     """Retorna (arquivos exatos, prefixos de diretorio) que exigem restart.
 
-    Dependencia obrigatoria ausente na revisao e erro (o deploy reinicia por
-    falha segura), nunca um arquivo a menos no conjunto.
+    Percorre o ExecStart, cada pacote ancestral (os __init__.py e os imports DELES)
+    e todos os imports internos. Dependencia obrigatoria ausente e erro (o deploy
+    reinicia por falha segura), nunca um arquivo a menos no conjunto.
     """
-    files: set[str] = {f"{APP_DIR}/__init__.py"} if tree.read(f"{APP_DIR}/__init__.py") is not None else set()
+    files: set[str] = set()
     prefixes: set[str] = set()
-    entry = entry_module(tree)
-    pending: list[tuple[str, bool, str]] = [(entry, True, UNIT_PATH)]
+    pending: list[tuple[str, str]] = [(entry_module(tree), UNIT_PATH)]
     seen: set[str] = set()
     while pending:
-        name, required, origin = pending.pop()
+        name, origin = pending.pop()
         if name in seen:
             continue
-        path = module_file(tree, name)
-        if path is None:
-            if required:
-                raise RuntimeError(f"dependencia obrigatoria ausente: app.{name} (importada por {origin})")
-            if not package_defines(tree, name):
-                raise RuntimeError(f"'{name}' importado de app por {origin} nao e modulo nem nome do pacote")
-            continue  # simbolo definido em app/__init__.py (ja esta no conjunto)
+        located = module_file(tree, name)
+        if located is None:
+            raise RuntimeError(f"dependencia obrigatoria ausente: {join('app', name)} (importada por {origin})")
         seen.add(name)
+        path, is_package = located
         files.add(path)
-        required_mods, package_names = imported_modules(tree.read(path) or "", path)
-        pending.extend((mod, True, path) for mod in required_mods)
-        pending.extend((mod, False, path) for mod in package_names)
+        pending.extend((pkg, path) for pkg in ancestors(name))
+        for target, symbol in imports_of(tree.read(path) or "", path, name, is_package):
+            if symbol is None:
+                pending.append((target, path))
+                continue
+            sub = join(target, symbol)
+            target_file = module_file(tree, target)
+            if module_file(tree, sub) is not None:
+                pending.append((sub, path))
+            elif target_file is not None and target_file[1] and not package_defines(tree, target, symbol):
+                raise RuntimeError(f"'{symbol}' importado de {join('app', target)} por {path} nao e modulo nem nome do pacote")
+            # alvo modulo comum: o simbolo e atributo dele (o modulo ja esta na fila)
         for dep in DATA_DEPS.get(name, ()):
             (prefixes if dep.endswith("/") else files).add(dep)
     for item in RUNTIME_FILES:
