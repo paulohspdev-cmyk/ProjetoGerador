@@ -244,7 +244,19 @@ def _ops_payload(user: dict) -> dict:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "rc-geradores-api", "version": app.version, "bootstrapRequired": db.count_users() == 0}
+    alarms_worker = industrial_routes.alarms_worker_status()
+    return {
+        "ok": True,
+        "service": "rc-geradores-api",
+        "version": app.version,
+        "bootstrapRequired": db.count_users() == 0,
+        # FAB-0071: o processo responde, mas alarmes observados podem estar sem atualização.
+        "degraded": ["alarms_worker"] if alarms_worker["degraded"] else [],
+        "alarmsWorker": {
+            "mode": alarms_worker["mode"],
+            "heartbeatAgeSeconds": alarms_worker["heartbeatAgeSeconds"],
+        },
+    }
 
 
 @app.get("/api/system/health")

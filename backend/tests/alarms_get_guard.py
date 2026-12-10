@@ -52,21 +52,33 @@ def fake_overlay(generators):
     return [{"id": gid, "telemetryPending": gid in calls["pending"]} for gid in ("g1", "g2")]
 
 
-def fenced_store(generators, *, preserve_generator_ids=(), commit_guard=None):
-    """Store com o contrato do PR de banco: guard checado no fim da transação."""
+sqlite_write_lock = threading.Lock()  # o lock de escrita do SQLite (BEGIN IMMEDIATE..COMMIT)
+fence = {"generation": 0}
+
+
+def fake_claim():
+    """Mesmo contrato do #300: invalidação é escrita, serializada com a transação."""
+    with sqlite_write_lock:
+        fence["generation"] += 1
+        return fence["generation"]
+
+
+def fenced_store(generators, *, preserve_generator_ids=(), writer_generation=None):
+    """Mesmo contrato do #300: UPDATE condicional da geração dentro da transação."""
     name = threading.current_thread().name
-    store_calls.append((name, [g["id"] for g in generators], list(preserve_generator_ids)))
-    if calls["store"] == "hold":
-        store_release.wait(60)  # gravação já admitida, transação aberta
-    if commit_guard is not None and not commit_guard():
-        rejected.append(name)
-        raise AlarmCommitRejected("token mudou")
-    commits.append((name, time.monotonic()))
+    with sqlite_write_lock:
+        if writer_generation is not None and writer_generation != fence["generation"]:
+            rejected.append(name)
+            raise AlarmCommitRejected("geração antiga")
+        store_calls.append((name, [g["id"] for g in generators], list(preserve_generator_ids)))
+        if calls["store"] == "hold":
+            store_release.wait(60)  # gravação já admitida, transação aberta
+        commits.append((name, time.monotonic()))
     return 0
 
 
 def plain_store(generators):
-    """Store antigo (sem preserve/commit_guard): modo seguro."""
+    """Store antigo (sem preserve/barreira de geração): modo seguro."""
     store_calls.append((threading.current_thread().name, [g["id"] for g in generators], None))
     commits.append((threading.current_thread().name, time.monotonic()))
     return 0
@@ -86,6 +98,7 @@ def alive_workers():
 industrial_routes.overlay_generators = fake_overlay
 industrial_routes.db.list_generators = lambda: []
 industrial_store.refresh_observed_alarms = fenced_store
+industrial_store.claim_alarm_writer = fake_claim
 industrial_store.list_alarms = lambda active_only=True: []
 user = {"email": "test@local", "role": "administrador", "name": "test"}
 status = industrial_routes.alarms_worker_status
@@ -197,39 +210,53 @@ print(f"Alarmes: worker travado trocado; maior intervalo sem gravar {gap:.2f}s <
       f"{industrial_routes.ALARMS_DEADLINE_SECONDS:.0f}s (escala de 30 s); o antigo destravou e "
       "teve a gravação recusada: OK")
 
-# 7) Travamentos repetidos: threads abandonadas limitadas (máx. 3 + o worker atual).
+# 7) Teto de threads abandonadas atingido: MODO SEGURO explícito (log, sem novo worker,
+#    health degradado); quando as abandonadas terminam, volta ao normal e grava.
 release.clear()
 calls["mode"] = "hang"
-assert wait_for(lambda: status()["abandonedAlive"] >= industrial_routes.ALARMS_MAX_ABANDONED, 20), status()
-time.sleep(3.0)
-assert len(alive_workers()) <= industrial_routes.ALARMS_MAX_ABANDONED + 1, len(alive_workers())
+assert wait_for(lambda: status()["mode"] == "seguro", 25), status()
+assert status()["abandonedAlive"] == industrial_routes.ALARMS_MAX_ABANDONED
+time.sleep(2.0)
+assert len(alive_workers()) == industrial_routes.ALARMS_MAX_ABANDONED + 1, len(alive_workers())
+assert wait_for(lambda: status()["degraded"], 5), status()
+from app import db as app_db, main as app_main  # noqa: E402
+app_db.init_db()
+health = app_main.health()
+assert health["ok"] is True and health["degraded"] == ["alarms_worker"], health
+assert health["alarmsWorker"]["mode"] == "seguro"
 calls["mode"] = "fast"
 release.set()
+assert wait_for(lambda: status()["mode"] == "normal" and not status()["degraded"], 10), status()
 assert wait_for(lambda: len(alive_workers()) == 1, 10), alive_workers()
 n0 = len(commits)
 assert wait_for(lambda: len(commits) > n0, 6)
-print(f"Alarmes: travamentos repetidos com no máx. {industrial_routes.ALARMS_MAX_ABANDONED} threads "
-      "abandonadas; volta a 1 worker e grava: OK")
+assert app_main.health()["degraded"] == []
+print(f"Alarmes: teto de {industrial_routes.ALARMS_MAX_ABANDONED} threads abandonadas -> modo seguro "
+      "(sem novo worker, /api/health degraded=['alarms_worker']); recupera e grava ao destravar: OK")
 
-# 8) Shutdown com gravação JÁ ADMITIDA (transação aberta): o guard recusa no fim.
+# 8) Shutdown com gravação JÁ ADMITIDA (transação aberta): a invalidação espera o COMMIT
+#    (lock de escrita) e, depois que stop retorna, nenhuma gravação confirma.
 calls["store"] = "hold"
 store_release.clear()
-assert wait_for(lambda: calls["store"] == "hold" and len(store_calls) and store_calls[-1][0] in
-                {t.name for t in alive_workers()} and status()["running"], 5)
-time.sleep(0.2)
-holder = store_calls[-1][0]
-r0 = len(rejected)
-holder_commits = sum(1 for c in commits if c[0] == holder)
-industrial_routes.stop_alarms_worker()
+assert wait_for(lambda: calls["store"] == "hold" and sqlite_write_lock.locked(), 5)
+stopped = {}
+stopper = threading.Thread(target=lambda: (industrial_routes.stop_alarms_worker(), stopped.setdefault("at", time.monotonic())))
+stopper.start()
+time.sleep(0.5)
+assert "at" not in stopped, "invalidação passou por cima da transação aberta"
 calls["store"] = "fast"
 store_release.set()
-assert wait_for(lambda: len(rejected) > r0 and rejected[-1] == holder, 5), (rejected, holder)
-assert sum(1 for c in commits if c[0] == holder) == holder_commits, "gravação admitida confirmou após o shutdown"
-print("Alarmes: shutdown durante gravação admitida -> commit_guard recusa: OK")
+stopper.join(10)
+held_commit = commits[-1][1]
+assert held_commit <= stopped["at"], "commit admitido terminou depois da invalidação"
+time.sleep(1.5)
+assert all(c[1] <= stopped["at"] for c in commits), "gravação confirmada após o shutdown"
+print("Alarmes: shutdown durante gravação admitida espera o COMMIT; depois dele nada confirma: OK")
 
-# 9) Store antigo (sem commit_guard): modo seguro — pendente pula o ciclo e worker travado
+# 9) Store antigo (sem barreira de geração): modo seguro — pendente pula o ciclo e worker travado
 #    não é substituído (evita gravação concorrente).
 industrial_store.refresh_observed_alarms = plain_store
+del industrial_store.claim_alarm_writer
 assert not industrial_routes._store_supports_fence()
 industrial_routes.start_alarms_worker()
 calls["pending"] = {"g1"}
@@ -242,10 +269,11 @@ assert wait_for(lambda: status()["running"], 3)
 r0 = status()["restarts"]
 time.sleep(3.5)  # > prazo em escala
 assert status()["restarts"] == r0 and len(alive_workers()) == 1
+assert status()["mode"] == "seguro" and status()["degraded"]
 calls["mode"] = "fast"
 release.set()
 industrial_routes.stop_alarms_worker()
-print("Alarmes: store sem commit_guard = modo seguro (pula pendente, não substitui travado): OK")
+print("Alarmes: store sem barreira de geração = modo seguro (pula pendente, não substitui travado): OK")
 
 # faulthandler em SIGUSR1 (POSIX): lifespan registra; o sinal despeja as pilhas no stderr.
 if hasattr(signal, "SIGUSR1"):
