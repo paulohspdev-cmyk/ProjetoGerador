@@ -190,6 +190,21 @@ def _number(value: str):
     return int(number) if number.is_integer() else number
 
 
+def _ibcom_base_url(host: str) -> str:
+    """Base http://host[:porta]/ do IB-COM. Só HTTP puro é suportado (o webserver do IB-COM
+    não usa TLS); "https://" ou outro esquema é recusado explicitamente, nunca rebaixado."""
+    value = host.strip()
+    if "://" in value:
+        scheme, _, rest = value.partition("://")
+        if scheme.lower() != "http":
+            raise ValueError(f"IB-COM com esquema {scheme.lower()!r} não suportado (somente http)")
+        value = rest
+    value = value.strip("/")
+    if not value or "/" in value or "@" in value:
+        raise ValueError("host IB-COM inválido")
+    return f"http://{value}/"
+
+
 def _remaining(deadline: float, path: str) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -254,7 +269,7 @@ def _read_page(response, path: str) -> str:
 class _Session:
     def __init__(self, generator: dict):
         self.generator_id = str(generator["id"])
-        self.base = f"http://{str(generator['host']).strip()}/"
+        self.base = _ibcom_base_url(str(generator["host"]))
         self.code = _access_code(self.generator_id) or ""
         self.jar = http.cookiejar.CookieJar()
         self.lock = _host_lock(str(generator["host"]).strip())
@@ -269,45 +284,42 @@ class _Session:
         deadline = time.monotonic() + _PAGE_DEADLINE
         url = self.base + path
         method = "POST" if data is not None else "GET"
-        for _hop in range(4):
-            request = urllib.request.Request(
-                url,
-                data=data,
-                method=method,
-                headers={"Connection": "close", "User-Agent": "RC-Geradores/IBCOM-readonly"},
-            )
-            self.jar.add_cookie_header(request)
-            parts = urllib.parse.urlsplit(url)
-            conn = http.client.HTTPConnection(
-                parts.hostname, parts.port or 80, timeout=_remaining(deadline, path)
-            )
-            raw_sock = None
-            try:
-                conn.connect()
-                raw_sock = conn.sock
-                conn.sock = _DeadlineSocket(raw_sock, deadline, path)
-                target = parts.path or "/"
-                if parts.query:
-                    target += "?" + parts.query
-                headers = {k: v for k, v in request.header_items()}
-                if data is not None:
-                    headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
-                conn.request(method, target, body=data, headers=headers)
-                response = conn.getresponse()
-                self.jar.extract_cookies(response, request)
-                if response.status in {301, 302, 303, 307, 308} and response.getheader("Location"):
-                    url = urllib.parse.urljoin(url, response.getheader("Location"))
-                    if response.status in {301, 302, 303}:
-                        method, data = "GET", None
-                    continue
-                if response.status >= 400:
-                    raise RuntimeError(f"IB-COM {path}: HTTP {response.status}")
-                return _read_page(response, path)
-            finally:
-                conn.close()
-                if raw_sock is not None:
-                    raw_sock.close()  # sempre: o IB-COM tem poucos slots de cliente
-        raise RuntimeError(f"IB-COM {path}: redirecionamentos demais")
+        request = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={"Connection": "close", "User-Agent": "RC-Geradores/IBCOM-readonly"},
+        )
+        self.jar.add_cookie_header(request)
+        parts = urllib.parse.urlsplit(url)
+        conn = http.client.HTTPConnection(
+            parts.hostname, parts.port or 80, timeout=_remaining(deadline, path)
+        )
+        raw_sock = None
+        try:
+            conn.connect()
+            raw_sock = conn.sock
+            conn.sock = _DeadlineSocket(raw_sock, deadline, path)
+            target = parts.path or "/"
+            if parts.query:
+                target += "?" + parts.query
+            headers = {k: v for k, v in request.header_items()}
+            if data is not None:
+                headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+            conn.request(method, target, body=data, headers=headers)
+            response = conn.getresponse()
+            self.jar.extract_cookies(response, request)
+            if 300 <= response.status < 400:
+                # Redirecionamento NUNCA é seguido: um 307/308 reenviaria o POST de login
+                # (hash do AccessCode) para outro host/esquema.
+                raise RuntimeError(f"IB-COM {path}: redirecionamento HTTP {response.status} recusado")
+            if response.status >= 400:
+                raise RuntimeError(f"IB-COM {path}: HTTP {response.status}")
+            return _read_page(response, path)
+        finally:
+            conn.close()
+            if raw_sock is not None:
+                raw_sock.close()  # sempre: o IB-COM tem poucos slots de cliente
 
     @staticmethod
     def _needs_login(page: str) -> bool:

@@ -130,6 +130,10 @@ def serve(conn):
                 time.sleep(0.15)
             conn.sendall(b"\r\n" + body_for("values"))
             return
+        if kind in {"redirect307", "redirect302"}:
+            code = b"307 Temporary Redirect" if kind == "redirect307" else b"302 Found"
+            conn.sendall(b"HTTP/1.0 " + code + b"\r\nLocation: http://127.0.0.1:%d/STEAL.HTM\r\n\r\n" % other_port)
+            return
         if kind == "eof":  # cabeçalhos e corpo vazio, fecha
             conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
             return
@@ -165,6 +169,23 @@ def serve(conn):
         conn.close()
         with lock:
             active["now"] -= 1
+
+
+other = socket.socket()  # "outro host": não pode receber nada
+other.bind(("127.0.0.1", 0))
+other.listen(8)
+other_port = other.getsockname()[1]
+other_hits = {"n": 0}
+
+
+def accept_other():
+    while True:
+        conn, _ = other.accept()
+        other_hits["n"] += 1
+        conn.close()
+
+
+threading.Thread(target=accept_other, daemon=True).start()
 
 
 def accept():
@@ -245,6 +266,38 @@ assert entry["refreshing"] is False and "ocupado" in entry["error"]
 assert active["accepted"] > 0
 print(f"IB-COM 'Too many other clients' (página real): ocupado, sem contar falha, nova tentativa "
       f"em {entry['retry_after']:.0f}s: OK")
+
+# 5b) Redirecionamento NUNCA é seguido (POST de login com hash não vai a outro host) e o
+#     esquema é explícito: só http; https/outros são recusados, nunca rebaixados.
+for kind, args in (("redirect307", ("VALUES5.HTM", b"q=&pA=HASH")), ("redirect302", ("values5.htm",))):
+    mode["value"] = kind
+    try:
+        session._open(*args)
+        raise AssertionError(f"{kind} deveria ser recusado")
+    except RuntimeError as exc:
+        assert "redirecionamento" in str(exc), exc
+time.sleep(0.3)
+assert other_hits["n"] == 0, "o app seguiu o redirecionamento para outro host"
+assert ibcom_web._ibcom_base_url("10.60.5.156") == "http://10.60.5.156/"
+assert ibcom_web._ibcom_base_url(" http://10.60.5.156:8080 ") == "http://10.60.5.156:8080/"
+for bad in ("https://10.60.5.156", "HTTPS://h", "ftp://h", "h/evil", "user@h", ""):
+    try:
+        ibcom_web._ibcom_base_url(bad)
+        raise AssertionError(f"host {bad!r} deveria ser recusado")
+    except ValueError:
+        pass
+https_gen = {**generators[0], "id": "G1", "host": "https://127.0.0.1:%d" % port}
+accepted_before = active["accepted"]
+ibcom_web._cache.clear()
+ibcom_web._sessions.clear()
+ibcom_web._refresh(https_gen)
+entry = ibcom_web._cache["G1"]
+assert "não suportado" in entry["error"] and entry["refreshing"] is False, entry
+assert active["accepted"] == accepted_before, "https não pode virar conexão http"
+ibcom_web._cache.clear()
+ibcom_web._sessions.clear()
+print("IB-COM: 307 (POST de login) e 302 recusados sem contatar o outro host; só http, https "
+      "recusado explicitamente sem conexão: OK")
 
 # 6) CPU ociosa sem tráfego: IB-COM com página truncada e com hang.
 ibcom_web._cache.clear()
