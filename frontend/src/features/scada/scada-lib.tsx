@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Cable, FlaskConical, Info, Layers, Library, Package, Settings, Tags } from "lucide-react";
 
+import { isGeneratorConnected } from "@/data/generators";
+import { useGenerators } from "@/features/generators/GeneratorsProvider";
 import { useTheme } from "@/layout/ThemeProvider";
 import { channelAccessLabel, lifecycleLabel, metricLabel } from "./system-labels";
 import {
@@ -225,11 +227,14 @@ export function DiagnosticsTable({ data }: { data: SystemDiagnostics }) {
 }
 
 export function RapidScadaScreen() {
+  const { generators } = useGenerators();
   const { data, error, loading } = useRemote<SystemDiagnostics | null>(
     () => rcApi.system.diagnostics(),
     null,
   );
   const services = data?.services.filter((s) => s.id.toLowerCase().includes("scada")) ?? [];
+  const connected = generators.filter((g) => isGeneratorConnected(g)).length;
+  const offline = Math.max(0, generators.length - connected);
   return (
     <ScreenBody>
       <Stats
@@ -246,8 +251,20 @@ export function RapidScadaScreen() {
           },
           {
             icon: Settings,
-            label: "Comunicação",
+            label: "Config. Comm",
             value: data?.rapid.commConfigExists ? "OK" : "N/D",
+          },
+          {
+            icon: Cable,
+            label: "Campo online",
+            value: generators.length ? `${connected}/${generators.length}` : "N/D",
+            sub: offline > 0 ? `${offline} sem comunicar` : undefined,
+            tone:
+              generators.length > 0 && offline === 0
+                ? "text-online"
+                : offline > 0
+                  ? "text-offline"
+                  : undefined,
           },
         ]}
       />
@@ -281,10 +298,13 @@ export function RapidScadaScreen() {
 }
 
 export function DiagnosticScreen() {
+  const { generators } = useGenerators();
   const { data, error, loading } = useRemote<SystemDiagnostics | null>(
     () => rcApi.system.diagnostics(),
     null,
   );
+  const connected = generators.filter((g) => isGeneratorConnected(g)).length;
+  const offline = Math.max(0, generators.length - connected);
   return (
     <ScreenBody>
       <Panel title="Diagnóstico real">
@@ -300,7 +320,13 @@ export function DiagnosticScreen() {
                 Disco: <b>{data.host.disk ? `${data.host.disk.usedPercent}%` : "N/D"}</b>
               </div>
               <div className="rounded-md border border-border p-2">
-                Geradores: <b>{data.generators.length}</b>
+                Geradores comunicando:{" "}
+                <b className={offline > 0 ? "text-offline" : "text-online"}>
+                  {generators.length ? `${connected}/${generators.length}` : data.generators.length}
+                </b>
+                {offline > 0 && (
+                  <span className="ml-1 text-offline">({offline} sem comunicar)</span>
+                )}
               </div>
             </div>
           </>
