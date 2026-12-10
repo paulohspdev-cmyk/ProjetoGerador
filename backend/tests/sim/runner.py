@@ -218,6 +218,92 @@ async def verify_dropped_a_after_0x0b_allows_b_and_c_clean() -> None:
         await server.wait_closed()
 
 
+async def verify_63999_wrap_never_reuses_unresolved_address() -> None:
+    """Regressão Q01 R11: depois de 63.999 avanços no alocador do mesmo Unit/FC,
+    o endereço 1000 de A (expirado por 0x0B sem resposta) NÃO pode ser reutilizado por B nem sobrescrito;
+    se só A chegar e voltar no envelope de B -> violação detectada (nunca ok silencioso).
+    Também comprova recusa explícita quando a janela inteira de 64.000 slots está não resolvida sem fronteira TCP.
+    """
+    import struct
+
+    bus = ModbusBusSimulator(15996, [1], framing="modbus_tcp", base_latency_ms=0.0)
+    saved_a: list[tuple[int, int, bytes]] = []
+    call_count = 0
+
+    async def buggy_bridge_wrap(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal call_count
+        try:
+            while not reader.at_eof():
+                header = await reader.readexactly(7)
+                tid, _proto, length, unit = struct.unpack(">HHHB", header)
+                pdu = await reader.readexactly(length - 1)
+                call_count += 1
+                if call_count == 1:
+                    # Pedido A (addr 1000): devolve 0x0B antes de chegar à controladora
+                    saved_a.append((tid, unit, pdu))
+                    writer.write(encode_mbap(tid, unit, bytes([0x83, 0x0B])))
+                    await writer.drain()
+                else:
+                    # Pedido B (após 63.999 avanços do alocador): entrega só A à controladora
+                    # e devolve resposta de A no envelope MBAP de B!
+                    a_tid, a_unit, a_pdu = saved_a[0]
+                    resp_a: list[bytes] = []
+
+                    def capture(frame: bytes) -> None:
+                        resp_a.append(frame[7:])
+
+                    await bus.handle_request(a_tid, a_unit, a_pdu, capture)
+                    writer.write(encode_mbap(tid, unit, resp_a[0]))
+                    await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(buggy_bridge_wrap, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = RapidClient("127.0.0.1", 15996, port, [1], request_timeout_s=2.0, bus=bus)
+    try:
+        # 1. A pega addr 1000 e recebe 0x0B (não resolvido)
+        st_a, _, _ = await client.read_once(1, 3, 1000, 4)
+        assert st_a == "exception:0x0b", st_a
+        assert 1000 in client._unresolved_wire_addrs[(1, 3)]
+
+        # 2. Avança o alocador 63.999 vezes (volta exatamente ao slot 0 -> addr 1000!)
+        client._wire_addr_cursor[(1, 3)] = (client._wire_addr_cursor[(1, 3)] + 63_999) % client._wire_window_size
+        assert client._wire_addr_cursor[(1, 3)] == 0, client._wire_addr_cursor[(1, 3)]
+
+        # 3. B deve PULAR 1000 (alocando 1001) e acusar violação quando resposta de A voltar no envelope de B!
+        st_b, _, _ = await client.read_once(1, 3, 1000, 4)
+        assert st_b == "integrity_violation", f"B com resposta de A apos wrap 64k deveria dar integrity_violation, obtido {st_b}"
+        assert client.stats.integrity_violations == 1, client.stats.integrity_violations
+
+        # 4. Segunda barreira: bind_wire_request recusa sobrescrever chave ainda não resolvida
+        try:
+            bus.bind_wire_request(1, 3, 1000, 4, 999999)
+            raise AssertionError("bind_wire_request deveria recusar sobrescrever endereço 1000 não resolvido")
+        except RuntimeError as exc:
+            assert "WIRE_KEY_STILL_UNRESOLVED" in str(exc)
+
+        # 5. Janela inteira (64.000 slots) não resolvida sem fronteira TCP -> recusa explícita
+        client._unresolved_wire_addrs[(1, 3)] = set(range(1000, 1000 + client._wire_window_size))
+        try:
+            client._alloc_wire_address(1, 3)
+            raise AssertionError("alocador deveria recusar reutilizar com janela 100% não resolvida")
+        except RuntimeError as exc:
+            assert "WIRE_ADDRESS_WINDOW_EXHAUSTED" in str(exc)
+
+        # 6. Após fronteira física comprovada da sessão TCP -> janela é liberada e volta a alocar limpo
+        bus.notify_tcp_session_boundary()
+        addr_after = client._alloc_wire_address(1, 3)
+        assert 1000 <= addr_after < 1000 + client._wire_window_size
+        assert client.stats.window_boundary_resets == 1
+    finally:
+        await client.stop()
+        server.close()
+        await server.wait_closed()
+
+
 async def _run(args: argparse.Namespace) -> tuple[int, dict]:
     if args.mode == "compare":
         if not args.baseline or not args.candidate:
@@ -281,11 +367,12 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         rc = 0 if result["thresholds_passed"] else 1
         return rc, result
 
-    # self-test: contrato 32-bit + Q01 R7 (timeout A/B) + Q01 R9 (0x0B A tardio/B) + Q01 R10 (A perdido, B/C ok)
+    # self-test: contrato 32-bit + Q01 R7 + Q01 R9 + Q01 R10 + Q01 R11 (wrap 63.999 + esgotamento + fronteira TCP)
     verify_oracle_epoch_contract()
     await verify_stale_a_in_b_envelope_detected()
     await verify_stale_a_after_0x0b_in_b_envelope_detected()
     await verify_dropped_a_after_0x0b_allows_b_and_c_clean()
+    await verify_63999_wrap_never_reuses_unresolved_address()
 
     # 1. Fixture Q01 R3: 500g, 475 req/s para alvo 500/s, sem fd_limit, sem admissão -> DEVE REPROVAR
     p_q01, f_q01, m_q01, st_q01 = evaluate_scale_thresholds(

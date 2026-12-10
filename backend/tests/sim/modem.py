@@ -236,6 +236,8 @@ class ReverseTcpModem:
 
             self._reader = reader
             self._writer = writer
+            # Fronteira física comprovada: nova sessão TCP do modem libera endereços expirados da sessão morta
+            self.bus.notify_tcp_session_boundary()
             self.stats.connect_successes += 1
             self.stats.last_connected_at = time.monotonic()
             self._connected_event.set()

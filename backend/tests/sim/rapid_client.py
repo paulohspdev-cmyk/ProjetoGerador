@@ -27,6 +27,7 @@ class RapidPortStats:
     client_timeouts: int = 0
     connection_errors: int = 0
     integrity_violations: int = 0
+    window_boundary_resets: int = 0
     violation_samples: list[str] = field(default_factory=list)
     latencies_ms: list[float] = field(default_factory=list)
     per_unit_ok: dict[int, int] = field(default_factory=dict)
@@ -67,8 +68,11 @@ class RapidClient:
         self._meta_provider = meta_provider
         self._last_accepted_epoch: dict[int, int] = {}
         # Janela de 64.000 endereços iniciais rotativos [1000..64999] por (unit, fc) para tornar
-        # cada pedido único no próprio fio Modbus (sem fila FIFO lateral!).
+        # cada pedido único no próprio fio Modbus. Endereços não resolvidos (timeout/0x0B) NUNCA
+        # são reutilizados até uma fronteira física comprovada da sessão TCP do modem.
         self._wire_addr_cursor: dict[tuple[int, int], int] = {}
+        self._unresolved_wire_addrs: dict[tuple[int, int], set[int]] = {}
+        self._seen_session_gen: int = int(getattr(bus, "session_generation", 0)) if bus is not None else 0
         self._wire_window_base = 1000
         self._wire_window_size = 64_000
         self.stats = RapidPortStats()
@@ -104,11 +108,43 @@ class RapidClient:
             except Exception:
                 pass
 
+    def _sync_session_boundary(self) -> None:
+        if self._bus is None:
+            return
+        cur_gen = int(getattr(self._bus, "session_generation", 0))
+        if cur_gen > self._seen_session_gen:
+            self._seen_session_gen = cur_gen
+            self._unresolved_wire_addrs.clear()
+            self.stats.window_boundary_resets += 1
+
     def _alloc_wire_address(self, unit: int, fc: int) -> int:
+        self._sync_session_boundary()
         key = (int(unit), int(fc))
+        unresolved = self._unresolved_wire_addrs.setdefault(key, set())
+        if len(unresolved) >= self._wire_window_size:
+            raise RuntimeError(
+                f"WIRE_ADDRESS_WINDOW_EXHAUSTED: todos os {self._wire_window_size} enderecos "
+                f"de unit={unit} fc={fc} estao nao resolvidos sem fronteira TCP"
+            )
         offset = self._wire_addr_cursor.get(key, 0)
-        self._wire_addr_cursor[key] = (offset + 1) % self._wire_window_size
-        return self._wire_window_base + offset
+        for _ in range(self._wire_window_size):
+            candidate = self._wire_window_base + offset
+            offset = (offset + 1) % self._wire_window_size
+            if candidate not in unresolved:
+                self._wire_addr_cursor[key] = offset
+                unresolved.add(candidate)
+                return candidate
+        raise RuntimeError(
+            f"WIRE_ADDRESS_WINDOW_EXHAUSTED: sem endereco livre para unit={unit} fc={fc}"
+        )
+
+    def _release_wire_address(self, unit: int, fc: int, wire_address: int, count: int) -> None:
+        key = (int(unit), int(fc))
+        unresolved = self._unresolved_wire_addrs.get(key)
+        if unresolved is not None:
+            unresolved.discard(int(wire_address))
+        if self._bus is not None:
+            self._bus.mark_wire_request_resolved(unit, fc, wire_address, count)
 
     async def read_once(
         self,
@@ -189,6 +225,8 @@ class RapidClient:
             if detail == "ok":
                 if obs_epoch is not None:
                     self._last_accepted_epoch[unit] = obs_epoch
+                if self._bus is not None and count >= 2:
+                    self._release_wire_address(unit, fc, wire_address, count)
                 self.stats.responses_ok += 1
                 self.stats.latencies_ms.append(elapsed)
                 self.stats.per_unit_ok[unit] = self.stats.per_unit_ok.get(unit, 0) + 1
@@ -196,10 +234,14 @@ class RapidClient:
                 return "ok", elapsed, resp_pdu
 
             if detail == "exception:0x0b":
+                # 0x0B NÃO libera wire_address: permanece em _unresolved_wire_addrs até fronteira TCP!
                 self.stats.exceptions_0b += 1
                 self.stats.per_unit_err[unit] = self.stats.per_unit_err.get(unit, 0) + 1
                 return detail, elapsed, resp_pdu
 
+            # Exceção legítima da controladora (ex.: 0x02) comprova atendimento do pedido
+            if self._bus is not None and count >= 2:
+                self._release_wire_address(unit, fc, wire_address, count)
             self.stats.exceptions_other += 1
             return detail, elapsed, resp_pdu
 

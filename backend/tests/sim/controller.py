@@ -73,18 +73,42 @@ class ModbusBusSimulator:
         self._unit_epoch: dict[int, int] = {int(u): 0 for u in self.units}
         self._last_served_meta: dict[int, tuple[int, int, int, int]] = {}
         # Correlação 100% pelo fio: mapa (unit, fc, wire_address, count) -> req_epoch (janela de 64.000 endereços).
-        # Elimina qualquer fila FIFO lateral: pedido que nunca chegou não consome nada; resposta tardia
-        # sempre responde com a época do próprio pedido recebido no fio!
+        # _unresolved_keys impede sobrescrever qualquer endereço ainda pendente/expirado sem fronteira TCP.
         self._wire_epoch_map: OrderedDict[tuple[int, int, int, int], int] = OrderedDict()
+        self._unresolved_keys: set[tuple[int, int, int, int]] = set()
         self._max_wire_entries = 64_000
+        self.session_generation: int = 0
 
     def bind_wire_request(self, unit: int, fc: int, address: int, count: int, epoch: int) -> None:
-        """Associa a identidade no fio ``(unit, fc, address, count)`` à época alocada ao ENVIAR."""
+        """Associa a identidade no fio ``(unit, fc, address, count)`` à época alocada ao ENVIAR.
+
+        Recusa sobrescrever uma chave ainda não resolvida (pendente ou expirada sem fronteira TCP).
+        """
         key = (int(unit), int(fc), int(address), int(count))
+        if key in self._unresolved_keys:
+            raise RuntimeError(
+                f"WIRE_KEY_STILL_UNRESOLVED: endereco {address} (unit={unit}, fc={fc}) ainda nao resolvido"
+            )
         self._wire_epoch_map[key] = int(epoch)
         self._wire_epoch_map.move_to_end(key)
+        self._unresolved_keys.add(key)
         while len(self._wire_epoch_map) > self._max_wire_entries:
-            self._wire_epoch_map.popitem(last=False)
+            oldest_key, _ = self._wire_epoch_map.popitem(last=False)
+            if oldest_key in self._unresolved_keys:
+                # Mantém chaves não resolvidas protegidas no mapa até uma fronteira TCP
+                self._wire_epoch_map[oldest_key] = int(epoch)
+                break
+
+    def mark_wire_request_resolved(self, unit: int, fc: int, address: int, count: int) -> None:
+        """Libera um endereço após o cliente receber resposta válida ou resposta tardia daquele pedido."""
+        key = (int(unit), int(fc), int(address), int(count))
+        self._unresolved_keys.discard(key)
+
+    def notify_tcp_session_boundary(self) -> int:
+        """Registra uma fronteira física comprovada (fechamento/reabertura real da sessão TCP do modem)."""
+        self.session_generation += 1
+        self._unresolved_keys.clear()
+        return self.session_generation
 
     def current_epoch(self, unit: int) -> int:
         """Retorna a última época 32-bit emitida pela controladora para ``unit``."""
