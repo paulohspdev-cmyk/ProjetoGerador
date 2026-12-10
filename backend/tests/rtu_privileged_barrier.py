@@ -187,5 +187,50 @@ async def main():
           "encerrada, nada entregue: OK")
 
 
+    # 8) Q01 rev.24 (1): frame com função desconhecida = enquadramento perdido -> sessão fechada.
+    reader, modem = attach(port)
+    port._rtu_session_state()
+    port._rtu_dirty = False
+    modem.script = [(0.02, bytes([1, 0x2B, 0x0E, 0x01]))]
+    async with port.remote_lock:
+        await expect(rt.RtuCorrelationLost, port._icnt_privileged_request_locked(1, READ_1), "FC 0x2B")
+    assert modem.closed and port.remote_writer is None
+    print("Função RTU desconhecida no caminho privilegiado: sessão encerrada: OK")
+
+    # 9) Q01 rev.24 (2): eco FC06 tardio da chamada anterior não pode ser aceito por um novo envio
+    #    IGUAL. A escrita cancelada por um wait_for externo deixa a sessão suja; o próximo envio
+    #    (igual) fecha a sessão SEM enviar nada, mesmo com o eco tardio já no buffer.
+    reader, modem = attach(port)
+    port._rtu_session_state()
+    port._rtu_dirty = False
+    modem.script = [(0.3, rtu(1, WRITE6))]  # eco chega depois do cancelamento
+    async with port.remote_lock:
+        await expect(asyncio.TimeoutError,
+                     asyncio.wait_for(port._ig4_lab_request_locked(1, WRITE6), 0.1), "cancelado")
+    await asyncio.sleep(0.4)  # eco tardio já está no buffer desta sessão
+    sent_before = len(modem.sent)
+    modem.script = [(0.02, rtu(1, WRITE6))]
+    async with port.remote_lock:
+        await expect(rt.RtuCorrelationLost, port._ig4_lab_request_locked(1, WRITE6), "reenvio igual")
+    assert len(modem.sent) == sent_before, "escrita idêntica não pode ser reenviada na mesma sessão"
+    assert modem.closed and port.remote_writer is None and port.rtu_pending_write_closes == 1
+    print("Escrita cancelada sem eco: reenvio IGUAL na mesma sessão recusado sem envio e sessão "
+          "encerrada (eco tardio nunca aceito): OK")
+
+    # 10) A leitura Rapid depois de escrita sem eco também fecha a sessão antes de enviar.
+    reader, modem = attach(port)
+    port._rtu_session_state()
+    port._rtu_dirty = False
+    port._clear_unit_backoff()
+    modem.script = [None]
+    async with port.remote_lock:
+        await expect(asyncio.TimeoutError,
+                     asyncio.wait_for(port._icnt_privileged_request_locked(1, WRITE16), 0.1), "cancelado")
+    sent_before = len(modem.sent)
+    assert await port.transact(1, 1, READ_1) == bridge.exception_pdu(3, 11)
+    assert len(modem.sent) == sent_before and modem.closed and port.remote_writer is None
+    print("Leitura Rapid após escrita sem eco: sessão encerrada antes de enviar: OK")
+
+
 asyncio.run(main())
 print("RC Geradores caminho RTU privilegiado dentro da barreira A01 (RCG-07 B2/N06): OK")

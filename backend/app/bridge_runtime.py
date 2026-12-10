@@ -825,6 +825,9 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self.rtu_session_reopens = 0
         self.rtu_blocked_without_probe = 0
         self.rtu_correlation_resets = 0
+        # Q01 rev.24: escrita enviada sem eco válido -> sessão suja; nada mais é enviado nela.
+        self._rtu_pending_write_reader = None
+        self.rtu_pending_write_closes = 0
 
     def _rtu_session_state(self) -> None:
         reader = self.remote_reader
@@ -1064,8 +1067,21 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 ) from exc
             raise
 
+    async def _close_if_pending_write(self, reader, writer, label: str) -> None:
+        """Escrita anterior sem eco nesta sessão: fecha ANTES de qualquer novo envio."""
+        if self._rtu_pending_write_reader is not None and self._rtu_pending_write_reader is reader:
+            self.rtu_pending_write_closes += 1
+            self._rtu_pending_write_reader = None
+            bridge.log(
+                f"porta {self.remote_port}: eco de escrita pendente nesta sessão; fechando antes de "
+                f"{label} (nada enviado)"
+            )
+            await self.clear_remote(only_writer=writer)
+            raise RtuCorrelationLost(f"eco de escrita pendente; sessão encerrada antes de {label}")
+
     async def _request_rtu_pair(self, unit, pdu, reader, writer):
         function = pdu[0]
+        await self._close_if_pending_write(reader, writer, "leitura Rapid")
         self._rtu_session_state()
         if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
             # Nada recebido antes deste envio pode virar resposta dele.
@@ -1116,6 +1132,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             "rtuSessionReopens": self.rtu_session_reopens,
             "rtuBlockedWithoutProbe": self.rtu_blocked_without_probe,
             "rtuCorrelationResets": self.rtu_correlation_resets,
+            "rtuPendingWriteCloses": self.rtu_pending_write_closes,
         }
 
     async def ig200_command(self, unit, action, password=None):
@@ -1141,7 +1158,9 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             raise ConnectionError("modem desconectado")
         unit = int(unit)
         function = int(pdu[0])
+        is_write = function not in bridge.READ_FUNCTIONS
         try:
+            await self._close_if_pending_write(reader, writer, label)
             self._rtu_session_state()
             if self._rtu_dirty or len(getattr(reader, "_buffer", b"") or b""):
                 await self._drain_rtu_until_quiet(reader, writer)
@@ -1154,6 +1173,9 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 )
             self._check_rtu_pair(reader, writer, "antes do envio")
             frame = _rtu_frame(unit, pdu)
+            if is_write:
+                # Marcado ANTES do envio: timeout, cancelamento ou erro deixam a sessão suja.
+                self._rtu_pending_write_reader = reader
             writer.write(frame)
             await writer.drain()
             self.bytes_tx += len(frame)
@@ -1166,6 +1188,17 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                     rx_unit, rx_function, byte_count, rx_frame = await self._read_rtu_frame(
                         reader, deadline, allow_echo=True
                     )
+                except ValueError as exc:
+                    # Q01 rev.24: função desconhecida/CRC/byte count = enquadramento perdido.
+                    self._check_rtu_pair(reader, writer, "durante a leitura")
+                    await self.clear_remote(only_writer=writer)
+                    raise RtuCorrelationLost(f"{label}: {exc}; sessão encerrada") from exc
+                except asyncio.CancelledError:
+                    # Cancelamento externo (ex.: wait_for do executor): leitura vira classe antiga;
+                    # escrita fica pendente (fechamento antes do próximo envio).
+                    if not is_write and expected is not None:
+                        self._mark_rtu_stale(reader, unit, function, expected - 2)
+                    raise
                 except asyncio.TimeoutError:
                     self._check_rtu_pair(reader, writer, "durante a leitura")
                     if function in bridge.READ_FUNCTIONS and expected is not None:
@@ -1187,6 +1220,8 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                     await self.clear_remote(only_writer=writer)
                     raise RtuCorrelationLost(f"{label}: {exc}; sessão encerrada") from exc
                 self._check_rtu_pair(reader, writer, "antes de entregar a resposta")
+                if is_write and self._rtu_pending_write_reader is reader:
+                    self._rtu_pending_write_reader = None  # eco idêntico ao pedido recebido
                 return response
         except (RtuSessionChanged, RtuUnitBlocked, RtuCorrelationLost, asyncio.TimeoutError):
             raise
