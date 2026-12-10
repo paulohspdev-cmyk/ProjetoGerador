@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .protocol import (
-    MAX_ORACLE_EPOCH,
     READ_FUNCTIONS,
+    alloc_global_epoch,
     build_exception_pdu,
     build_read_response_pdu,
     encode_mbap,
@@ -82,9 +82,7 @@ class ModbusBusSimulator:
 
     def _next_epoch(self, unit: int) -> int:
         u = int(unit)
-        nxt = self._unit_epoch.get(u, 0) + 1
-        if nxt > MAX_ORACLE_EPOCH:
-            raise OverflowError(f"Limite de épocas 32-bit atingido para Unit {u} (sem wrap)")
+        nxt = alloc_global_epoch()
         self._unit_epoch[u] = nxt
         return nxt
 

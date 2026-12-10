@@ -278,6 +278,7 @@ async def run_soak_test(
     poll_interval_s: float = 1.0,
     seed: int = 20261210,
     checkpoint_file: Path | None = None,
+    admission_port_count: int | None = None,
 ) -> dict:
     """Soak de longa duração (preparado para 24 h = 86.400 s; suporta dry-run curto).
 
@@ -293,9 +294,45 @@ async def run_soak_test(
 
     topology = build_topology(generators, units_per_port=units_per_port, rtu_ratio=rtu_ratio)
     max_remote = max(cfg.remote_port for cfg in topology)
-    adm_ports = [max_remote + 1 + i for i in range(4)]
+    # Por padrão, H12 exige número de portas de admissão igual ao número de portas do cenário (ex.: 500)
+    effective_adm_count = len(topology) if admission_port_count is None else max(0, int(admission_port_count))
+    adm_ports = [max_remote + 1 + i for i in range(effective_adm_count)]
     sut = IsolatedBridgeProcess(topology, bridge_timeout_s=2.0, admission_ports=adm_ports)
-    sut_pid = await sut.start(ready_timeout_s=max(30.0, len(topology) * 0.25))
+    try:
+        sut_pid = await sut.start(ready_timeout_s=max(30.0, len(topology) * 0.25))
+    except (RuntimeError, TimeoutError, OSError) as exc:
+        err_text = str(exc)
+        err_code = _classify_startup_error(err_text)
+        err_last = err_text.strip().splitlines()[-1] if err_text.strip() else err_code
+        await sut.stop()
+        failed_result = {
+            "scenario": f"soak-{generators}g-{int(duration_s)}s",
+            "is_soak": True,
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "unix_control_socket_skipped": sut.unix_control_socket_skipped,
+            "generators": generators,
+            "ports": len(topology),
+            "instances": 1,
+            "admission_ports_configured": len(adm_ports),
+            "admission_ports_active": 0,
+            "duration_s": duration_s,
+            "startup_failed": True,
+            "startup_error_code": err_code,
+            "startup_error_summary": err_last,
+            "startup_error_detail": err_text[-1200:],
+            "requests_total": 0,
+            "responses_ok": 0,
+            "integrity_violations": 0,
+            "read_latency": summarize_ms([]),
+            "process_metrics": {},
+        }
+        passed, failures, missing, eval_status = evaluate_scale_thresholds(failed_result)
+        failed_result["thresholds_passed"] = passed
+        failed_result["threshold_failures"] = failures
+        failed_result["missing_metrics"] = missing
+        failed_result["evaluation_status"] = eval_status
+        return failed_result
     collector = ProcessMetricsCollector(pid=sut_pid, telemetry_file=sut.telemetry_file, interval_s=1.0)
 
     buses: list[ModbusBusSimulator] = []

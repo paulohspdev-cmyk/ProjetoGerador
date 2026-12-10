@@ -35,7 +35,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generators", type=int, default=22, help="Quantidade de geradores")
     parser.add_argument("--instances", type=int, default=1, help="Número de instâncias (modo multi)")
     parser.add_argument("--units-per-port", type=int, default=2, help="Units por porta reverse TCP")
-    parser.add_argument("--admission-ports", type=int, default=4, help="Portas de admissão ativas (default 4)")
+    parser.add_argument(
+        "--admission-ports",
+        type=int,
+        default=None,
+        help="Portas de admissão ativas (default no soak: igual ao número de portas do cenário; em scale/multi: 4 se omitido)",
+    )
     parser.add_argument("--rtu-ratio", type=float, default=0.5, help="Proporção de portas em Modbus RTU (0..1)")
     parser.add_argument("--duration", type=float, default=15.0, help="Duração em segundos (scale/multi/soak dry-run)")
     parser.add_argument("--hours", type=float, default=0.0, help="Duração em horas (modo soak; ex.: 24)")
@@ -70,18 +75,20 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
         return rc, result
 
     if args.mode == "scale":
+        adm_count = 4 if args.admission_ports is None else args.admission_ports
         result = await run_scale_scenario(
             args.generators,
             units_per_port=args.units_per_port,
             rtu_ratio=args.rtu_ratio,
             duration_s=args.duration,
             poll_interval_s=args.poll_interval,
-            admission_port_count=args.admission_ports,
+            admission_port_count=adm_count,
         )
         rc = 0 if result["thresholds_passed"] else 1
         return rc, result
 
     if args.mode == "multi":
+        adm_count = 4 if args.admission_ports is None else args.admission_ports
         result = await run_multi_instance_scale(
             args.generators,
             instances=args.instances,
@@ -89,7 +96,7 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
             rtu_ratio=args.rtu_ratio,
             duration_s=args.duration,
             poll_interval_s=args.poll_interval,
-            admission_ports_per_instance=args.admission_ports,
+            admission_ports_per_instance=adm_count,
         )
         rc = 0 if result["thresholds_passed"] else 1
         return rc, result
@@ -105,6 +112,7 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict]:
             poll_interval_s=args.poll_interval,
             seed=args.seed,
             checkpoint_file=ckpt,
+            admission_port_count=args.admission_ports,
         )
         rc = 0 if result["thresholds_passed"] else 1
         return rc, result
