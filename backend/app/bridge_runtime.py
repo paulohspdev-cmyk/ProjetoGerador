@@ -32,12 +32,17 @@ STATUS_FILE = Path(os.environ.get("RC_BRIDGE_STATUS_FILE", "/run/rc-geradores/br
 CONNECT_RATE_LIMIT = max(1, int(os.environ.get("RC_RAPID_CONNECT_RATE_LIMIT", "30")))
 REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER", "30")))
 # FAB-0114: o modem trocou de IP público; a sessão antiga estava meio-morta (RX recente, de
-# antes da troca) e a proteção acima recusou a reconexão legítima até o modem desistir. Agora,
-# com sessão protegida, a sessão antiga é SONDADA de forma passiva (nenhum frame extra ao
-# gerador): pedidos do Rapid enviados nela sem nenhuma resposta além do prazo da requisição =
-# morta -> fechada e a nova aceita; qualquer RX = viva -> recusa mantida (anti-sequestro); sem
-# tráfego na janela = inconclusiva -> recusa mantida. Janela máxima RC_BRIDGE_TAKEOVER_PROBE.
-TAKEOVER_PROBE_SECONDS = float(bridge._env_int("RC_BRIDGE_TAKEOVER_PROBE", 8, 2, 40))
+# antes da troca) e a proteção acima recusou a reconexão legítima até o modem desistir.
+# Agora (decisão M01, Q01 rev 80), com sessão protegida, a conexão NOVA de outro IP fica EM
+# ESPERA (nenhum frame, nenhuma recusa) enquanto a antiga é observada de forma passiva:
+# - qualquer RX na antiga = viva -> a nova é fechada (anti-sequestro; saudável nunca cai);
+# - pedidos do Rapid sem nenhum byte de volta por > prazo da requisição + 0,5 s, OU nenhum RX há
+#   mais que RC_BRIDGE_TAKEOVER_IDLE (padrão 30 s = keepalive), OU fim da janela
+#   RC_BRIDGE_TAKEOVER_HOLD (padrão 45 s, cobre o backoff de Unit de até 30 s) = morta ->
+#   a antiga é fechada e a nova promovida.
+# Uma conexão em espera por porta: outra do MESMO IP substitui a espera; de outro IP é recusada.
+TAKEOVER_HOLD_SECONDS = float(bridge._env_int("RC_BRIDGE_TAKEOVER_HOLD", 45, 10, 120))
+TAKEOVER_IDLE_SECONDS = float(bridge._env_int("RC_BRIDGE_TAKEOVER_IDLE", 30, 5, 120))
 TAKEOVER_POLL_SECONDS = 0.05
 REQUIRE_ALLOWLIST_EXPLICIT = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
 # FAB-0109 M1: em produção a allowlist de peer é obrigatória no runtime, mesmo sem
@@ -894,8 +899,10 @@ class HardenedBridgePort(bridge.BridgePort):
                            "rejected": {k: 0 for k in ("allowlist", "rateLimit", "activeProtected",
                                                        "identity", "other")},
                            "staleTakeover": {k: 0 for k in ("probed", "replacedDead", "keptAlive",
-                                                            "inconclusive")}}
+                                                            "candidateGone", "heldReplaced",
+                                                            "heldRejected")}}
         self._takeover_lock = asyncio.Lock()
+        self._takeover_held = None  # (ip, writer) da única conexão em espera da porta
         self.m_requests = {k: 0 for k in ("total", "ok", "exception", "timeout", "expired",
                                           "rejectedQueueFull", "framingError")}
         self.m_units: dict[int, dict] = {}
@@ -1086,24 +1093,49 @@ class HardenedBridgePort(bridge.BridgePort):
             await self._reject(writer, "limite de conexões por minuto excedido")
             return
         if self._active_peer_is_protected(address, now_epoch):
-            async with self._takeover_lock:  # uma sonda por porta; quem chega depois reavalia
+            stats = self.m_sessions["staleTakeover"]
+            held = self._takeover_held
+            if held is not None and not held[1].is_closing():
+                if held[0] != address:
+                    stats["heldRejected"] += 1
+                    await self._reject(writer, "sessão legítima de outro peer ainda está ativa (outra conexão já em espera)")
+                    return
+                stats["heldReplaced"] += 1  # o mesmo modem tentou de novo: a mais nova assume a espera
+                await bridge.close_writer(held[1])
+            async with self._takeover_lock:  # uma espera por porta
+                if self._closing or writer.is_closing():
+                    await bridge.close_writer(writer)
+                    return
                 if self._active_peer_is_protected(address, int(time.time())):
-                    verdict, detail = await self._probe_protected_session()
-                    stats = self.m_sessions["staleTakeover"]
-                    stats["probed"] += 1
                     old_peer = self._peer_ip(self.remote_peer)
-                    if verdict != "dead":
-                        stats["keptAlive" if verdict == "alive" else "inconclusive"] += 1
+                    self._takeover_held = (address, writer)
+                    bridge.log(
+                        f"porta {self.remote_port}: conexão de {address} em espera; observando a sessão de "
+                        f"{old_peer} (até {TAKEOVER_HOLD_SECONDS:g}s, sem enviar nada)"
+                    )
+                    try:
+                        verdict, detail = await self._probe_protected_session(writer)
+                    finally:
+                        if self._takeover_held is not None and self._takeover_held[1] is writer:
+                            self._takeover_held = None
+                    stats["probed"] += 1
+                    if verdict == "gone":
+                        stats["candidateGone"] += 1
+                        bridge.log(f"porta {self.remote_port}: conexão em espera de {address} encerrada ({detail})")
+                        await bridge.close_writer(writer)
+                        return
+                    if verdict == "alive":
+                        stats["keptAlive"] += 1
                         bridge.log(
-                            f"porta {self.remote_port}: sonda da sessão de {old_peer} ao chegar {address}: "
-                            f"{'viva' if verdict == 'alive' else 'inconclusiva'} ({detail}); nova recusada"
+                            f"porta {self.remote_port}: sessão de {old_peer} viva ({detail}); conexão em espera "
+                            f"de {address} fechada"
                         )
                         await self._reject(writer, "sessão legítima de outro peer ainda está ativa")
                         return
                     stats["replacedDead"] += 1
                     bridge.log(
-                        f"porta {self.remote_port}: sessão de {old_peer} sem resposta ({detail}); "
-                        f"fechada e substituída pela nova de {address}"
+                        f"porta {self.remote_port}: sessão de {old_peer} morta ({detail}); fechada e "
+                        f"conexão de {address} promovida"
                     )
                 if self._closing:
                     await bridge.close_writer(writer)
@@ -1123,33 +1155,37 @@ class HardenedBridgePort(bridge.BridgePort):
     def _request_timeout_seconds(self) -> float:
         return float(getattr(self, "rtu_timeout", None) or bridge.TIMEOUT)
 
-    async def _probe_protected_session(self) -> tuple[str, str]:
-        """FAB-0114: sonda passiva da sessão protegida: ("alive"|"dead"|"inconclusive", detalhe).
+    async def _probe_protected_session(self, candidate) -> tuple[str, str]:
+        """FAB-0114: observa a sessão protegida com a nova em espera: ("alive"|"dead"|"gone", detalhe).
 
-        Nada é enviado ao gerador: observa os contadores da sessão atual. RX = viva. Pedido do Rapid
-        enviado (TX) e nenhum byte de volta por mais que o prazo da requisição (+0,5 s) = morta.
-        Sem TX na janela = inconclusiva. Se a sessão cair sozinha durante a sonda = morta.
+        Nada é enviado a nenhum dos dois peers. RX na antiga = viva. Morta: antiga encerrada,
+        pedidos do Rapid sem resposta por > prazo da requisição + 0,5 s, nenhum RX há mais que
+        TAKEOVER_IDLE_SECONDS, ou fim de TAKEOVER_HOLD_SECONDS. "gone": a nova desistiu.
         """
         loop = asyncio.get_running_loop()
         writer = self.remote_writer
         rx0, tx0 = self.bytes_rx, self.bytes_tx
         grace = self._request_timeout_seconds() + 0.5
-        deadline = loop.time() + max(TAKEOVER_PROBE_SECONDS, grace + 1.0)
+        started = loop.time()
+        deadline = started + TAKEOVER_HOLD_SECONDS
         first_tx_at = None
         while True:
+            if candidate.is_closing():
+                return "gone", "o peer novo fechou a conexão durante a espera"
             if self.remote_writer is not writer or writer is None or writer.is_closing():
-                return "dead", "sessão encerrada durante a sonda"
+                return "dead", "sessão encerrada durante a espera"
             if self.bytes_rx != rx0:
-                return "alive", f"{self.bytes_rx - rx0} B recebidos durante a sonda"
+                return "alive", f"{self.bytes_rx - rx0} B recebidos durante a espera"
             now = loop.time()
             if self.bytes_tx != tx0 and first_tx_at is None:
                 first_tx_at = now
             if first_tx_at is not None and now - first_tx_at >= grace:
-                return "dead", (
-                    f"{self.bytes_tx - tx0} B de pedidos do Rapid sem nenhuma resposta em {now - first_tx_at:.1f} s"
-                )
+                return "dead", f"{self.bytes_tx - tx0} B de pedidos do Rapid sem resposta em {now - first_tx_at:.1f} s"
+            last_rx = int(self.last_rx_at or self.connected_at or 0)
+            if last_rx > 0 and time.time() - last_rx > TAKEOVER_IDLE_SECONDS:
+                return "dead", f"nenhum RX há {time.time() - last_rx:.0f} s (> {TAKEOVER_IDLE_SECONDS:g} s)"
             if now >= deadline:
-                return "inconclusive", "sem pedidos do Rapid na janela da sonda"
+                return "dead", f"nenhum RX em {TAKEOVER_HOLD_SECONDS:g} s de espera"
             await asyncio.sleep(TAKEOVER_POLL_SECONDS)
 
     def _forget_session(self, reader) -> None:
