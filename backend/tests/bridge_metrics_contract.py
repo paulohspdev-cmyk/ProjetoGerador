@@ -251,3 +251,14 @@ for field in ("metricsVersion", "loopLagMs", "fdLimit", "rejectedQueueFull", "fr
     assert re.search(r"`[^`]*\b" + field + r"\b[^`]*`", doc), f"campo {field} sem documentacao no contrato"
 
 print("RC Geradores bridge metrics contract: OK")
+
+# FAB-0109 M16: prazos float do ambiente da bridge validados (processo separado).
+from pathlib import Path as _Fab0109Path  # noqa: E402
+
+_fab0109 = subprocess.run(
+    [sys.executable, str(_Fab0109Path(__file__).resolve().parent / "bridge_env_floats.py")],
+    cwd=_Fab0109Path(__file__).resolve().parents[1], stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Prazos float da bridge validados (FAB-0109 M16): OK")

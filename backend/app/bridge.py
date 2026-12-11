@@ -20,6 +20,7 @@ import math
 import os
 import socket
 import struct
+import sys
 import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future
@@ -34,7 +35,29 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_BIND", "0.0.0.0"))
 LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
-TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+
+
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    """FAB-0109 M16: float do ambiente sempre finito e em [low, high].
+
+    Antes, "abc" derrubava o import da bridge e "inf"/"nan" viravam prazos inválidos (ou
+    OverflowError em int(inf)). Valor inválido ou não finito volta ao padrão, com alerta.
+    """
+    raw = os.environ.get(name, "")
+    value = float(default)
+    if str(raw).strip():
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = math.nan
+        if math.isfinite(parsed):
+            value = parsed
+        else:
+            print(f"ALERTA {name}={raw!r} inválido ou não finito; usando {default}", file=sys.stderr, flush=True)
+    return min(high, max(low, value))
+
+
+TIMEOUT = _env_float("RC_RAPID_BRIDGE_TIMEOUT", 4.0, 0.5, 30.0)
 
 
 def _env_int(name: str, default: int, low: int, high: int) -> int:
@@ -412,9 +435,9 @@ def configure_keepalive(writer) -> dict:
         keepalive_stats["failed"] += 1
         log(f"keepalive não aplicado: {type(exc).__name__}: {exc}")
     return applied
-RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
+RECONCILE_SECONDS = _env_float("RC_RAPID_RECONCILE_SECONDS", 5.0, 1.0, 300.0)
 # Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
-STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
+STOP_TIMEOUT = _env_float("RC_RAPID_BRIDGE_STOP_TIMEOUT", 5.0, 0.1, 120.0)
 CONTROL_SOCKET = os.environ.get("RC_RAPID_CONTROL_SOCKET", "/run/rc-geradores/control.sock")
 ENABLE_IG200_CONTROL = os.environ.get("RC_ENABLE_IG200_CONTROL", "0").strip() == "1"
 ENABLE_IG4_PROD_CONTROL = os.environ.get("RC_ENABLE_IG4_PROD_CONTROL", "0").strip() == "1"
