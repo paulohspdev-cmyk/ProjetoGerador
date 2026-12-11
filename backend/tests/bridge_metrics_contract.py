@@ -127,6 +127,24 @@ cases.update({
     "instance numero": (lambda s: s.update(instance=5), "instance: deve ser texto"),
     "instance ausente": (lambda s: s.pop("instance"), "instance ausente"),
 })
+# FAB-0095 (rollback da 6e23bb80): proibicao de payload/quadro por SEGMENTO do nome.
+# Contadores reais da bridge RTU (bridge_runtime snapshot) tem de passar...
+RTU_COUNTERS = {
+    "rtuTimeoutSeconds": 5.5, "rtuQuietSeconds": 0.05, "rtuSessionDirty": False, "rtuBlockedUnits": [],
+    "rtuDiscardedFrames": 7, "rtuStaleFrames": 2, "rtuDrainedBytes": 120, "rtuLivenessProbes": 3,
+    "rtuProbeExpired": 0, "rtuLastProbeExpired": None, "rtuSessionReopens": 1, "rtuBlockedWithoutProbe": 0,
+    "rtuCorrelationResets": 0, "rtuPendingWriteCloses": 0,
+}
+rc, out = run(mutated(lambda s: s["ports"][0].update(RTU_COUNTERS)))
+assert rc == 0 and "chave proibida" not in out, out
+rc, out = run(mutated(lambda s: s["ports"][0].update(rtu_stale_frames=1, framingErrors=0)))
+assert rc == 0 and "chave proibida" not in out, out
+# ...e chave proibida real continua dando erro, mesmo ao lado dos contadores.
+for bad in ("frame", "payload", "raw", "pdu", "rawFrame", "lastFrame", "lastRTUFrame", "frameHex",
+            "last_payload", "rawhex", "requestPdu", "lastPayloadHex", "accessCode", "authToken"):
+    rc, out = run(mutated(lambda s, k=bad: s["ports"][0].update({**RTU_COUNTERS, k: "x"})))
+    assert rc == 1 and f".{bad}: chave proibida" in out and out.count("chave proibida") == 1, f"{bad}: rc={rc} {out}"
+
 for name, (fn, expected) in cases.items():
     rc, out = run(mutated(fn))
     assert rc == 1 and expected in out, f"{name}: rc={rc} {out}"
