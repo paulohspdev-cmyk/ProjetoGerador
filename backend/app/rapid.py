@@ -2,11 +2,13 @@ import json
 import math
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
+from . import binding_store
 from .binding_store import load_runtime_bindings
 from .config import (
     BRIDGE_STATUS_FILE,
@@ -137,9 +139,50 @@ _CONTROLLER_HEALTH_KEYS = (
 _LAST_KNOWN_CARD_METRICS = {"fuel_level", "maintenance_hours", "run_hours"}
 
 
+# FAB-0097 R2: o arquivo de bindings era relido e revalidado a cada overlay (~40 ms com 1000
+# geradores). Agora só é relido quando muda (inode/mtime/tamanho: o provisionador grava com
+# os.replace) ou a cada BINDINGS_RECHECK_SECONDS. Arquivo inválido continua levantando erro a
+# cada chamada (nunca fica em cache). A lista devolvida é nova; os dicts são compartilhados e
+# devem ser tratados como somente leitura (todos os chamadores atuais apenas leem).
+BINDINGS_RECHECK_SECONDS = max(1.0, float(os.environ.get("RC_RAPID_BINDINGS_RECHECK_SECONDS", "60")))
+_bindings_cache: dict = {"signature": None, "items": None, "loaded_at": 0.0}
+_bindings_cache_lock = threading.Lock()
+bindings_cache_stats = {"loads": 0, "hits": 0}
+
+
+def _bindings_signature():
+    try:
+        stat = Path(binding_store.RAPID_BINDINGS_FILE).stat()
+    except FileNotFoundError:
+        return ("absent",)
+    except OSError:
+        return None
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
 def load_bindings():
     """Bindings ausentes significam VM ainda não provisionada; corrupção é erro real."""
-    return load_runtime_bindings()
+    signature = _bindings_signature()
+    now = time.monotonic()
+    with _bindings_cache_lock:
+        if (
+            signature is not None
+            and _bindings_cache["items"] is not None
+            and _bindings_cache["signature"] == signature
+            and now - _bindings_cache["loaded_at"] < BINDINGS_RECHECK_SECONDS
+        ):
+            bindings_cache_stats["hits"] += 1
+            return list(_bindings_cache["items"])
+    items = load_runtime_bindings()
+    with _bindings_cache_lock:
+        _bindings_cache.update(signature=signature, items=list(items), loaded_at=now)
+        bindings_cache_stats["loads"] += 1
+    return list(items)
+
+
+def invalidate_bindings_cache() -> None:
+    with _bindings_cache_lock:
+        _bindings_cache.update(signature=None, items=None, loaded_at=0.0)
 
 
 def _binding_identity_matches(generator, item):
@@ -184,6 +227,31 @@ def binding_for(generator, bindings):
         if _binding_identity_matches(generator, item):
             return item
     return None
+
+
+class _BindingIndex:
+    """Índice de uma passada do overlay: mesma regra de binding_for, sem varrer a lista por gerador."""
+
+    def __init__(self, bindings):
+        self.by_generator: dict[str, dict] = {}
+        self.ownerless: list[dict] = []
+        for item in bindings:
+            owner = str(item.get("generator_id") or "")
+            if owner:
+                self.by_generator.setdefault(owner, item)  # 1º vence, como em binding_for
+            else:
+                self.ownerless.append(item)
+
+    def binding_for(self, generator):
+        generator_id = str(generator.get("id") or "")
+        if generator_id:
+            exact = self.by_generator.get(generator_id)
+            if exact is not None:
+                return exact if _binding_identity_matches(generator, exact) else None
+        for item in self.ownerless:
+            if _binding_identity_matches(generator, item):
+                return item
+        return None
 
 
 def _reader_ready():
@@ -342,27 +410,126 @@ def _sample_at(binding, channel_data):
 # Incidente FAB-0071: o GET não grava no SQLite. Snapshots vão para um gravador de fundo
 # que guarda só o mais recente por gerador e grava no máximo 1 vez a cada
 # RC_TELEMETRY_SNAPSHOT_MIN_SECONDS por gerador.
+#
+# FAB-0097 R2:
+# - um ÚNICO produtor persiste (o worker operacional, que roda o overlay a cada 10 s com ou sem
+#   usuário). A API e os demais processos só atualizam o last-known em memória e leem o banco.
+#   RC_TELEMETRY_SNAPSHOT_PRODUCER=1/0 força o papel; sem a variável, produtor = processo
+#   iniciado como ``python -m app.worker``;
+# - cada ciclo do gravador grava TODOS os snapshots vencidos numa única transação;
+# - cada métrica carrega o próprio carimbo (metric_at): last-known herdado não rejuvenesce;
+# - o overlay pré-carrega todos os snapshots do banco numa consulta (no máximo a cada
+#   RC_TELEMETRY_SNAPSHOT_RELOAD_SECONDS), em vez de 1 SELECT por gerador sem memória.
 SNAPSHOT_MIN_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_MIN_SECONDS", "30")))
+SNAPSHOT_RELOAD_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_RELOAD_SECONDS", "5")))
 _snapshot_pending: dict[str, tuple] = {}
 _snapshot_last_write: dict[str, float] = {}
 _snapshot_cv = threading.Condition()
 _snapshot_thread = None
-_snapshot_stats = {"queued": 0, "written": 0, "throttled": 0, "errors": 0, "retries": 0}
+_snapshot_stats = {
+    "queued": 0, "written": 0, "throttled": 0, "errors": 0, "retries": 0, "batches": 0,
+    "memoryOnly": 0,
+}
 # Último snapshot por gerador em memória (mesmo formato de db.get_telemetry_snapshot): a
 # overlay seguinte enxerga o last-known imediatamente, antes de o gravador persistir.
 _snapshot_latest: dict[str, dict] = {}
+# Pré-carga do banco: {"at": monotonic|None, "items": {gid: snapshot}, "ok": bool}
+_snapshot_db: dict = {"at": None, "items": {}, "ok": False}
+_snapshot_db_lock = threading.Lock()
+
+
+def _main_module_name() -> str:
+    main = sys.modules.get("__main__")
+    spec = getattr(main, "__spec__", None)
+    return str(getattr(spec, "name", "") or "")
+
+
+def snapshot_producer() -> bool:
+    """True só no processo que persiste snapshots (um por instalação)."""
+    forced = os.environ.get("RC_TELEMETRY_SNAPSHOT_PRODUCER", "").strip().lower()
+    if forced in {"1", "true", "yes", "on"}:
+        return True
+    if forced in {"0", "false", "no", "off"}:
+        return False
+    return _main_module_name() == "app.worker"
+
+
+# Carimbo 0 = proveniência DESCONHECIDA (snapshot anterior à v6): nunca é tratado como
+# recente; a métrica fica stale até chegar amostra real (Q01 rev 48).
+UNKNOWN_METRIC_AT = 0
+
+
+def _known_at(stamp) -> int | None:
+    """Carimbo utilizável (> 0) ou None quando a proveniência é desconhecida."""
+    try:
+        value = int(stamp)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value > UNKNOWN_METRIC_AT else None
+
+
+def _normalized_metric_at(values: dict, metric_at, updated_at: int, *, missing=None) -> dict[str, int]:
+    """``missing``: carimbo de métrica sem carimbo informado. Na amostra do próprio chamador é
+    ``updated_at``; em snapshot lido (memória/banco) é desconhecido."""
+    fallback = updated_at if missing is None else missing
+    stamps: dict[str, int] = {}
+    for key in values:
+        raw = (metric_at or {}).get(key)
+        if raw is None:
+            stamps[key] = fallback
+            continue
+        known = _known_at(raw)
+        stamps[key] = min(known, updated_at) if known is not None else UNKNOWN_METRIC_AT
+    return stamps
+
+
+def _reload_snapshot_preload(force: bool = False) -> None:
+    now = time.monotonic()
+    with _snapshot_db_lock:
+        at = _snapshot_db["at"]
+        if not force and at is not None and now - at < SNAPSHOT_RELOAD_SECONDS:
+            return
+        try:
+            items = db.list_telemetry_snapshots()
+        except Exception as exc:  # noqa: BLE001 - sem pré-carga: cai na consulta unitária
+            if _snapshot_db["ok"] or at is None:  # loga só a transição, não a cada passada
+                print(f"[rapid] pré-carga de snapshots falhou: {type(exc).__name__}: {exc}", flush=True)
+            _snapshot_db.update(at=now, items={}, ok=False)
+            return
+        _snapshot_db.update(at=now, items=items, ok=True)
+
+
+def _copy_snapshot(item: dict) -> dict:
+    values = dict(item.get("values") or {})
+    updated_at = int(item.get("updated_at") or 0)
+    return {
+        "values": values,
+        "defined": list(item.get("defined") or []),
+        "updated_at": updated_at,
+        "metric_at": _normalized_metric_at(
+            values, item.get("metric_at"), updated_at, missing=UNKNOWN_METRIC_AT
+        ),
+    }
 
 
 def latest_telemetry_snapshot(generator_id):
+    gid = str(generator_id)
     with _snapshot_cv:
-        cached = _snapshot_latest.get(str(generator_id))
-    if cached is not None:
-        return {"values": dict(cached["values"]), "defined": list(cached["defined"]), "updated_at": cached["updated_at"]}
-    return db.get_telemetry_snapshot(generator_id)
+        cached = _snapshot_latest.get(gid)
+    with _snapshot_db_lock:
+        preload_ok = bool(_snapshot_db["ok"])
+        stored = _snapshot_db["items"].get(gid) if preload_ok else None
+    if not preload_ok and cached is None:
+        stored = db.get_telemetry_snapshot(generator_id)
+    candidates = [item for item in (cached, stored) if item]
+    if not candidates:
+        return None
+    # Memória do próprio processo x banco gravado pelo produtor: vale a amostra mais nova.
+    return _copy_snapshot(max(candidates, key=lambda item: int(item.get("updated_at") or 0)))
 
 
-def queue_telemetry_snapshot(generator_id, values, defined=None, **kwargs) -> None:
-    """Não bloqueia: registra o snapshot mais recente do gerador para o gravador de fundo."""
+def queue_telemetry_snapshot(generator_id, values, defined=None, metric_at=None, **kwargs) -> None:
+    """Não bloqueia: registra o snapshot mais recente do gerador; só o produtor persiste."""
     global _snapshot_thread
     safe_values = {
         str(key): value
@@ -371,14 +538,25 @@ def queue_telemetry_snapshot(generator_id, values, defined=None, **kwargs) -> No
     }
     if not safe_values:
         return  # db.save_telemetry_snapshot também ignora snapshot sem valor numérico
+    updated_at = int(kwargs.get("updated_at") or time.time())
+    stamps = _normalized_metric_at(safe_values, metric_at, updated_at)
+    producer = snapshot_producer()
     with _snapshot_cv:
         _snapshot_latest[str(generator_id)] = {
             "values": safe_values,
             "defined": sorted(set(defined or safe_values.keys())),
-            "updated_at": int(kwargs.get("updated_at") or time.time()),
+            "updated_at": updated_at,
+            "metric_at": stamps,
         }
-        _snapshot_pending[str(generator_id)] = (dict(values or {}), list(defined or []), dict(kwargs))
         _snapshot_stats["queued"] += 1
+        if not producer:
+            _snapshot_stats["memoryOnly"] += 1
+            return
+        _snapshot_pending[str(generator_id)] = (
+            dict(values or {}),
+            list(defined or []),
+            {**dict(kwargs), "updated_at": updated_at, "metric_at": stamps},
+        )
         if _snapshot_thread is None or not _snapshot_thread.is_alive():
             _snapshot_thread = threading.Thread(
                 target=_snapshot_writer, name="rc-telemetry-snapshot", daemon=True
@@ -407,30 +585,31 @@ def _snapshot_writer() -> None:
             for gid in due:
                 _snapshot_pending.pop(gid, None)
                 _snapshot_last_write[gid] = now
-        for gid, item in due.items():
-            values, defined, kwargs = item
-            try:
-                db.save_telemetry_snapshot(gid, values, defined or None, **kwargs)
-                with _snapshot_cv:
-                    _snapshot_stats["written"] += 1
-            except Exception as exc:  # noqa: BLE001 - o gravador nunca morre
-                with _snapshot_cv:
-                    _snapshot_stats["errors"] += 1
-                    # Não perde o dado: se nada mais novo chegou, devolve o mesmo snapshot à
-                    # fila; ele é regravado no próximo ciclo (após o intervalo mínimo).
+        batch = [(gid, values, defined or None, kwargs) for gid, (values, defined, kwargs) in due.items()]
+        try:
+            written = db.save_telemetry_snapshots(batch)
+            with _snapshot_cv:
+                _snapshot_stats["written"] += int(written)
+                _snapshot_stats["batches"] += 1
+        except Exception as exc:  # noqa: BLE001 - o gravador nunca morre
+            with _snapshot_cv:
+                _snapshot_stats["errors"] += 1
+                # Não perde o dado: o lote inteiro sofreu rollback; quem não foi substituído
+                # por algo mais novo volta à fila e é regravado após o intervalo mínimo.
+                for gid, item in due.items():
                     if gid not in _snapshot_pending:
                         _snapshot_pending[gid] = item
                         _snapshot_stats["retries"] += 1
-                print(
-                    f"[rapid] falha ao persistir snapshot de {gid}: {type(exc).__name__}: {exc}; "
-                    f"nova tentativa em {SNAPSHOT_MIN_SECONDS:.0f}s",
-                    flush=True,
-                )
+            print(
+                f"[rapid] falha ao persistir lote de {len(batch)} snapshot(s): "
+                f"{type(exc).__name__}: {exc}; nova tentativa em {SNAPSHOT_MIN_SECONDS:.0f}s",
+                flush=True,
+            )
 
 
 def snapshot_writer_stats() -> dict:
     with _snapshot_cv:
-        return {**_snapshot_stats, "pending": len(_snapshot_pending)}
+        return {**_snapshot_stats, "pending": len(_snapshot_pending), "producer": snapshot_producer()}
 
 
 def _load_bridge_status():
@@ -443,7 +622,19 @@ def _load_bridge_status():
         return {}
 
 
-def _transport_health(generator, bridge_status):
+def _bridge_port_index(bridge_status) -> dict[int, dict]:
+    """remotePort -> 1ª linha da porta no status da bridge (mesma regra do next() anterior)."""
+    index: dict[int, dict] = {}
+    for row in bridge_status.get("ports", []) or []:
+        try:
+            port = int(row.get("remotePort") or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        index.setdefault(port, row)
+    return index
+
+
+def _transport_health(generator, bridge_status, port_index=None):
     transport = str(generator.get("transport") or "reverse_tcp")
     base = {
         "transport": "unknown",
@@ -467,14 +658,9 @@ def _transport_health(generator, bridge_status):
         return base
 
     port = int(generator.get("listen_port") or 0)
-    item = next(
-        (
-            row
-            for row in bridge_status.get("ports", [])
-            if int(row.get("remotePort") or 0) == port
-        ),
-        None,
-    )
+    if port_index is None:
+        port_index = _bridge_port_index(bridge_status)
+    item = port_index.get(port)
     if not item:
         base["transport"] = "disconnected"
         return base
@@ -627,9 +813,21 @@ def _mode(generator, values):
     return {0: "OFF", 1: "MANUAL", 2: "AUTO", 3: "TESTE"}.get(raw, "N/D")
 
 
+# FAB-0097 R2: dentro de uma passada do overlay o pack de cada modelo é resolvido uma vez
+# (antes: ~20 consultas por gerador, uma por métrica validada).
+_overlay_scope = threading.local()
+
+
 def _pack(generator):
     model = str(generator.get("controller_model") or "").strip()
-    return pack_for_model(model) if model else None
+    if not model:
+        return None
+    memo = getattr(_overlay_scope, "packs", None)
+    if memo is None:
+        return pack_for_model(model)
+    if model not in memo:
+        memo[model] = pack_for_model(model)
+    return memo[model]
 
 
 def _metric_units(generator, configured: list[str]) -> dict[str, str]:
@@ -817,6 +1015,7 @@ def _frontend_generator(
     telemetry_stale=False,
     stale_metrics=None,
     telemetry_source=None,
+    metric_at=None,
 ):
     enabled = bool(generator.get("enabled"))
     online = status == "online"
@@ -867,6 +1066,8 @@ def _frontend_generator(
             "value": values.get(key),
             "unit": units.get(key),
             "lastKnown": key in stale_metrics or bool(telemetry_stale and key in values),
+            # FAB-0097 R2: carimbo real da amostra desta métrica (None se desconhecido).
+            "at": _known_at((metric_at or {}).get(key)) if key in values else None,
         }
         for key in configured_metrics
     }
@@ -967,13 +1168,25 @@ def _frontend_generator(
 
 
 def _overlay_generators(generators):
+    previous_scope = getattr(_overlay_scope, "packs", None)
+    _overlay_scope.packs = {} if previous_scope is None else previous_scope
+    try:
+        return _overlay_generators_body(generators)
+    finally:
+        _overlay_scope.packs = previous_scope
+
+
+def _overlay_generators_body(generators):
     bindings = load_bindings()
     bridge_status = _load_bridge_status()
+    port_index = _bridge_port_index(bridge_status)
+    binding_index = _BindingIndex(bindings)
+    _reload_snapshot_preload()
     matched = []
     all_channels = []
 
     for generator in generators:
-        binding = binding_for(generator, bindings)
+        binding = binding_index.binding_for(generator)
         matched.append(binding)
     # Q01 R2 #293: o reader lê sempre os canais de TODOS os bindings, mesmo numa consulta
     # filtrada por gerador. Assim um líder filtrado nunca deixa o cache cobrindo só parte
@@ -994,11 +1207,16 @@ def _overlay_generators(generators):
 
     for generator, binding in zip(generators, matched):
         configured = sorted((binding.get("channels") or {}).keys()) if binding else []
-        health = _transport_health(generator, bridge_status)
+        health = _transport_health(generator, bridge_status, port_index)
         acquisition_at, device_error = _device_collection_at(generator)
         snapshot = latest_telemetry_snapshot(generator["id"])
+        last_known_at: dict[str, int] = {}
 
         def last_known():
+            """(valores, definidos, carimbo do mais antigo exibido); carimbo por métrica em
+            last_known_at. Sem valor exibido, o carimbo é o do último snapshot. Algum valor
+            de proveniência desconhecida: carimbo None (idade desconhecida, nunca recente)."""
+            last_known_at.clear()
             if not snapshot:
                 return {}, [], None
             # Regra operacional: somente combustível, manutenção e horímetro
@@ -1030,8 +1248,12 @@ def _overlay_generators(generators):
                 ):
                     continue
                 values[key] = value
+                last_known_at[key] = int(snapshot["metric_at"].get(key, UNKNOWN_METRIC_AT))
             defined = [key for key in snapshot["defined"] if key in values]
-            return values, defined, snapshot["updated_at"]
+            if last_known_at:
+                stamps = [_known_at(at) for at in last_known_at.values()]
+                return values, defined, None if None in stamps else min(stamps)
+            return values, defined, _known_at(snapshot["updated_at"])
 
         if not generator.get("enabled"):
             health.update({"controller": "unknown", "telemetry": "not_configured"})
@@ -1080,21 +1302,29 @@ def _overlay_generators(generators):
         if ibcom_mode == "snapshot" and ibcom_web.supports(generator):
             web_data = None
             web_error = ""
+            web_metric_at = {}
             if snapshot:
-                snapshot_age = time.time() - int(snapshot.get("updated_at") or 0)
                 stale_after = max(
                     5.0,
                     float(os.environ.get("RC_IBCOM_WEB_STALE_SECONDS", "20")),
                 )
-                if 0 <= snapshot_age <= stale_after:
-                    web_data = {
-                        "values": dict(snapshot.get("values") or {}),
-                        "at": int(snapshot.get("updated_at") or time.time()),
-                    }
+                # FAB-0097 R2: só métricas cuja PRÓPRIA amostra é recente; um last-known
+                # herdado no snapshot não vira leitura IB-COM atual.
+                now_epoch = time.time()
+                fresh = {
+                    key: value
+                    for key, value in (snapshot.get("values") or {}).items()
+                    if _known_at(snapshot["metric_at"].get(key)) is not None
+                    and 0 <= now_epoch - snapshot["metric_at"][key] <= stale_after
+                }
+                if fresh:
+                    web_metric_at = {key: snapshot["metric_at"][key] for key in fresh}
+                    web_data = {"values": fresh, "at": min(web_metric_at.values())}
                 else:
                     web_error = "Snapshot IB-COM expirado"
         else:
             web_data, web_error = ibcom_web.telemetry(generator)
+            web_metric_at = {}
         if web_data:
             values = dict(web_data.get("values") or {})
             invalid_values = []
@@ -1130,7 +1360,13 @@ def _overlay_generators(generators):
                     else "partial",
                 }
             )
-            queue_telemetry_snapshot(generator["id"], values, defined, updated_at=web_at)
+            queue_telemetry_snapshot(
+                generator["id"],
+                values,
+                defined,
+                metric_at={key: web_metric_at.get(key, web_at) for key in values},
+                updated_at=web_at,
+            )
             detail_parts = []
             if web_error:
                 detail_parts.append(web_error)
@@ -1253,6 +1489,7 @@ def _overlay_generators(generators):
                     health=health,
                     telemetry_at=stale_at,
                     telemetry_stale=True,
+                    metric_at=dict(last_known_at),
                 )
             )
         elif values:
@@ -1262,12 +1499,21 @@ def _overlay_generators(generators):
             # Snapshot do card = leitura atual + somente last-known válidos.
             # Não persiste lixo histórico que deixou de ser definido. Gravado em fundo.
             snapshot_values = dict(display_values)
-            snapshot_defined = sorted(snapshot_values.keys())
             # Carimbo = instante real da amostra (o mais antigo entre sessão do device e reader).
             stamps = [at for at in (acquisition_at, sample_at) if at is not None]
             telemetry_at = int(min(stamps)) if stamps else int(time.time())
+            # FAB-0097 R2: last-known herdado guarda o PRÓPRIO carimbo e fica fora de
+            # "defined"; só a leitura atual recebe o carimbo desta amostra.
+            snapshot_metric_at = {
+                key: (telemetry_at if key in values else last_known_at.get(key, UNKNOWN_METRIC_AT))
+                for key in snapshot_values
+            }
             queue_telemetry_snapshot(
-                generator["id"], snapshot_values, snapshot_defined, updated_at=telemetry_at
+                generator["id"],
+                snapshot_values,
+                sorted(values.keys()),
+                metric_at=snapshot_metric_at,
+                updated_at=telemetry_at,
             )
             controller_ok = _has_controller_health(values, configured)
             health.update(
@@ -1296,6 +1542,7 @@ def _overlay_generators(generators):
                     health=health,
                     telemetry_at=telemetry_at,
                     stale_metrics=stale_metrics,
+                    metric_at=snapshot_metric_at,
                 )
             )
         elif invalid_values:
@@ -1314,6 +1561,7 @@ def _overlay_generators(generators):
                     health=health,
                     telemetry_at=stale_at,
                     telemetry_stale=True,
+                    metric_at=dict(last_known_at),
                 )
             )
         else:
@@ -1334,6 +1582,7 @@ def _overlay_generators(generators):
                     health=health,
                     telemetry_at=stale_at,
                     telemetry_stale=True,
+                    metric_at=dict(last_known_at),
                 )
             )
 

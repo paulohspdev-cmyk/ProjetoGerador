@@ -24,6 +24,21 @@ os.environ["RC_TELEMETRY_SNAPSHOT_MIN_SECONDS"] = "1"
 from app import db, rapid  # noqa: E402
 
 db.init_db()
+# FAB-0097 R2: só o produtor persiste; este processo de teste assume o papel.
+os.environ["RC_TELEMETRY_SNAPSHOT_PRODUCER"] = "1"
+
+
+def _batch_via_single(items):
+    """O gravador grava em lote (db.save_telemetry_snapshots); aqui o lote delega à função
+    unitária para os cenários abaixo poderem trocá-la (registro, lenta, falha)."""
+    count = 0
+    for gid, values, defined, kwargs in items:
+        db.save_telemetry_snapshot(gid, values, defined, **kwargs)
+        count += 1
+    return count
+
+
+db.save_telemetry_snapshots = _batch_via_single
 original_save_db = db.save_telemetry_snapshot
 
 READER_SECONDS = 1.5
@@ -150,7 +165,9 @@ while (rapid.snapshot_writer_stats()["pending"] or not overlay_saves) and time.m
     time.sleep(0.05)
 time.sleep(0.2)
 assert rapid.snapshot_writer_stats()["pending"] == 0
-assert overlay_saves[0] == ("gen-fresh", {"updated_at": int(sample)}), overlay_saves
+assert overlay_saves[0][0] == "gen-fresh", overlay_saves
+assert overlay_saves[0][1]["updated_at"] == int(sample), overlay_saves
+assert overlay_saves[0][1]["metric_at"] == {"rpm": int(sample), "frequency": int(sample)}, overlay_saves
 db.save_telemetry_snapshot = original_save_db
 print("Overlay: amostra recente = online; amostra velha = stale; 'sem dado ainda' = pendente: OK")
 
@@ -359,7 +376,7 @@ for node in ast.walk(tree):
             if (
                 isinstance(sub, ast.Call)
                 and isinstance(sub.func, ast.Attribute)
-                and sub.func.attr == "save_telemetry_snapshot"
+                and sub.func.attr in {"save_telemetry_snapshot", "save_telemetry_snapshots"}
             ):
                 callers.add(node.name)
 assert callers == {"_snapshot_writer"}, callers

@@ -248,4 +248,20 @@ finally:
     rapid.db.get_telemetry_snapshot = original_get_snapshot
     rapid.db.save_telemetry_snapshot = original_save_snapshot
 
+# FAB-0097 R2: overlay em escala + produtor único + carimbo por métrica (processo isolado).
+import os as _os
+import subprocess as _subprocess
+import sys as _sys
+
+_env = {k: v for k, v in _os.environ.items() if not k.startswith("RC_") or k.startswith("RC_TEST_")}
+_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+_scale = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "rapid_overlay_scale.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _scale.returncode == 0, _scale.stdout
+print("\n".join(line for line in _scale.stdout.splitlines() if "mediana" in line))
+print("Overlay em escala e snapshot com carimbo por métrica (FAB-0097 R2): OK")
+
 print("RC Geradores overlay Rapid resiliente: OK")
