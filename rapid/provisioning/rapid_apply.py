@@ -46,6 +46,7 @@ MUTATION_FILE = Path(
 )
 # Teto da janela anunciada; o overlay ignora janela vencida ou maior que isto.
 MUTATION_MAX_SECONDS = 120
+MUTATION_FILE_MODE = 0o640  # dono root (provision), grupo rcgeradores (API e worker leem)
 SERVER_SETTLE_SECONDS = float(os.environ.get("RC_RAPID_SERVER_SETTLE_SECONDS", "2"))
 
 
@@ -142,7 +143,10 @@ class mutation_window:
     def __enter__(self):
         now = time.time()
         payload = {**self.payload, "startedAt": now, "deadline": now + self.seconds}
-        _atomic_replace(str(MUTATION_FILE), json.dumps(payload).encode("utf-8"))
+        # FAB-0106 A7: lida pela API/worker (rcgeradores); 0640 + grupo do /run/rc-geradores.
+        _atomic_replace(
+            str(MUTATION_FILE), json.dumps(payload).encode("utf-8"), new_file_mode=MUTATION_FILE_MODE
+        )
         return self
 
     def __exit__(self, *_exc):

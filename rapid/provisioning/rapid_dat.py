@@ -160,7 +160,14 @@ def _row_spans(data: bytes, field_count: int) -> list[tuple[int, int]]:
     return spans
 
 
-def _atomic_replace(path: str, data: bytes) -> None:
+def _atomic_replace(path: str, data: bytes, *, new_file_mode: int | None = None) -> None:
+    """Grava ``data`` em ``path`` de forma atômica, preservando modo e dono de um arquivo existente.
+
+    mkstemp cria SEMPRE 0600 com o dono do processo. Para um arquivo NOVO que outro usuário
+    precisa ler (ex.: a janela de mutação, escrita pelo provision como root e lida pela API e pelo
+    worker como rcgeradores), passe ``new_file_mode``: o arquivo recebe esse modo e o grupo do
+    diretório (FAB-0106 A7; antes ficava 0600 root e a leitura falhava em silêncio).
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -179,6 +186,14 @@ def _atomic_replace(path: str, data: bytes) -> None:
                     os.fchown(fh.fileno(), previous.st_uid, previous.st_gid)
                 except PermissionError:
                     pass
+            elif new_file_mode is not None:
+                os.fchmod(fh.fileno(), new_file_mode)
+                fchown = getattr(os, "fchown", None)  # ausente no Windows (só desenvolvimento)
+                if fchown is not None:
+                    try:
+                        fchown(fh.fileno(), -1, target.parent.stat().st_gid)
+                    except PermissionError:
+                        pass
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, target)
