@@ -59,7 +59,15 @@ from .ops_schemas import (
     WorkOrderCreate,
     WorkOrderUpdate,
 )
-from .rapid import available_metrics, dashboard, load_bindings, overlay_generators, trend_for_generator
+from .rapid import (
+    available_metrics,
+    dashboard,
+    load_bindings,
+    overlay_generators,
+    start_ibcom_snapshot_pump,
+    stop_ibcom_snapshot_pump,
+    trend_for_generator,
+)
 from .production_guard import validate_production_runtime
 from .reporting import generate_report, safe_report_artifact_path
 from .schemas import CommandRequest, GeneratorCreate, GeneratorUpdate, LoginRequest, UserCreate, UserUpdate
@@ -88,9 +96,13 @@ async def lifespan(app: FastAPI):
     elif db.count_users() == 0:
         print("[api] AVISO: nenhum usuário cadastrado e RC_ADMIN_PASSWORD não foi definido", flush=True)
     ibcom_web.start_background(db.list_generators)
+    # FAB-0099: o snapshot IB-COM é gravado pelo processo do coletor (esta API) a cada poucos
+    # segundos, sem depender de GET; o worker (RC_IBCOM_WEB_MODE=snapshot) só o lê.
+    start_ibcom_snapshot_pump(db.list_generators)
     try:
         yield
     finally:
+        stop_ibcom_snapshot_pump()
         ibcom_web.stop_background()
 
 
