@@ -112,4 +112,50 @@ _proc = _subprocess.run([_sys.executable, "-c", "from app import transport_store
                         stderr=_subprocess.STDOUT, text=True, timeout=120)
 assert _proc.stdout.strip().splitlines()[-1] == "9000", _proc.stdout  # env não baixa abaixo do pior caso
 print("RC_RAPID_BRIDGE_TIMEOUT/_<porta>/RTU_QUIET inválidos (inf, nan, abc, 1e400): padrão, sem quebrar: OK")
+
+# Q01 rev 74: topo da faixa aceita (bridge 30 s + fila 60 s = 90 s) passa do teto do Rapid (30 s):
+# o provisionamento (validate_for_transport) recusa e diz o que reduzir; nenhum timeoutMs cabe.
+_top = (
+    "import json; from app import db, transport_store as t; db.init_db(); t.init_transport_db(); "
+    "g = {'id': 'g-top', 'tag': 'G-TOP', 'transport': 'reverse_tcp', 'listen_port': 15001, "
+    "'controller_model': 'InteliGen 200'}; db.create_generator({**g, 'site': 'Lab', 'controller_type': 'COMAP', 'modbus_unit': 1}); "
+    "out = {'worst': t.bridge_worst_case_ms(g), 'default': t.default_timeout_ms(g)}\n"
+    "try:\n t.validate_for_transport(g, t.get_transport_config('g-top')); out['validate'] = 'aceito'\n"
+    "except ValueError as e:\n out['validate'] = str(e)\n"
+    "t._assert_not_actively_bound = lambda i: None\n"
+    "try:\n t.set_transport_config('g-top', {'timeoutMs': 30000}, 'x'); out['set'] = 'aceito'\n"
+    "except ValueError as e:\n out['set'] = str(e)\n"
+    "out['flag'] = t.get_transport_config('g-top')['rapidTimeoutBelowBridgeWorstCase']\n"
+    "print(json.dumps(out, ensure_ascii=False))"
+)
+with tempfile.TemporaryDirectory(prefix="rc-m4top-", ignore_cleanup_errors=True) as _tmp_top:
+    _env = {k: v for k, v in os.environ.items() if not k.startswith("RC_RAPID_BRIDGE_TIMEOUT")}
+    _env.update({"RC_RAPID_BRIDGE_TIMEOUT": "30", "RC_BRIDGE_QUEUE_TIMEOUT": "60",
+                 "RC_DATA_DIR": _tmp_top, "RC_DB_FILE": str(Path(_tmp_top) / "top.db"),
+                 "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+    _proc = _subprocess.run([_sys.executable, "-c", _top], cwd=Path(__file__).resolve().parents[1], env=_env,
+                            stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT, text=True, timeout=120)
+    assert _proc.returncode == 0, _proc.stdout[-2000:]
+    _out = _json.loads(_proc.stdout.strip().splitlines()[-1])
+assert _out["worst"] == 90000 and _out["default"] == 30000, _out
+assert "excede o teto do timeout do Rapid (30000 ms)" in _out["validate"], _out
+assert "RC_BRIDGE_QUEUE_TIMEOUT" in _out["validate"] and "provisionamento recusado" in _out["validate"], _out
+assert "timeout da bridge" in _out["set"] or "pior caso da bridge" in _out["set"], _out  # nenhum valor cabe
+assert _out["flag"] is True, _out
+print("Bridge 30 s + fila 60 s (pior caso 90 s > teto 30 s): provisionamento recusado com o que reduzir: OK")
+
+# Pior caso que cabe no teto mas timeout gravado abaixo dele: provisionamento também recusa.
+with db.connect() as conn:
+    conn.execute("DELETE FROM generator_transport_config WHERE generator_id='gen-mbap'")
+    conn.execute(
+        "INSERT INTO generator_transport_config(generator_id,config_json,updated_by,updated_at) "
+        "VALUES ('gen-mbap','{\"timeoutMs\": 5500}','legado',0)"
+    )
+try:
+    transport_store.validate_for_transport(MBAP, transport_store.get_transport_config("gen-mbap"))
+    raise AssertionError("provisionamento aceito com timeout gravado 5500 < pior caso 8000")
+except ValueError as exc:
+    assert "não cobre o pior caso da bridge (8000 ms)" in str(exc), exc
+assert transport_store.validate_for_transport(MBAP, {}) is True  # padrão 9000 cobre
+print("Timeout gravado abaixo do pior caso: provisionamento recusado; padrão cobre: OK")
 print("RC Geradores timeout do Rapid contra o pior caso da bridge (FAB-0109 M4): OK")

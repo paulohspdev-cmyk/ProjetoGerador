@@ -30,6 +30,11 @@ BRIDGE_TIMEOUT_MS = max(500, int(_bridge_timeout_s() * 1000))
 # max(1, 4 + 2 x 0,3) + 4 = 12,6 s -> 13,6 s por gerador (default_timeout_ms). Antes: 5,5 s,
 # abaixo dos dois. Teto 30 s (mesma faixa aceita em set_transport_config). Configuração já
 # gravada não muda: segue sinalizada por rapidTimeoutBelowBridgeWorstCase.
+# Q01 rev 74: a faixa aceita da bridge vai além do teto (RC_RAPID_BRIDGE_TIMEOUT=30 +
+# RC_BRIDGE_QUEUE_TIMEOUT=60 = 90 s). Nesse caso nenhum timeout do Rapid cobre o pior caso:
+# validate_for_transport (chamado pelo provisionamento) RECUSA provisionar com timeout efetivo
+# <= pior caso e diz o que reduzir. Para caber: MBAP fila + timeout <= 29 s; RTU fila +
+# max(1, t + 2 x silêncio) + t <= 29 s.
 DEVICE_TIMEOUT_MARGIN_MS = 1000
 DEVICE_TIMEOUT_MAX_MS = 30000
 DEFAULT_POLL_DELAY_MS = max(
@@ -262,6 +267,20 @@ def validate_for_transport(generator: dict, config: dict):
         raise ValueError(f"Transporte não suportado: {transport}")
 
     timeout_ms = int(config.get("timeoutMs") or default_timeout_ms(generator))
+    worst = bridge_worst_case_ms(generator)
+    if worst is not None and timeout_ms <= worst:
+        if worst + DEVICE_TIMEOUT_MARGIN_MS > DEVICE_TIMEOUT_MAX_MS:
+            raise ValueError(
+                f"Pior caso da bridge ({worst} ms) "
+                f"excede o teto do timeout do Rapid ({DEVICE_TIMEOUT_MAX_MS} ms): reduza "
+                "RC_BRIDGE_QUEUE_TIMEOUT / RC_RAPID_BRIDGE_TIMEOUT (ou RC_RAPID_BRIDGE_TIMEOUT_<porta>) "
+                f"até pior caso + {DEVICE_TIMEOUT_MARGIN_MS} ms <= {DEVICE_TIMEOUT_MAX_MS} ms; "
+                "provisionamento recusado"
+            )
+        raise ValueError(
+            f"timeoutMs do Rapid ({timeout_ms} ms) não cobre o pior caso da bridge ({worst} ms); "
+            f"grave timeoutMs > {worst} na configuração de transporte; provisionamento recusado"
+        )
     if timeout_ms <= BRIDGE_TIMEOUT_MS:
         raise ValueError(
             f"timeoutMs do Rapid deve ser maior que o timeout da bridge ({BRIDGE_TIMEOUT_MS} ms)"
