@@ -71,7 +71,7 @@ from .rapid import (
 from .production_guard import validate_production_runtime
 from .reporting import generate_report, safe_report_artifact_path
 from .schemas import CommandRequest, GeneratorCreate, GeneratorUpdate, LoginRequest, UserCreate, UserUpdate
-from .security_service import begin_login, totp_required, verify_user_totp
+from .security_service import begin_login, finish_login, totp_required, verify_user_totp
 
 
 @asynccontextmanager
@@ -256,22 +256,22 @@ def system_health(user: dict = Depends(require_view)):
 
 @app.post("/api/auth/login")
 def auth_login(payload: LoginRequest, request: Request, response: Response):
-    key, allowed, retry = begin_login(payload.email, request, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
+    login, allowed, retry = begin_login(payload.email, request, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
     if not allowed:
         raise HTTPException(status_code=429, detail="Muitas tentativas. Tente novamente mais tarde.", headers={"Retry-After": str(retry)})
 
     user = authenticate(payload.email, payload.password)
     if not user:
-        platform_store.record_login_failure(key, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
+        finish_login(login, ok=False)
         db.add_audit(payload.email.strip().lower(), "login_failed", "session", "-", "credenciais inválidas")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="E-mail ou senha inválidos")
 
     if totp_required(user) and not verify_user_totp(user, payload.otp):
-        platform_store.record_login_failure(key, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
+        finish_login(login, ok=False)
         db.add_audit(user["email"], "login_2fa_failed", "session", user["id"], "TOTP inválido/ausente")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Código 2FA obrigatório ou inválido")
 
-    platform_store.clear_login_failures(key)
+    finish_login(login, ok=True)
     result = create_login_session(user, request, response)
     db.add_audit(user["email"], "login", "session", user["id"], "login efetuado")
     return {**result, "twoFactorEnabled": totp_required(user)}

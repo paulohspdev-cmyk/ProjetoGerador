@@ -8,7 +8,15 @@ from urllib.parse import quote
 
 from . import db, platform_store
 from .auth import hash_password, request_remote_ip, verify_password
-from .config import PASSWORD_RESET_TTL, PUBLIC_BASE_URL, SMTP_FROM, SMTP_HOST, TWO_FACTOR_ENFORCED
+from .config import (
+    LOGIN_ACCOUNT_MAX_FAILURES,
+    LOGIN_IP_MAX_FAILURES,
+    PASSWORD_RESET_TTL,
+    PUBLIC_BASE_URL,
+    SMTP_FROM,
+    SMTP_HOST,
+    TWO_FACTOR_ENFORCED,
+)
 from .secret_box import protect_secret, reveal_secret
 
 
@@ -16,10 +24,104 @@ def remote_ip(request) -> str:
     return request_remote_ip(request)
 
 
+def reserve_login_slot(key: str, limit: int, window_seconds: int = 900):
+    """FAB-0109 M8 (Q01 rev 73): reserva atômica de uma vaga (em curso + falhas) sob ``limit``.
+
+    Mesma tabela login_attempts. Numa só transação BEGIN IMMEDIATE: bloqueio vigente ou
+    ``failures >= limit`` recusam sem contar; senão a vaga é contada. Devolve (permitido,
+    retry_s). Logins em paralelo nunca passam do limite: a contagem vem antes da senha.
+    """
+    now = int(time.time())
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM login_attempts WHERE attempt_key=?", (key,)).fetchone()
+        if row and int(row["locked_until"]) > now:
+            return False, int(row["locked_until"]) - now
+        if row and now - int(row["window_started"]) > window_seconds:
+            conn.execute("DELETE FROM login_attempts WHERE attempt_key=?", (key,))
+            row = None
+        if not row:
+            conn.execute(
+                "INSERT INTO login_attempts(attempt_key,window_started,failures,locked_until) VALUES (?,?,1,0)",
+                (key, now),
+            )
+            return True, 0
+        if int(row["failures"]) >= int(limit):
+            return False, 1  # vagas ocupadas por tentativas em curso: tentar de novo em instantes
+        conn.execute("UPDATE login_attempts SET failures=failures+1 WHERE attempt_key=?", (key,))
+    return True, 0
+
+
+def release_login_slot(key: str) -> None:
+    """Devolve a vaga de uma tentativa que não deve contar (sucesso ou recusada adiante)."""
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE login_attempts SET failures=MAX(failures-1,0) WHERE attempt_key=?", (key,))
+
+
+def settle_login_failure(key: str, limit: int, lock_seconds: int = 900) -> None:
+    """A vaga reservada vira falha (fica contada); no limite, trava a chave."""
+    now = int(time.time())
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM login_attempts WHERE attempt_key=?", (key,)).fetchone()
+        if row and int(row["failures"]) >= int(limit) and int(row["locked_until"]) <= now:
+            conn.execute("UPDATE login_attempts SET locked_until=? WHERE attempt_key=?", (now + lock_seconds, key))
+
+
 def begin_login(email: str, request, max_failures: int, lock_seconds: int):
-    key = platform_store.login_key(email, remote_ip(request))
-    allowed, retry = platform_store.login_allowed(key, max_failures=max_failures, lock_seconds=lock_seconds)
-    return key, allowed, retry
+    """Reserva a tentativa ANTES do scrypt (FAB-0109 M8).
+
+    Três contadores na tabela login_attempts (mesma janela e bloqueio):
+    - par e-mail+IP (limite ``max_failures``) e conta, de qualquer IP (LOGIN_ACCOUNT_MAX_FAILURES):
+      a tentativa é contada de forma atômica (BEGIN IMMEDIATE) antes de verificar a senha; a
+      tentativa acima do limite trava a chave e recebe 429. Antes, só se lia o contador e a
+      falha era gravada depois do scrypt: 30 logins paralelos testavam 23 senhas com limite 5;
+    - IP, de qualquer conta (LOGIN_IP_MAX_FAILURES): Q01 rev 73 — a vaga também é reservada de
+      forma atômica ANTES do scrypt (``reserve_login_slot``: em curso + falhas <= limite); antes, só
+      a falha contava, depois do hash, e 20 logins paralelos de contas diferentes passavam com
+      limite 4. Sucesso devolve a vaga do IP (login correto não consome o limite de quem divide
+      o IP); falha a mantém e, no limite, trava o IP.
+    O IP é reservado primeiro; se par ou conta recusarem, a vaga do IP é devolvida.
+    Sucesso zera par e conta (``finish_login(..., ok=True)``).
+    """
+    email = str(email or "")
+    ip = remote_ip(request)
+    keys = {
+        "pair": platform_store.login_key(email, ip),
+        "account": platform_store.login_key(email, "*conta*"),
+        "ip": platform_store.login_key("*origem*", ip),
+    }
+    limits = {"pair": max_failures, "account": LOGIN_ACCOUNT_MAX_FAILURES, "ip": LOGIN_IP_MAX_FAILURES}
+    login = {"keys": keys, "limits": limits, "lock": lock_seconds}
+    for name in ("pair", "account", "ip"):  # bloqueio vigente: nada é reservado
+        allowed, retry = platform_store.login_allowed(keys[name], lock_seconds=lock_seconds)
+        if not allowed:
+            return login, False, retry
+    allowed, retry = reserve_login_slot(keys["ip"], limits["ip"])
+    if not allowed:
+        return login, False, retry
+    for name in ("pair", "account"):
+        # Conta a tentativa já agora; a (limite+1)-ésima trava a chave.
+        platform_store.record_login_failure(keys[name], max_failures=limits[name] + 1, lock_seconds=lock_seconds)
+    for name in ("pair", "account"):
+        allowed, retry = platform_store.login_allowed(keys[name], lock_seconds=lock_seconds)
+        if not allowed:
+            release_login_slot(keys["ip"])
+            return login, False, retry
+    return login, True, 0
+
+
+def finish_login(login: dict, ok: bool) -> None:
+    """Desfecho da tentativa reservada por ``begin_login``."""
+    keys, limits = login["keys"], login["limits"]
+    if ok:
+        platform_store.clear_login_failures(keys["pair"])
+        platform_store.clear_login_failures(keys["account"])
+        release_login_slot(keys["ip"])
+        return
+    # Par, conta e IP já foram contados na reserva; a falha mantém a vaga do IP e trava no limite.
+    settle_login_failure(keys["ip"], limits["ip"], lock_seconds=login["lock"])
 
 
 def totp_code(secret_base32: str, at: int | None = None, step: int = 30, digits: int = 6) -> str:

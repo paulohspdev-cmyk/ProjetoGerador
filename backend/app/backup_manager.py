@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -113,6 +114,49 @@ def _validate_binding_file(path: Path) -> None:
         validate_runtime_bindings(value)
     except BindingStoreError as exc:
         raise ValueError(f"Bindings Rapid inválidos no backup: {exc}") from exc
+
+
+# FAB-0109 (FAB-0096 I8): configuração dos demais serviços do Rapid (arquivos/retenção/módulos do
+# Server, Web e Agent). Antes só BaseDAT, Config e ScadaComm/Config entravam no backup.
+RAPID_SERVICE_CONFIG_DIRS = (
+    ("ScadaServer/Config", "rapid-scada/ScadaServerConfig"),
+    ("ScadaWeb/config", "rapid-scada/ScadaWebConfig"),
+    ("ScadaAgent/Config", "rapid-scada/ScadaAgentConfig"),
+)
+
+
+# FAB-0109 (Q01 rev 73): a configuração do Rapid carrega segredos de serviço (SecretKey de
+# Server/Comm/Web/Agent, senhas, connection strings). Ela é necessária para o restore e não pode
+# ser redigida (o restore devolveria serviços sem chave). Então é CLASSIFICADA: arquivo com
+# marcador de segredo torna o backup "com segredos" (metadado, auditoria e permissão 0600),
+# mesmo com RC_BACKUP_INCLUDE_SECRETS=0. Detecção conservadora: falso positivo só endurece.
+RAPID_SECRET_MARKER = re.compile(
+    rb"secret\s*key|password|passwd|\bpwd\b|token|connection\s*string|api\s*key|private\s*key",
+    re.IGNORECASE,
+)
+RAPID_SECRET_SCAN_LIMIT = 8 * 1024 * 1024
+
+
+def _rapid_config_secret_files(trees) -> list[str]:
+    """Arcnames dos arquivos de configuração do Rapid com marcador de segredo."""
+    found = []
+    for source, arcname in trees:
+        if not source.exists():
+            continue
+        files = [source] if source.is_file() else sorted(p for p in source.rglob("*") if p.is_file())
+        for path in files:
+            name = arcname if path == source else f"{arcname}/{path.relative_to(source).as_posix()}"
+            try:
+                if path.stat().st_size > RAPID_SECRET_SCAN_LIMIT:
+                    found.append(name)  # grande demais para ler: tratado como sensível
+                    continue
+                data = path.read_bytes()
+            except OSError:
+                found.append(name)  # ilegível: tratado como sensível
+                continue
+            if RAPID_SECRET_MARKER.search(data) or RAPID_SECRET_MARKER.search(path.name.encode()):
+                found.append(name)
+    return found
 
 
 def _add_if_exists(tar: tarfile.TarFile, path: Path, arcname: str):
@@ -435,6 +479,7 @@ def create_full_backup(actor: str = "system", retention: int | None = None) -> d
     offsite_path = None
     bindings_included = False
     rapid_archive_included = False
+    rapid_secret_files: list[str] = []
 
     try:
         with tempfile.TemporaryDirectory(prefix="rc-backup-") as tmp:
@@ -460,16 +505,20 @@ def create_full_backup(actor: str = "system", retention: int | None = None) -> d
                 _add_if_exists(tar, PROJECT_ROOT / "rapid", "product/rapid")
                 _add_if_exists(tar, PROJECT_ROOT / "controllers", "product/controllers")
                 _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / "BaseDAT", "rapid-scada/BaseDAT")
-                _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / "Config", "rapid-scada/Config")
-                _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / "ScadaComm/Config", "rapid-scada/ScadaCommConfig")
+                rapid_config_trees = [
+                    (Path(RAPID_SCADA_ROOT) / "Config", "rapid-scada/Config"),
+                    (Path(RAPID_SCADA_ROOT) / "ScadaComm/Config", "rapid-scada/ScadaCommConfig"),
+                    *((Path(RAPID_SCADA_ROOT) / relative, arcname) for relative, arcname in RAPID_SERVICE_CONFIG_DIRS),
+                ]
+                rapid_secret_files = _rapid_config_secret_files(rapid_config_trees)
+                for source, arcname in rapid_config_trees:
+                    _add_if_exists(tar, source, arcname)
                 if Path(RAPID_ARCHIVE_DIR).exists():
                     _add_if_exists(tar, Path(RAPID_ARCHIVE_DIR), "rapid-scada/Archive")
                     rapid_archive_included = True
+            # Com segredo (env/TOTP ou configuração do Rapid): só o dono lê o arquivo.
+            os.chmod(staged_archive, 0o600 if (INCLUDE_SECRETS or rapid_secret_files) else 0o640)
             os.replace(staged_archive, archive)
-        try:
-            os.chmod(archive, 0o640)
-        except PermissionError:
-            pass
         offsite = _offsite_target(archive)
         offsite_path = str(offsite) if offsite else None
     except Exception as exc:
@@ -509,6 +558,13 @@ def create_full_backup(actor: str = "system", retention: int | None = None) -> d
                 (detail, backup_id),
             )
 
+    secrets_included = bool(INCLUDE_SECRETS or rapid_secret_files)
+    secrets_label = ",".join(
+        part for part in (
+            "env+totp" if INCLUDE_SECRETS else "",
+            f"rapid-config({len(rapid_secret_files)})" if rapid_secret_files else "",
+        ) if part
+    ) or "excluded"
     db.add_audit(
         actor,
         "backup",
@@ -516,7 +572,7 @@ def create_full_backup(actor: str = "system", retention: int | None = None) -> d
         backup_id,
         (
             f"{result} {size} bytes; bindings={bindings_included}; "
-            f"secrets={'included' if INCLUDE_SECRETS else 'excluded'}; "
+            f"secrets={secrets_label}; "
             f"offsite={bool(offsite_path)}; "
             f"retention_local_removed={local_retention_removed}; "
             f"retention_offsite_removed={offsite_retention_removed}; "
@@ -533,7 +589,9 @@ def create_full_backup(actor: str = "system", retention: int | None = None) -> d
         "detail": detail,
         "created_at": int(time.time()),
         "bindingsIncluded": bindings_included,
-        "secretsIncluded": INCLUDE_SECRETS,
+        "secretsIncluded": secrets_included,
+        "productSecretsIncluded": INCLUDE_SECRETS,
+        "rapidConfigSecretFiles": rapid_secret_files,
         "totpSecretEncryptedInDatabase": True,
         "offsiteCarriesTotpRecoveryKey": bool(offsite_path and Path(TOTP_KEY_FILE).is_file()),
         "rapidHistoricalArchiveIncluded": rapid_archive_included,
@@ -898,6 +956,10 @@ def restore_archive(archive_path: str | Path, restore_rapid: bool = True) -> dic
                     (root / "rapid-scada/BaseDAT", Path(RAPID_SCADA_ROOT) / "BaseDAT"),
                     (root / "rapid-scada/Config", Path(RAPID_SCADA_ROOT) / "Config"),
                     (root / "rapid-scada/ScadaCommConfig", Path(RAPID_SCADA_ROOT) / "ScadaComm/Config"),
+                    *(
+                        (root / arcname, Path(RAPID_SCADA_ROOT) / relative)
+                        for relative, arcname in RAPID_SERVICE_CONFIG_DIRS
+                    ),
                     (root / "rapid-scada/Archive", Path(RAPID_ARCHIVE_DIR)),
                 ]
                 for src, dst in pairs:

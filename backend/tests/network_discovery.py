@@ -81,3 +81,16 @@ assert updated["listen_port"] == 15006
 assert updated["modbus_unit"] == 10
 
 print("RC Geradores descoberta e reconfiguração segura: OK")
+
+# FAB-0109 M4: timeout do Rapid contra o pior caso real da bridge (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+from pathlib import Path as _Fab0109Path  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(_Fab0109Path(__file__).resolve().parent / "transport_worst_case.py")],
+    cwd=_Fab0109Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Timeout do Rapid contra o pior caso da bridge (FAB-0109 M4): OK")

@@ -42,3 +42,12 @@ assert _cache.returncode == 0, _cache.stdout
 print("Topologia/catálogo em cache (FAB-0097 R2): OK")
 
 print("power topology: ok")
+
+# FAB-0109: retenção do arquivo histórico do Rapid (processo separado).
+_fab0109 = _subprocess.run(
+    [_sys.executable, str(_Path(__file__).resolve().parent / "rapid_archive_retention.py")],
+    cwd=_Path(__file__).resolve().parents[1], stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Retenção do arquivo histórico do Rapid (FAB-0109): OK")
