@@ -81,11 +81,19 @@ RAPID_MUTATION_FILE = Path(
     os.environ.get("RC_RAPID_MUTATION_FILE", "/run/rc-geradores/rapid-mutation.json")
 )
 RAPID_MUTATION_MAX_SECONDS = 120
+_mutation_unreadable_warned = False
 
 
 def _mutation_window():
+    global _mutation_unreadable_warned
     try:
         payload = json.loads(RAPID_MUTATION_FILE.read_text(encoding="utf-8"))
+    except PermissionError as exc:
+        # FAB-0106 A7: antes engolido em silêncio; a janela nunca era vista em produção.
+        if not _mutation_unreadable_warned:
+            _mutation_unreadable_warned = True
+            print(f"[rapid] ALERTA: janela de mutação ilegível ({exc}); verifique dono/modo", flush=True)
+        return None
     except (OSError, ValueError):
         return None
     if not isinstance(payload, dict):

@@ -273,4 +273,13 @@ _ibcom = _subprocess.run(
 assert _ibcom.returncode == 0, _ibcom.stdout
 print("Produtor de snapshot inclui IB-COM (FAB-0099): OK")
 
+# FAB-0106 A7: janela de mutação gravada pelo provision (root) legível pela API/worker.
+_mode = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "rapid_mutation_window_mode.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _mode.returncode == 0, _mode.stdout
+print("Janela de mutação legível pela API/worker (FAB-0106 A7): OK")
+
 print("RC Geradores overlay Rapid resiliente: OK")
