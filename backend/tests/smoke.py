@@ -400,3 +400,16 @@ from app import rapid as _rapid_pump_end  # noqa: E402
 assert not _rapid_pump_end.ibcom_snapshot_pump_stats()["running"], "bomba IB-COM deve parar com a API"
 print("RC Geradores backend smoke: OK")
 tmp.cleanup()
+
+# FAB-0109: backup completo inclui a configuração Rapid Server/Web/Agent (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+from pathlib import Path as _Fab0109Path  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(_Fab0109Path(__file__).resolve().parent / "backup_rapid_config.py")],
+    cwd=_Fab0109Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Backup da configuração Rapid Server/Web/Agent (FAB-0109): OK")

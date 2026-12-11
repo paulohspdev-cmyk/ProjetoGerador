@@ -248,3 +248,16 @@ assert "BRIDGE_RESTART_NEEDED=0" in preserve_block, "so o codigo 1 pode preserva
 assert deploy.count("BRIDGE_RESTART_NEEDED=0") == 1
 
 print("RC Geradores deploy bridge restart graph: OK")
+
+# FAB-0109 M11: restore_backup.py religa o que parou se uma parada falhar (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+from pathlib import Path as _Fab0109Path  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(_Fab0109Path(__file__).resolve().parent / "restore_stop_rollback.py")],
+    cwd=_Fab0109Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Restore religa o que parou (FAB-0109 M11): OK")

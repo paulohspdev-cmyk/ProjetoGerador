@@ -203,9 +203,9 @@ for function, first_write in (
                           if i != -1)
     if function is not bridge.ignt_basebox_command:  # BaseBox: AccessCode é autenticação (_ignt_access_pdu)
         assert first_any_write == write_at, (function.__name__, "há escrita antes do checkpoint")
-    check_at = source.rfind("authorize_command_write()", 0, write_at)
+    check_at = source.rfind("await authorize_command_write_async()", 0, write_at)  # FAB-0109 M2
     assert check_at != -1, function.__name__
-    between = source[check_at:write_at]
+    between = source[check_at + len("await authorize_command_write_async()"):write_at]
     assert "await" not in between.replace("await _ignt_tcp_request(", "").replace(
         "await self.request_locked(", "").replace("await self._icnt_request_locked(", ""), (
         function.__name__, between)
@@ -277,3 +277,15 @@ for label, pack in {
         pass
 print("Cada condição faltante bloqueia sozinha na bridge: OK")
 print("RC Geradores gate de homologação no socket da bridge (FAB-0089 B5/N21): OK")
+
+# Auditoria de comando fora do event loop (FAB-0109 M2): teste encadeado (processo separado, returncode checado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(Path(__file__).resolve().parent / "bridge_audit_off_loop.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Auditoria de comando fora do event loop (FAB-0109 M2): OK")

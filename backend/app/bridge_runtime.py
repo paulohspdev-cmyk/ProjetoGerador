@@ -26,12 +26,16 @@ from pathlib import Path
 
 from . import bridge, db, domain_store, ig4_lab, ig4_prod, traffic_store
 from .controller_library import command_firmware_approval, pack_for_model
-from .production_guard import validate_production_runtime
+from .production_guard import production_mode, validate_production_runtime
 
 STATUS_FILE = Path(os.environ.get("RC_BRIDGE_STATUS_FILE", "/run/rc-geradores/bridge-status.json"))
 CONNECT_RATE_LIMIT = max(1, int(os.environ.get("RC_RAPID_CONNECT_RATE_LIMIT", "30")))
 REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER", "30")))
-REQUIRE_ALLOWLIST = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
+REQUIRE_ALLOWLIST_EXPLICIT = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
+# FAB-0109 M1: em produção a allowlist de peer é obrigatória no runtime, mesmo sem
+# RC_RAPID_REQUIRE_ALLOWLIST=1 (antes só o preflight exigia). Sem CIDR, cada porta fica
+# bloqueada e logada (falha fechada por porta); o processo não cai no import.
+REQUIRE_ALLOWLIST = REQUIRE_ALLOWLIST_EXPLICIT or production_mode()
 # RCG-07 Setor 4 (3) / I2: modems simultâneos em espera numa porta de admissão.
 ADMISSION_MAX_PEERS = bridge._env_int("RC_BRIDGE_ADMISSION_MAX_PEERS", 16, 1, 256)
 # RCG-07 Setor 4 (9) / RK05 (H12): o teto fixo de 256 portas de admissão (e faixa de 256) impedia
@@ -122,10 +126,10 @@ def reevaluate_admission_cap(reason: str = "") -> int:
     admission_overload.update(cap=cap, waiting=admission_waiting_total)
     return cap
 ADMISSION_READ_CYCLE = 10.0  # ciclo de "ainda em espera" (touch) do modem em admissão
-UNIT_BACKOFF_BASE = max(0.5, float(os.environ.get("RC_RAPID_UNIT_BACKOFF_BASE", "5")))
+UNIT_BACKOFF_BASE = bridge._env_float("RC_RAPID_UNIT_BACKOFF_BASE", 5.0, 0.5, 3600.0)  # FAB-0109 M16
 UNIT_BACKOFF_MAX = max(
     UNIT_BACKOFF_BASE,
-    float(os.environ.get("RC_RAPID_UNIT_BACKOFF_MAX", "30")),
+    bridge._env_float("RC_RAPID_UNIT_BACKOFF_MAX", 30.0, 0.5, 3600.0),
 )
 
 FRAMING_MODBUS_TCP = "modbus_tcp"
@@ -230,7 +234,7 @@ def _parse_admission_ports(raw: str) -> set[int]:
 REMOTE_ALLOWED_NETWORKS = _allowed_networks()
 PORT_ALLOWED_NETWORKS = _port_allowed_networks()
 ADMISSION_PORTS = _parse_admission_ports(os.environ.get("RC_MODEM_ADMISSION_PORTS", ""))
-if REQUIRE_ALLOWLIST and not REMOTE_ALLOWED_NETWORKS and not PORT_ALLOWED_NETWORKS:
+if REQUIRE_ALLOWLIST_EXPLICIT and not REMOTE_ALLOWED_NETWORKS and not PORT_ALLOWED_NETWORKS:
     raise RuntimeError(
         "RC_RAPID_REQUIRE_ALLOWLIST=1 exige RC_RAPID_REMOTE_ALLOWED_CIDRS "
         "ou RC_RAPID_REMOTE_ALLOWED_CIDRS_<PORTA>"
@@ -1289,7 +1293,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         # começa zerada, com drenagem até silêncio antes do 1º envio. Sonda sem resposta: X segue
         # bloqueado, sem reabrir (escravo mudo não faz a porta oscilar). Sem sonda distinguível:
         # falha fechada (exceção 11, nada enviado). Estado vinculado ao par reader/writer.
-        quiet_ms = float(os.environ.get("RC_RAPID_RTU_QUIET_MS", "300") or 300)
+        quiet_ms = bridge._env_float("RC_RAPID_RTU_QUIET_MS", 300.0, 50.0, 2000.0)  # FAB-0109 M16
         self.rtu_quiet = min(2.0, max(0.05, quiet_ms / 1000.0))
         self.rtu_drain_limit = max(1.0, self.rtu_timeout + 2 * self.rtu_quiet)
         self._rtu_state_reader = None
@@ -2414,7 +2418,8 @@ def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict
             continue
         if REQUIRE_ALLOWLIST and not allowed_networks:
             bridge.log(
-                f"porta {port}: listener bloqueado; RC_RAPID_REQUIRE_ALLOWLIST=1 "
+                f"porta {port}: listener bloqueado; allowlist obrigatória "
+                "(RC_RAPID_REQUIRE_ALLOWLIST=1 ou RC_ENVIRONMENT=production) "
                 "e nenhuma allowlist global/por-porta foi configurada"
             )
             continue

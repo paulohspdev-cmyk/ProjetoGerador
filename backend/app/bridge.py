@@ -13,6 +13,7 @@ homologados para InteliGen 200, com intertravamento e auditoria.
 """
 
 import asyncio
+import atexit
 import contextlib
 import contextvars
 import json
@@ -20,6 +21,7 @@ import math
 import os
 import socket
 import struct
+import sys
 import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future
@@ -34,7 +36,29 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_BIND", "0.0.0.0"))
 LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
-TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+
+
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    """FAB-0109 M16: float do ambiente sempre finito e em [low, high].
+
+    Antes, "abc" derrubava o import da bridge e "inf"/"nan" viravam prazos inválidos (ou
+    OverflowError em int(inf)). Valor inválido ou não finito volta ao padrão, com alerta.
+    """
+    raw = os.environ.get(name, "")
+    value = float(default)
+    if str(raw).strip():
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = math.nan
+        if math.isfinite(parsed):
+            value = parsed
+        else:
+            print(f"ALERTA {name}={raw!r} inválido ou não finito; usando {default}", file=sys.stderr, flush=True)
+    return min(high, max(low, value))
+
+
+TIMEOUT = _env_float("RC_RAPID_BRIDGE_TIMEOUT", 4.0, 0.5, 30.0)
 
 
 def _env_int(name: str, default: int, low: int, high: int) -> int:
@@ -79,6 +103,8 @@ class PersistenceWorker:
     - observações (peer de modem: registro/touch/rejeição): coalescidas por chave (a mais
       recente vence); cheia -> descarte contado. A prioridade sempre passa na frente.
     O event loop só enfileira (O(1)); banco travado por 3 s ou 15 s não para as portas.
+    FAB-0109: ``close(timeout)`` drena as filas e encerra a thread (chamado no atexit); depois
+    dele, prioridade nova levanta PersistenceQueueFull e observação nova é descartada e contada.
     """
 
     def __init__(self, priority_limit: int = 1024, observation_limit: int = 2048):
@@ -88,6 +114,8 @@ class PersistenceWorker:
         self._priority: deque = deque()
         self._observations: OrderedDict = OrderedDict()
         self._thread = None
+        self._closed = False
+        self._running_priority = False
         self.stats = {
             "processed": 0, "errors": 0, "coalesced": 0, "droppedObservations": 0,
             "priorityRejected": 0, "lastError": None, "lastErrorAt": None,
@@ -101,6 +129,9 @@ class PersistenceWorker:
     def submit_priority(self, fn, *args, **kwargs) -> Future:
         future: Future = Future()
         with self._cond:
+            if self._closed:
+                self.stats["priorityRejected"] += 1
+                raise PersistenceQueueFull("fila de persistência encerrada (close)")
             if len(self._priority) >= self.priority_limit:
                 self.stats["priorityRejected"] += 1
                 raise PersistenceQueueFull(
@@ -113,6 +144,9 @@ class PersistenceWorker:
 
     def submit_observation(self, key, fn, *args, on_error=None, **kwargs) -> bool:
         with self._cond:
+            if self._closed:
+                self.stats["droppedObservations"] += 1
+                return False
             if key in self._observations:
                 self.stats["coalesced"] += 1
                 self._observations[key] = (fn, args, kwargs, on_error, self._observations[key][4])
@@ -129,17 +163,27 @@ class PersistenceWorker:
         while True:
             with self._cond:
                 while not self._priority and not self._observations:
+                    if self._closed:
+                        return  # sentinela: fila drenada depois do close
                     self._cond.wait()
                 if self._priority:
                     fn, args, kwargs, future, _at = self._priority.popleft()
                     on_error = None
+                    self._running_priority = True
                 else:
                     _key, (fn, args, kwargs, on_error, _at) = self._observations.popitem(last=False)
                     future = None
             if future is not None and not future.set_running_or_notify_cancel():
+                with self._cond:
+                    self._running_priority = False
                 continue
             try:
-                result = fn(*args, **kwargs)
+                try:
+                    result = fn(*args, **kwargs)
+                finally:
+                    if future is not None:
+                        with self._cond:
+                            self._running_priority = False
             except BaseException as exc:  # noqa: BLE001 - registrado e devolvido ao chamador
                 self.stats["errors"] += 1
                 self.stats["lastError"] = f"{type(exc).__name__}: {exc}"
@@ -156,11 +200,34 @@ class PersistenceWorker:
             if future is not None:
                 future.set_result(result)
 
+    def close(self, timeout: float = 5.0) -> bool:
+        """Recusa trabalho novo, drena o que já está na fila e aguarda a thread até ``timeout``.
+
+        Devolve True se a thread terminou (ou nunca existiu). Idempotente.
+        """
+        with self._cond:
+            self._closed = True
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is None or thread is threading.current_thread():
+            return True
+        thread.join(max(0.0, float(timeout)))
+        return not thread.is_alive()
+
+    def pending(self) -> dict:
+        """Trabalho ainda não gravado: prioridades na fila + a em execução, observações na fila."""
+        with self._cond:
+            return {
+                "priority": len(self._priority) + (1 if self._running_priority else 0),
+                "observations": len(self._observations),
+            }
+
     def snapshot(self) -> dict:
         with self._cond:
             oldest = [item[4] for item in self._priority] + [item[4] for item in self._observations.values()]
             return {
                 **self.stats,
+                "closed": self._closed,
                 "priorityQueued": len(self._priority),
                 "observationsQueued": len(self._observations),
                 "priorityLimit": self.priority_limit,
@@ -170,6 +237,39 @@ class PersistenceWorker:
 
 
 persistence = PersistenceWorker()
+# FAB-0109 (Q01 rev 73): orçamento de drenagem no fim do processo. A unit tem TimeoutStopSec=30;
+# antes daqui a parada usa até CONTROL_STOP_TIMEOUT (3 s) + STOP_TIMEOUT dos listeners (5 s), então
+# 20 s de padrão cabem no prazo e o máximo (25 s) ainda fica abaixo do SIGKILL do systemd.
+PERSIST_DRAIN_TIMEOUT = float(_env_int("RC_BRIDGE_PERSIST_DRAIN_TIMEOUT", 20, 1, 25))
+PERSIST_DRAIN_FAILED_EXIT = 70  # EX_SOFTWARE: a parada não foi limpa
+
+
+def _drain_persistence_at_exit(worker=None, timeout=None) -> bool:
+    """Fim do processo: drena a fila dentro do orçamento; se não drenar, registra e sai != 0.
+
+    Sem isso a thread daemon gravava durante o shutdown ("Fatal Python error") e, quando o prazo
+    vencia, o processo saía com código 0 perdendo em silêncio comando/auditoria já aceitos.
+    """
+    worker = persistence if worker is None else worker
+    budget = PERSIST_DRAIN_TIMEOUT if timeout is None else float(timeout)
+    if worker.close(budget):
+        return True
+    left = worker.pending()
+    message = (
+        f"[rapid-bridge] ALERTA CRÍTICO: persistência não drenou em {budget:g}s no encerramento; "
+        f"{left['priority']} gravação(ões) de comando/auditoria e {left['observations']} "
+        f"observação(ões) não gravadas; saindo com código {PERSIST_DRAIN_FAILED_EXIT}"
+    )
+    try:
+        print(message, file=sys.stderr, flush=True)
+        sys.stdout.flush()
+    except Exception:
+        pass
+    # Em atexit, SystemExit é ignorado: só os._exit garante o código != 0 para o systemd/operador.
+    os._exit(PERSIST_DRAIN_FAILED_EXIT)
+
+
+atexit.register(_drain_persistence_at_exit)
 
 
 async def persist_priority(fn, *args, **kwargs):
@@ -412,9 +512,9 @@ def configure_keepalive(writer) -> dict:
         keepalive_stats["failed"] += 1
         log(f"keepalive não aplicado: {type(exc).__name__}: {exc}")
     return applied
-RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
+RECONCILE_SECONDS = _env_float("RC_RAPID_RECONCILE_SECONDS", 5.0, 1.0, 300.0)
 # Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
-STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
+STOP_TIMEOUT = _env_float("RC_RAPID_BRIDGE_STOP_TIMEOUT", 5.0, 0.1, 120.0)
 CONTROL_SOCKET = os.environ.get("RC_RAPID_CONTROL_SOCKET", "/run/rc-geradores/control.sock")
 ENABLE_IG200_CONTROL = os.environ.get("RC_ENABLE_IG200_CONTROL", "0").strip() == "1"
 ENABLE_IG4_PROD_CONTROL = os.environ.get("RC_ENABLE_IG4_PROD_CONTROL", "0").strip() == "1"
@@ -502,7 +602,7 @@ ICNT_STOP_RETURN = 0x000002FE
 # normal só com field_validated; 1ª validação só no modo de validação em campo do gerador.
 #
 # Revisão Q01 05: a decisão do início do handler é só uma recusa antecipada. A decisão que vale é
-# reavaliada por authorize_command_write(), chamada por cada executor DENTRO da sua exclusão e
+# reavaliada por authorize_command_write_async(), chamada por cada executor DENTRO da sua exclusão e
 # imediatamente antes da 1ª escrita de efeito (FC16 do argumento de comando). Uma janela de
 # validação que vencer durante a espera bloqueia a escrita; o uso efetivo da janela é auditado
 # nesse ponto e, sem auditoria, nada é escrito. Escrita sem escopo de autorização é recusada.
@@ -1000,20 +1100,25 @@ def require_pack_command_homologation(pack, action, generator=None, *, audit: bo
     if not decision["allowed"]:
         raise PermissionError(f"controle bloqueado: {decision['reason']}")
     if audit and decision["mode"] == "field_validation":
-        expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(decision["expiresAt"])))
-        try:
-            db.add_audit(
-                "bridge",
-                f"command_{str(action).lower()}_field_validation_mode",
-                "generator",
-                str(generator.get("id") or ""),
-                f"{str(action).upper()} liberado pelo modo de validação em campo; janela expira {expires}",
-            )
-        except Exception as exc:
-            raise PermissionError(
-                "controle bloqueado: uso do modo de validação em campo não registrado na auditoria"
-            ) from exc
+        _audit_field_validation(action, generator, decision)
     return decision
+
+
+def _audit_field_validation(action, generator, decision) -> None:
+    """Grava o uso do modo de validação em campo; falha = PermissionError (nada escrito)."""
+    expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(decision["expiresAt"])))
+    try:
+        db.add_audit(
+            "bridge",
+            f"command_{str(action).lower()}_field_validation_mode",
+            "generator",
+            str((generator or {}).get("id") or ""),
+            f"{str(action).upper()} liberado pelo modo de validação em campo; janela expira {expires}",
+        )
+    except Exception as exc:
+        raise PermissionError(
+            "controle bloqueado: uso do modo de validação em campo não registrado na auditoria"
+        ) from exc
 
 
 @contextlib.contextmanager
@@ -1034,8 +1139,7 @@ def command_authorization_scope(pack, action, generator, *, deadline=None, trace
         _command_authorization.reset(token)
 
 
-def authorize_command_write() -> dict:
-    """Chamado pelo executor, dentro da exclusão, IMEDIATAMENTE antes da 1ª escrita de efeito."""
+def _authorize_prepare():
     scope = _command_authorization.get()
     if scope is None:
         raise PermissionError(
@@ -1055,7 +1159,13 @@ def authorize_command_write() -> dict:
     # são reavaliados DEPOIS da auditoria gravada e imediatamente antes da escrita.
     decided_utc = time.time()
     decided_mono = time.monotonic()
-    decision = require_pack_command_homologation(scope["pack"], scope["action"], scope["generator"])
+    decision = require_pack_command_homologation(
+        scope["pack"], scope["action"], scope["generator"], audit=False
+    )
+    return scope, ensure_deadline, decided_utc, decided_mono, decision
+
+
+def _authorize_finish(scope, ensure_deadline, decided_utc, decided_mono, decision) -> dict:
     if decision["mode"] == "field_validation":
         expires_at = float(decision["expiresAt"])
         elapsed = time.monotonic() - decided_mono
@@ -1072,6 +1182,36 @@ def authorize_command_write() -> dict:
         # erro é "indeterminate", nunca "falhou".
         trace["written"] = True
     return decision
+
+
+def authorize_command_write() -> dict:
+    """Versão síncrona (ferramentas e testes fora do loop). Os executores usam a assíncrona."""
+    prepared = _authorize_prepare()
+    scope, _ensure, _utc, _mono, decision = prepared
+    if decision["mode"] == "field_validation":
+        _audit_field_validation(scope["action"], scope["generator"], decision)
+    return _authorize_finish(*prepared)
+
+
+async def authorize_command_write_async() -> dict:
+    """Chamado pelo executor, dentro da exclusão, IMEDIATAMENTE antes da 1ª escrita de efeito.
+
+    FAB-0109 M2: a auditoria do modo de validação em campo vai para a fila de prioridade da
+    thread de persistência; com o SQLite travado (timeout=15 s) só este comando espera e o
+    event loop da bridge segue. Janela e prazo são reavaliados depois da auditoria; entre o
+    retorno e a 1ª escrita não há outro await.
+    """
+    prepared = _authorize_prepare()
+    scope, _ensure, _utc, _mono, decision = prepared
+    if decision["mode"] == "field_validation":
+        try:
+            await persist_priority(_audit_field_validation, scope["action"], scope["generator"], decision)
+        except PersistenceQueueFull as exc:
+            raise PermissionError(
+                "controle bloqueado: uso do modo de validação em campo não registrado na auditoria "
+                f"({exc})"
+            ) from exc
+    return _authorize_finish(*prepared)
 
 
 def log(message):
@@ -1485,7 +1625,7 @@ async def il4_amf25_command(generator: dict, action: str) -> dict:
                 f"STOP InteliLite 4 recusado: RPM caiu antes do comando ({rpm_immediate})"
             )
 
-        authorize_command_write()
+        await authorize_command_write_async()
         tid += 1
         arg_resp = await _ignt_tcp_request(
             reader, writer, tid, unit,
@@ -1715,7 +1855,7 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
                 f"{action.upper()} BaseBox recusado: estado crítico mudou entre validações"
             )
 
-        authorize_command_write()
+        await authorize_command_write_async()
         tid += 1
         arg_resp = await _ignt_tcp_request(
             reader, writer, tid, unit,
@@ -2186,7 +2326,7 @@ class BridgePort:
                     f"{action.upper()} InteliCompact NT recusado: RPM mudou antes do comando"
                 )
 
-            authorize_command_write()
+            await authorize_command_write_async()
             arg_resp = await self._icnt_request_locked(
                 unit,
                 write_multiple_u32_pdu(ICNT_COMMAND_ARGUMENT_ADDRESS, argument),
@@ -2300,7 +2440,7 @@ class BridgePort:
             if action == "start" and rpm_before > IG200_MAX_START_RPM:
                 return {"ok": False, "accepted": False, "reason": f"partida bloqueada: motor já apresenta {rpm_before} rpm", "rpm_before": rpm_before}
             # Revisão Q01 09: a senha FC06 é a 1ª escrita do IG200; o checkpoint vem antes dela.
-            authorize_command_write()
+            await authorize_command_write_async()
             if password is not None:
                 pw = int(password)
                 if pw < 0 or pw > 65535:
@@ -2434,7 +2574,7 @@ class BridgePort:
                     f"{action.upper()} IG4 recusado: estado crítico mudou entre validações"
                 )
 
-            authorize_command_write()
+            await authorize_command_write_async()
             arg_resp = await self.request_locked(
                 unit,
                 write_multiple_u32_pdu(IG4_COMMAND_ARGUMENT_ADDRESS, argument),

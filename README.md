@@ -173,8 +173,16 @@ cd /tmp/ProjetoGerador
 sudo bash ops/install.sh \
   --web-tls-mode external_proxy \
   --external-proxy-cidrs 10.10.10.131/32 \
-  --public-base-url https://HOSTNAME_REAL
+  --public-base-url https://HOSTNAME_REAL \
+  --rapid-sha256 SHA256_DO_ZIP_RAPID \
+  --nodesource-sha256 SHA256_DO_SETUP_22X
 ```
+
+O instalador confere o SHA-256 de tudo que baixa e executa como root (zip do Rapid,
+`setup_22.x` da NodeSource quando o Node 22 falta, `packages-microsoft-prod.deb` quando o
+apt não tem o .NET 8, este via `--ms-deb-sha256`). Os hashes não vêm embutidos: confira-os
+na origem antes da instalação. Sem o hash de um download necessário, o instalador recusa
+(saída 5) antes de alterar a VM.
 
 Se a instalação não usa NPM, selecione deliberadamente o modo local gerenciado
 (`--web-tls-mode managed`) em vez de depender de defaults.
