@@ -1677,3 +1677,17 @@ rapid_convoy = subprocess.run(
 )
 assert rapid_convoy.returncode == 0, rapid_convoy.stdout
 print("Convoy do caminho GET /api/generators e alarms (RCG-06 FAB-0071): OK")
+
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21): START/STOP só com homologação declarada no próprio pack.
+command_gate = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_homologation_gate.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert command_gate.returncode == 0, command_gate.stdout
+print("Gate de homologação de comando no pack (RCG-07 FAB-0089 B5/N21): OK")
