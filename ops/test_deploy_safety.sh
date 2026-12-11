@@ -382,3 +382,6 @@ STEP3="$(awk '/\[3\/15\]/,/^fi$/' "${INSTALL}")"
 echo "A6 install.sh recusa (4) VM instalada ou destino ocupado, antes de qualquer alteração; nunca apaga o destino: OK"
 
 echo "FAB-0106 deploy/instalação seguros: OK"
+
+# FAB-0109 M14: downloads do install.sh com SHA-256.
+bash "${ROOT}/ops/test_install_download_hashes.sh"
