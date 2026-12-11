@@ -12,7 +12,10 @@ ModArcBasic com filhos <Option name value/>. Pastas MinAAAAMMDD de tamanhos conh
   3) --max-gb: dias = teto / média diária;
   4) estrutura inesperada (2 Retention, Archive ausente, módulo diferente): saída 3, sem gravar;
   5) faixa de dias, --restart sem --confirm: saída 2; --restart chama systemctl restart;
-  6) projeção acima do disco: --confirm recusado (4).
+  6) projeção acima do disco: --confirm recusado (4);
+  7) Q01 rev 73: desligado por padrão — --confirm sem RC_RAPID_ARCHIVE_RETENTION_POLICY: 6, nada
+     gravado (dry-run segue funcionando);
+  8) Q01 rev 73: restart falhou -> XML original reposto (byte a byte) e saída 5.
 """
 
 import io
@@ -95,6 +98,16 @@ assert report["measure"]["bytesPerDay"] == 10 * MB and report["measure"]["sample
 assert report["projectedBytes"] == 300 * MB and config.read_text(encoding="utf-8") == XML
 print("Dry-run: 10 MB/dia (7 dias completos, hoje fora), projeção 300 MB, nada gravado: OK")
 
+# 7) Desligado por padrão: sem política aprovada, --confirm não grava.
+os.environ.pop(car.POLICY_ENV, None)
+config.write_text(XML, encoding="utf-8")
+code, _out, err = run("--days", "30", "--confirm")
+assert code == car.EXIT_DISABLED and config.read_text(encoding="utf-8") == XML and calls == [], (code, err)
+assert car.POLICY_ENV in err, err
+assert not list(config.parent.glob("*.bak-retention-*")), "backup criado sem política"
+print("Sem RC_RAPID_ARCHIVE_RETENTION_POLICY: --confirm recusado (6), nada gravado: OK")
+os.environ[car.POLICY_ENV] = "TESTE-POLITICA-SINTETICA"
+
 # 2) --confirm.
 code, out, _ = run("--days", "30", "--confirm")
 report = json.loads(out)
@@ -104,6 +117,7 @@ assert new == XML.replace('<Option name="Retention" value="365" />\n      <Optio
                           '<Option name="Retention" value="30" />\n      <Option name="WritingPeriod"', 1), new
 assert car.read_retention(config, "Hour")[0] == 365 and car.read_retention(config, "Min")[0] == 30
 assert Path(report["backup"]).read_text(encoding="utf-8") == XML
+assert report["policy"] == "TESTE-POLITICA-SINTETICA", report
 print("--confirm --days 30: só o Retention do Min mudou; Hour/comentário/resto idênticos; backup: OK")
 
 # 3) --max-gb.
@@ -140,4 +154,26 @@ finally:
     car.shutil.disk_usage = real_disk
 assert code == car.EXIT_DISK and config.read_text(encoding="utf-8") == XML, (code, err)
 print("Projeção acima de 80% do disco: --confirm recusado (4), nada gravado: OK")
+# 8) Restart falhou: o XML volta ao original (nada armado para a próxima partida).
+config.write_text(XML, encoding="utf-8")
+calls.clear()
+
+
+def failing_run(cmd, *a, **k):
+    if cmd and cmd[0] == "systemctl":
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "Job for scadaserver6.service failed")
+    return real_run(cmd, *a, **k)
+
+
+car.subprocess.run = failing_run
+try:
+    code, _out, err = run("--days", "45", "--confirm", "--restart")
+finally:
+    car.subprocess.run = fake_run
+assert code == car.EXIT_RESTART, (code, err)
+assert config.read_text(encoding="utf-8") == XML, config.read_text(encoding="utf-8")
+assert "XML original reposto (Retention=365)" in err, err
+assert calls == [["systemctl", "restart", "scadaserver6.service"]], calls
+print("Restart falhou: XML original reposto byte a byte, saída 5: OK")
 print("RC Geradores retenção do arquivo histórico do Rapid (FAB-0109): OK")

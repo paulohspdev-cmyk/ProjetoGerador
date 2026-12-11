@@ -12,14 +12,20 @@ Este utilitário versionado:
   ``<Option name="Retention">`` do arquivo escolhido em ScadaServerConfig.xml (backup antes,
   gravação atômica com o mesmo dono e modo, conferência depois); o resto do XML fica idêntico;
 - com ``--restart`` (só junto com ``--confirm``) reinicia o scadaserver6 para aplicar. Sem ele,
-  vale no próximo reinício do Rapid Server.
+  vale no próximo reinício do Rapid Server. Se o restart falhar, o XML original é reposto
+  (nada fica pendente para a próxima partida) e a saída é 5.
+
+DESLIGADO POR PADRÃO (Q01 rev 73): ``--confirm`` só grava com RC_RAPID_ARCHIVE_RETENTION_POLICY
+preenchida com a referência da política de retenção aprovada pelo diretor (prazo e arquivo);
+sem ela, saída 6 e nada gravado. O dry-run (medida e plano) funciona sempre.
 
 Estrutura esperada (lida na VM no FAB-0096): ``<Archive code="Min" kind="Historical"
 module="ModArcBasic">`` com filhos ``<Option name="..." value="..."/>``. Qualquer outra forma é
 recusada (saída 3), sem adivinhar. Nenhum comando é enviado a geradores.
 
 Saída: 0 ok; 2 uso; 3 estrutura inesperada; 4 projeção acima do disco disponível (só aviso no
-dry-run; recusa no --confirm); 5 falha ao reiniciar.
+dry-run; recusa no --confirm); 5 falha ao reiniciar (XML original reposto); 6 desligado (sem
+política aprovada).
 """
 
 from __future__ import annotations
@@ -42,7 +48,8 @@ ARCHIVE_ROOT = Path(os.environ.get("RC_RAPID_ARCHIVE_DIR", SCADA / "Archive"))
 SERVER_SERVICE = "scadaserver6.service"
 MIN_DAYS, MAX_DAYS = 7, 3650
 SAMPLE_DAYS = 7
-EXIT_USAGE, EXIT_STRUCTURE, EXIT_DISK, EXIT_RESTART = 2, 3, 4, 5
+EXIT_USAGE, EXIT_STRUCTURE, EXIT_DISK, EXIT_RESTART, EXIT_DISABLED = 2, 3, 4, 5, 6
+POLICY_ENV = "RC_RAPID_ARCHIVE_RETENTION_POLICY"
 
 
 class RetentionError(Exception):
@@ -104,11 +111,17 @@ def write_retention(config: Path, code: str, days: int) -> Path:
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     backup = config.with_name(f"{config.name}.bak-retention-{stamp}")
     shutil.copy2(config, backup)
+    _atomic_write(config, new_text.encode("utf-8"))
+    return backup
+
+
+def _atomic_write(config: Path, data: bytes) -> None:
+    """Grava ``data`` em ``config`` de forma atômica, com o mesmo dono e modo."""
     st = config.stat()
     tmp = config.with_name(f".{config.name}.retention-{os.getpid()}.tmp")
     try:
         with open(tmp, "wb") as fh:
-            fh.write(new_text.encode("utf-8"))
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, st.st_mode & 0o7777)
@@ -120,7 +133,6 @@ def write_retention(config: Path, code: str, days: int) -> Path:
         os.replace(tmp, config)
     finally:
         tmp.unlink(missing_ok=True)
-    return backup
 
 
 def measure(archive_dir: Path, code: str, today: str | None = None) -> dict:
@@ -201,15 +213,44 @@ def run(argv: list[str] | None = None, out=None) -> int:
             return EXIT_DISK if over else 0
         if over:
             raise RetentionError(EXIT_DISK, f"projeção {projected} B > 80% de {available} B; escolha menos dias")
+        policy = os.environ.get(POLICY_ENV, "").strip()
+        if not policy:
+            raise RetentionError(
+                EXIT_DISABLED,
+                f"retenção desligada: defina {POLICY_ENV} com a referência da política aprovada "
+                "pelo diretor (prazo e arquivo); nada gravado",
+            )
+        report["policy"] = policy
         before = args.config.read_bytes()
         backup = write_retention(args.config, args.archive, days)
         after_value, _ = read_retention(args.config, args.archive)
         if after_value != days:
-            args.config.write_bytes(before)
+            _atomic_write(args.config, before)
             raise RetentionError(EXIT_STRUCTURE, "conferência após gravar falhou; arquivo original reposto")
         report.update({"result": "gravado", "backup": str(backup)})
         if args.restart:
-            restart_server()
+            try:
+                restart_server()
+            except RetentionError as exc:
+                # Não deixa a mudança armada para a próxima partida: volta o XML original.
+                try:
+                    _atomic_write(args.config, before)
+                    restored = args.config.read_bytes() == before
+                except OSError as restore_exc:
+                    restored, exc_detail = False, f"{type(restore_exc).__name__}: {restore_exc}"
+                else:
+                    exc_detail = "conteúdo diferente após repor"
+                if restored:
+                    raise RetentionError(
+                        EXIT_RESTART,
+                        f"{exc}; XML original reposto (Retention={current}); "
+                        f"verifique o estado do {SERVER_SERVICE}",
+                    ) from exc
+                raise RetentionError(
+                    EXIT_RESTART,
+                    f"{exc}; FALHA ao repor o XML original ({exc_detail}): restaure {backup} "
+                    f"antes do próximo início do {SERVER_SERVICE}",
+                ) from exc
             report["restarted"] = SERVER_SERVICE
         else:
             report["note"] = f"vale no próximo reinício do {SERVER_SERVICE}"
