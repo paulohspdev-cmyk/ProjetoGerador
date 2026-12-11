@@ -74,7 +74,9 @@ systemctl() {
     daemon-reload) : ;;
   esac
 }
-python3() { echo "python3 $*" >>"${CALLS}"; "${PYTHON_BIN}" "$@"; }
+# "command": com PYTHON_BIN=python3 (padrão no CI Linux) a função chamaria a si mesma até estourar
+# a pilha (SIGSEGV, código 139).
+python3() { echo "python3 $*" >>"${CALLS}"; command "${PYTHON_BIN}" "$@"; }
 chown() { [[ -z "${FAIL_CHOWN:-}" ]]; }
 # mv com sinal na janela exata: SIGNAL_ON_MV=before:SIG|after:SIG, no 1º mv cujo destino termina
 # em MV_MATCH (antes do mv = intenção registrada e nada movido; depois = movido e nada mais).
