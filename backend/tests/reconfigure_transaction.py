@@ -104,4 +104,18 @@ restored = db.get_generator(generator["id"])
 assert restored["listen_port"] == 15006 and restored["modbus_unit"] == 10
 assert state["active"] is True
 
+
+# FAB-0097 R3: reconciliação de Device órfão (caso G-169), em processo e Rapid simulado isolados.
+import subprocess as _subprocess  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_env = {k: v for k, v in os.environ.items() if not k.startswith("RC_")}
+_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+_r3 = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "rapid_orphan_device_reconcile.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _r3.returncode == 0, _r3.stdout
+print("Reconciliação de Device órfão (FAB-0097 R3): OK")
 print("RC Geradores transação de reconfiguração: OK")
