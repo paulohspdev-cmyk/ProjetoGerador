@@ -21,6 +21,7 @@ import math
 import os
 import socket
 import struct
+import sys
 import threading
 from collections import OrderedDict, deque
 from concurrent.futures import Future
@@ -92,6 +93,7 @@ class PersistenceWorker:
         self._observations: OrderedDict = OrderedDict()
         self._thread = None
         self._closed = False
+        self._running_priority = False
         self.stats = {
             "processed": 0, "errors": 0, "coalesced": 0, "droppedObservations": 0,
             "priorityRejected": 0, "lastError": None, "lastErrorAt": None,
@@ -145,13 +147,21 @@ class PersistenceWorker:
                 if self._priority:
                     fn, args, kwargs, future, _at = self._priority.popleft()
                     on_error = None
+                    self._running_priority = True
                 else:
                     _key, (fn, args, kwargs, on_error, _at) = self._observations.popitem(last=False)
                     future = None
             if future is not None and not future.set_running_or_notify_cancel():
+                with self._cond:
+                    self._running_priority = False
                 continue
             try:
-                result = fn(*args, **kwargs)
+                try:
+                    result = fn(*args, **kwargs)
+                finally:
+                    if future is not None:
+                        with self._cond:
+                            self._running_priority = False
             except BaseException as exc:  # noqa: BLE001 - registrado e devolvido ao chamador
                 self.stats["errors"] += 1
                 self.stats["lastError"] = f"{type(exc).__name__}: {exc}"
@@ -182,6 +192,14 @@ class PersistenceWorker:
         thread.join(max(0.0, float(timeout)))
         return not thread.is_alive()
 
+    def pending(self) -> dict:
+        """Trabalho ainda não gravado: prioridades na fila + a em execução, observações na fila."""
+        with self._cond:
+            return {
+                "priority": len(self._priority) + (1 if self._running_priority else 0),
+                "observations": len(self._observations),
+            }
+
     def snapshot(self) -> dict:
         with self._cond:
             oldest = [item[4] for item in self._priority] + [item[4] for item in self._observations.values()]
@@ -197,9 +215,39 @@ class PersistenceWorker:
 
 
 persistence = PersistenceWorker()
-# FAB-0109: no fim do processo (bridge parada ou teste), drena a fila antes da finalização do
-# interpretador; sem isso a thread daemon gravava durante o shutdown ("Fatal Python error").
-atexit.register(persistence.close, 10.0)
+# FAB-0109 (Q01 rev 73): orçamento de drenagem no fim do processo. A unit tem TimeoutStopSec=30;
+# antes daqui a parada usa até CONTROL_STOP_TIMEOUT (3 s) + STOP_TIMEOUT dos listeners (5 s), então
+# 20 s de padrão cabem no prazo e o máximo (25 s) ainda fica abaixo do SIGKILL do systemd.
+PERSIST_DRAIN_TIMEOUT = float(_env_int("RC_BRIDGE_PERSIST_DRAIN_TIMEOUT", 20, 1, 25))
+PERSIST_DRAIN_FAILED_EXIT = 70  # EX_SOFTWARE: a parada não foi limpa
+
+
+def _drain_persistence_at_exit(worker=None, timeout=None) -> bool:
+    """Fim do processo: drena a fila dentro do orçamento; se não drenar, registra e sai != 0.
+
+    Sem isso a thread daemon gravava durante o shutdown ("Fatal Python error") e, quando o prazo
+    vencia, o processo saía com código 0 perdendo em silêncio comando/auditoria já aceitos.
+    """
+    worker = persistence if worker is None else worker
+    budget = PERSIST_DRAIN_TIMEOUT if timeout is None else float(timeout)
+    if worker.close(budget):
+        return True
+    left = worker.pending()
+    message = (
+        f"[rapid-bridge] ALERTA CRÍTICO: persistência não drenou em {budget:g}s no encerramento; "
+        f"{left['priority']} gravação(ões) de comando/auditoria e {left['observations']} "
+        f"observação(ões) não gravadas; saindo com código {PERSIST_DRAIN_FAILED_EXIT}"
+    )
+    try:
+        print(message, file=sys.stderr, flush=True)
+        sys.stdout.flush()
+    except Exception:
+        pass
+    # Em atexit, SystemExit é ignorado: só os._exit garante o código != 0 para o systemd/operador.
+    os._exit(PERSIST_DRAIN_FAILED_EXIT)
+
+
+atexit.register(_drain_persistence_at_exit)
 
 
 async def persist_priority(fn, *args, **kwargs):
