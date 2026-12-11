@@ -40,6 +40,7 @@ from .config import (
     RAPID_COMM_CONFIG,
     RAPID_READER_DLL,
 )
+from .command_outcome import command_dispatch_failure, finalize_command
 from .control import COMMAND_ACTIONS, send_homologated_command
 from .diagnostics import system_diagnostics
 from .domain_routes import router as domain_router
@@ -493,17 +494,13 @@ async def generator_command(generator_id: str, action: str, payload: CommandRequ
         raise HTTPException(status_code=409, detail="Gerador desabilitado")
     try:
         result = await send_homologated_command(generator, action)
-    except (ValueError, ConnectionError, TimeoutError) as exc:
-        db.add_audit(actor(user), f"command_{action}_failed", "generator", generator["id"], str(exc))
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
-        db.add_audit(actor(user), f"command_{action}_error", "generator", generator["id"], str(exc))
-        raise HTTPException(status_code=502, detail="Falha ao comunicar com a bridge de controle") from exc
-    accepted = bool(result.get("accepted"))
-    db.add_audit(actor(user), f"command_{action}", "generator", generator["id"], f"accepted={accepted}; {result.get('reason') or result.get('error') or ''}")
-    if not accepted:
-        raise HTTPException(status_code=409, detail=result.get("reason") or result.get("error") or "Controlador recusou o comando")
-    return result
+        # 409 só para recusa pré-envio; qualquer outra falha do despacho = indeterminado (200).
+        return command_dispatch_failure(
+            exc, actor=actor(user), action=action, generator_id=generator["id"]
+        )
+    # RCG-07 FAB-0089 (B3/N08): depois do envio, auditoria não muda o estado; só "rejected" é 409.
+    return finalize_command(result, actor=actor(user), action=action, generator_id=generator["id"])
 
 
 @app.get("/api/generators/{generator_id}/metrics")

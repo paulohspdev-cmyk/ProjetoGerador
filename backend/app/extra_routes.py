@@ -9,6 +9,7 @@ from . import db, ops_store, platform_store, traffic_store, transport_store
 from .auth import current_user, hash_password, request_remote_ip, require_admin, require_operate, require_view
 from .automation_engine import approve_rule, set_rule_enabled
 from .backup_manager import safe_archive_path
+from .command_outcome import command_dispatch_failure, finalize_command
 from .completion_routes import router as completion_router
 from .config import DATA_DIR, LOGIN_LOCK_SECONDS, LOGIN_MAX_FAILURES
 from .controller_library import channel_catalog, library_summary
@@ -598,27 +599,24 @@ async def external_command(
     try:
         result = await send_homologated_command(generator, action)
     except Exception as exc:
-        db.add_audit(
-            f"api-token:{token['id']}",
-            f"command_{action}_failed",
-            "generator",
-            generator["id"],
-            f"ip={token.get('remote_ip')}; {exc}",
+        # 409 só para recusa pré-envio; qualquer outra falha do despacho = indeterminado (200).
+        return command_dispatch_failure(
+            exc,
+            actor=f"api-token:{token['id']}",
+            action=action,
+            generator_id=generator["id"],
+            audit_prefix=f"ip={token.get('remote_ip')}; ",
+            rejected_detail="Comando industrial rejeitado antes do envio",
         )
-        raise HTTPException(
-            status_code=409,
-            detail="Comando industrial rejeitado ou não concluído",
-        ) from exc
-    db.add_audit(
-        f"api-token:{token['id']}",
-        f"command_{action}",
-        "generator",
-        generator["id"],
-        f"accepted={result.get('accepted')}; ip={token.get('remote_ip')}",
+    # RCG-07 FAB-0089 (B3/N08): depois do envio, auditoria não muda o estado; só "rejected" é 409.
+    return finalize_command(
+        result,
+        actor=f"api-token:{token['id']}",
+        action=action,
+        generator_id=generator["id"],
+        audit_prefix=f"ip={token.get('remote_ip')}; ",
+        rejected_detail=result.get("reason") or "Comando recusado",
     )
-    if not result.get("accepted"):
-        raise HTTPException(status_code=409, detail=result.get("reason") or "Comando recusado")
-    return result
 
 
 @router.get("/api/backups/{backup_id}/download")

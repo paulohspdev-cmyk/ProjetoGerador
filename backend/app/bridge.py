@@ -13,20 +13,360 @@ homologados para InteliGen 200, com intertravamento e auditoria.
 """
 
 import asyncio
+import contextlib
+import contextvars
 import json
+import math
 import os
+import socket
 import struct
+import threading
+from collections import OrderedDict, deque
+from concurrent.futures import Future
 import time
 from pathlib import Path
 
 from . import db, ignt_basebox, il4_amf25, icnt
 from .binding_store import load_runtime_bindings
+from .controller_library import command_homologation_decision, pack_for_model
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_BIND", "0.0.0.0"))
 LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
 TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        value = default
+    return min(high, max(low, value))
+
+
+# RCG-07 Setor 4 (1): keepalive TCP + detecção de meio-aberto nas sessões do modem.
+# Ocioso: sondas após KEEPALIVE_IDLE s, a cada KEEPALIVE_INTERVAL s, KEEPALIVE_COUNT falhas
+# = conexão morta (padrão 30 + 10*3 = 60 s). Com dados pendentes sem ACK (modem sumiu no meio
+# do envio), TCP_USER_TIMEOUT (Linux) derruba no mesmo prazo. Sem dependência nova.
+KEEPALIVE_IDLE = _env_int("RC_BRIDGE_KEEPALIVE_IDLE", 30, 5, 3600)
+KEEPALIVE_INTERVAL = _env_int("RC_BRIDGE_KEEPALIVE_INTERVAL", 10, 1, 600)
+KEEPALIVE_COUNT = _env_int("RC_BRIDGE_KEEPALIVE_COUNT", 3, 1, 20)
+keepalive_stats = {"applied": 0, "failed": 0}
+
+# RCG-07 Setor 4 (2) / I1: todo drain tem prazo; a fila do lock da porta também.
+DRAIN_TIMEOUT = float(_env_int("RC_BRIDGE_DRAIN_TIMEOUT", 5, 1, 60))
+QUEUE_TIMEOUT = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, TIMEOUT)), 1, 60))
+drain_stats = {"timeouts": 0}
+# H06 (Q01 rev.29): fila máxima por porta; o pedido além do limite não entra na fila.
+QUEUE_LIMIT = _env_int("RC_BRIDGE_QUEUE_LIMIT", 8, 1, 8)
+# RCG-07 Setor 4 (3) / I2: cliente Rapid local ocioso além deste prazo é desconectado.
+# H07 (Q01 rev.32): o Rapid consulta a cada 0,2-5 s; 30 s ocioso é seguro e é o máximo.
+LOCAL_IDLE_TIMEOUT = float(_env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 30, 5, 30))
+ATTEMPT_WINDOW_SECONDS = 60.0
+
+
+class PersistenceQueueFull(RuntimeError):
+    """Fila de prioridade (comando/auditoria) cheia: o chamador é avisado, nunca perda silenciosa."""
+
+
+class PersistenceWorker:
+    """RCG-07 Setor 4 (4) / N01-M04-I3 (H08): SQLite e arquivos FORA do event loop.
+
+    Uma thread dedicada consome duas filas limitadas:
+    - prioridade (comando/auditoria): FIFO, nunca descartada; cheia -> PersistenceQueueFull
+      para o chamador (sem perda silenciosa); o resultado volta por Future;
+    - observações (peer de modem: registro/touch/rejeição): coalescidas por chave (a mais
+      recente vence); cheia -> descarte contado. A prioridade sempre passa na frente.
+    O event loop só enfileira (O(1)); banco travado por 3 s ou 15 s não para as portas.
+    """
+
+    def __init__(self, priority_limit: int = 1024, observation_limit: int = 2048):
+        self.priority_limit = int(priority_limit)
+        self.observation_limit = int(observation_limit)
+        self._cond = threading.Condition()
+        self._priority: deque = deque()
+        self._observations: OrderedDict = OrderedDict()
+        self._thread = None
+        self.stats = {
+            "processed": 0, "errors": 0, "coalesced": 0, "droppedObservations": 0,
+            "priorityRejected": 0, "lastError": None, "lastErrorAt": None,
+        }
+
+    def _ensure_thread(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run, name="bridge-persistence", daemon=True)
+            self._thread.start()
+
+    def submit_priority(self, fn, *args, **kwargs) -> Future:
+        future: Future = Future()
+        with self._cond:
+            if len(self._priority) >= self.priority_limit:
+                self.stats["priorityRejected"] += 1
+                raise PersistenceQueueFull(
+                    f"fila de persistência de comando/auditoria cheia ({self.priority_limit})"
+                )
+            self._priority.append((fn, args, kwargs, future, time.monotonic()))
+            self._ensure_thread()
+            self._cond.notify()
+        return future
+
+    def submit_observation(self, key, fn, *args, on_error=None, **kwargs) -> bool:
+        with self._cond:
+            if key in self._observations:
+                self.stats["coalesced"] += 1
+                self._observations[key] = (fn, args, kwargs, on_error, self._observations[key][4])
+                return True
+            if len(self._observations) >= self.observation_limit:
+                self.stats["droppedObservations"] += 1
+                return False
+            self._observations[key] = (fn, args, kwargs, on_error, time.monotonic())
+            self._ensure_thread()
+            self._cond.notify()
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._priority and not self._observations:
+                    self._cond.wait()
+                if self._priority:
+                    fn, args, kwargs, future, _at = self._priority.popleft()
+                    on_error = None
+                else:
+                    _key, (fn, args, kwargs, on_error, _at) = self._observations.popitem(last=False)
+                    future = None
+            if future is not None and not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - registrado e devolvido ao chamador
+                self.stats["errors"] += 1
+                self.stats["lastError"] = f"{type(exc).__name__}: {exc}"
+                self.stats["lastErrorAt"] = int(time.time())
+                if future is not None:
+                    future.set_exception(exc)
+                elif on_error is not None:
+                    try:
+                        on_error(exc)
+                    except Exception:
+                        pass
+                continue
+            self.stats["processed"] += 1
+            if future is not None:
+                future.set_result(result)
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            oldest = [item[4] for item in self._priority] + [item[4] for item in self._observations.values()]
+            return {
+                **self.stats,
+                "priorityQueued": len(self._priority),
+                "observationsQueued": len(self._observations),
+                "priorityLimit": self.priority_limit,
+                "observationLimit": self.observation_limit,
+                "oldestQueuedMs": int((time.monotonic() - min(oldest)) * 1000) if oldest else 0,
+            }
+
+
+persistence = PersistenceWorker()
+
+
+async def persist_priority(fn, *args, **kwargs):
+    """Executa ``fn`` na thread de persistência, na fila de prioridade, e devolve o resultado."""
+    return await asyncio.wrap_future(persistence.submit_priority(fn, *args, **kwargs))
+
+
+def prune_attempts(attempts, now: float, window: float = ATTEMPT_WINDOW_SECONDS) -> int:
+    """Expira tentativas fora da janela e remove origens sem tentativa recente (I2/M03)."""
+    cutoff = now - window
+    removed = 0
+    for key in list(attempts):
+        bucket = attempts[key]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if not bucket:
+            attempts.pop(key, None)
+            removed += 1
+    return removed
+
+
+class DrainTimeout(ConnectionError):
+    """O peer não esvaziou o buffer de envio no prazo: só esta sessão é encerrada."""
+
+
+def _abort_writer(writer) -> None:
+    transport = getattr(writer, "transport", None)
+    try:
+        if transport is not None and hasattr(transport, "abort"):
+            transport.abort()
+        else:
+            writer.close()
+    except Exception:
+        pass
+
+
+# RCG-07 Setor 4 (7) / I4 (H09): parada dos sockets Unix de controle sem depender dos clientes.
+# Antes: server.close() + server.wait_closed(), que (Python >= 3.12.1) espera TODAS as conexões
+# ativas; um cliente preso segurava o encerramento geral antes do stop das portas. Agora os
+# clientes são rastreados; quem está terminando um comando tem uma folga para receber o desfecho;
+# o resto é abortado e a espera final tem prazo. Total <= RC_BRIDGE_CONTROL_STOP_TIMEOUT.
+CONTROL_STOP_TIMEOUT = float(_env_int("RC_BRIDGE_CONTROL_STOP_TIMEOUT", 3, 1, 10))
+control_clients: dict[str, set] = {}
+control_client_states: dict = {}  # writer -> estado do cliente (escrito/cancelado/respondido)
+control_stop_stats: dict[str, dict] = {}
+_control_client: contextvars.ContextVar = contextvars.ContextVar("rc_control_client", default=None)
+
+
+class ControlShutdownAbort(PermissionError):
+    """A parada cancelou o cliente ANTES da 1ª escrita: nada foi escrito no equipamento."""
+
+
+def mark_control_write() -> None:
+    """Q01 rev.40: chamado imediatamente antes da 1ª escrita de efeito, SEM await entre a checagem
+    e a marca. Se a parada já cancelou este cliente (e respondeu "não enviado"), recusa a escrita;
+    senão marca "escrito" e a parada passará a responder "indeterminate"."""
+    state = _control_client.get()
+    if state is None:
+        return
+    if state["cancelled"]:
+        raise ControlShutdownAbort("bridge encerrando: comando cancelado antes da escrita; nada escrito")
+    state["written"] = True
+
+
+def control_reply_taken() -> bool:
+    """True se a parada já respondeu a este cliente (o handler não escreve outra resposta)."""
+    state = _control_client.get()
+    return bool(state and state["replied"])
+
+
+def tracked_control_handler(name: str, handler):
+    """Envolve o handler do socket: cada cliente fica registrado enquanto a conexão existir."""
+    clients = control_clients.setdefault(name, set())
+
+    async def run(reader, writer):
+        state = {"name": name, "written": False, "cancelled": False, "replied": False}
+        _control_client.set(state)  # contexto da task deste cliente
+        clients.add(writer)
+        control_client_states[writer] = state
+        try:
+            await handler(reader, writer)
+        finally:
+            clients.discard(writer)
+            control_client_states.pop(writer, None)
+
+    return run
+
+
+def _shutdown_reply(state: dict) -> dict:
+    if state["written"]:
+        # B3: já escrito no equipamento -> nunca "recusado"; o diário ("sent") bloqueia reenvio.
+        return {
+            "ok": False, "accepted": False, "state": "indeterminate", "commandState": "indeterminate",
+            "written": True, "resendBlocked": True, "reason": "shutdown",  # diário comum (rev.41)
+            "error": ("bridge encerrando com o comando já escrito no equipamento; resultado "
+                      "indeterminado; não reenvie: aguarde a leitura de estado"),
+        }
+    state["cancelled"] = True  # qualquer escrita posterior deste cliente é recusada
+    return {
+        "ok": False, "accepted": False, "state": "rejected", "commandState": "rejected",
+        "written": False, "notSent": True, "resendBlocked": False, "reason": "shutdown",
+        "error": "bridge encerrando; comando não enviado ao equipamento",
+    }
+
+
+async def stop_control_listener(server, name: str, timeout: float | None = None) -> dict:
+    """Para um listener de controle em no máximo ``timeout`` s, com ou sem clientes presos."""
+    limit = CONTROL_STOP_TIMEOUT if timeout is None else float(timeout)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = {"clientsAtStop": 0, "finishedInGrace": 0, "aborted": 0, "timedOut": False, "elapsedMs": 0.0}
+    if server is not None:
+        server.close()  # não aceita novas conexões
+        clients = control_clients.setdefault(name, set())
+        result["clientsAtStop"] = len(clients)
+        grace_until = started + limit / 2  # folga para quem está entregando um desfecho
+        while clients and loop.time() < grace_until:
+            await asyncio.sleep(0.02)
+        result["finishedInGrace"] = result["clientsAtStop"] - len(clients)
+        # Q01 rev.40: resposta explícita antes de fechar. Estados decididos e marcados TODOS antes
+        # de qualquer await (sem corrida com mark_control_write); depois envio com prazo e abort.
+        replied = []
+        for writer in list(clients):
+            state = control_client_states.get(writer)
+            if state is None or state["replied"]:
+                continue
+            reply = _shutdown_reply(state)
+            state["replied"] = True
+            result["indeterminate" if state["written"] else "notSent"] = (
+                result.get("indeterminate" if state["written"] else "notSent", 0) + 1
+            )
+            try:
+                writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+                replied.append(writer)
+            except Exception:
+                pass
+        if replied:
+            budget = max(0.05, min(0.5, started + limit - loop.time() - 0.1))
+            await asyncio.gather(
+                *(drain_with_deadline(w, f"socket {name} (parada)", budget) for w in replied),
+                return_exceptions=True,
+            )
+        for writer in list(clients):
+            _abort_writer(writer)
+            result["aborted"] += 1
+        try:
+            await asyncio.wait_for(server.wait_closed(), max(0.05, started + limit - loop.time()))
+        except (asyncio.TimeoutError, TimeoutError):
+            result["timedOut"] = True
+        if result["aborted"] or result["timedOut"]:
+            log(f"socket {name}: parada com {result['aborted']} cliente(s) abortado(s)"
+                f"{'; espera final esgotou o prazo' if result['timedOut'] else ''}")
+    result["elapsedMs"] = round((loop.time() - started) * 1000, 1)
+    control_stop_stats[name] = result
+    return result
+
+
+async def drain_with_deadline(writer, label: str = "envio", timeout: float | None = None) -> None:
+    """``writer.drain()`` com prazo (I1). Prazo esgotado: aborta o transport e levanta DrainTimeout."""
+    limit = DRAIN_TIMEOUT if timeout is None else float(timeout)
+    try:
+        await asyncio.wait_for(writer.drain(), limit)
+    except asyncio.TimeoutError:
+        drain_stats["timeouts"] += 1
+        _abort_writer(writer)
+        log(f"{label}: drain sem progresso em {limit:g}s; sessão encerrada")
+        raise DrainTimeout(f"{label}: drain excedeu {limit:g}s") from None
+
+
+def configure_keepalive(writer) -> dict:
+    """Liga SO_KEEPALIVE (+ idle/intervalo/contagem e TCP_USER_TIMEOUT quando existirem)."""
+    sock = writer.get_extra_info("socket") if writer is not None else None
+    applied: dict = {}
+    if sock is None:
+        return applied
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        applied["SO_KEEPALIVE"] = 1
+        for name, value in (
+            ("TCP_KEEPIDLE", KEEPALIVE_IDLE),
+            ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL),
+            ("TCP_KEEPCNT", KEEPALIVE_COUNT),
+            ("TCP_USER_TIMEOUT", (KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_COUNT) * 1000),
+        ):
+            option = getattr(socket, name, None)
+            if option is None:
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+                applied[name] = value
+            except OSError:
+                pass  # opção não suportada nesta plataforma: segue com o que foi aplicado
+        keepalive_stats["applied"] += 1
+    except OSError as exc:
+        keepalive_stats["failed"] += 1
+        log(f"keepalive não aplicado: {type(exc).__name__}: {exc}")
+    return applied
 RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
 # Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
 STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
@@ -111,6 +451,584 @@ ICNT_START_RETURN = 0x000001FF
 ICNT_STOP_RETURN = 0x000002FE
 
 
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21, H05): a bridge revalida, no socket, a homologação de comando
+# declarada no próprio pack. O socket é 0660: um processo do grupo pode chamá-lo sem passar pela
+# API. Regra única em controller_library.command_homologation_decision (mesma da API): operação
+# normal só com field_validated; 1ª validação só no modo de validação em campo do gerador.
+#
+# Revisão Q01 05: a decisão do início do handler é só uma recusa antecipada. A decisão que vale é
+# reavaliada por authorize_command_write(), chamada por cada executor DENTRO da sua exclusão e
+# imediatamente antes da 1ª escrita de efeito (FC16 do argumento de comando). Uma janela de
+# validação que vencer durante a espera bloqueia a escrita; o uso efetivo da janela é auditado
+# nesse ponto e, sem auditoria, nada é escrito. Escrita sem escopo de autorização é recusada.
+_command_authorization: contextvars.ContextVar = contextvars.ContextVar(
+    "rc_command_authorization", default=None
+)
+
+
+# RCG-07 FAB-0089 (Q01 B3 / E01 N08): estados explícitos do comando e bloqueio de reenvio.
+# Estágios: requested -> authorized -> sent -> protocol_accepted -> feedback_confirmed.
+# Terminais: confirmed | rejected (nada escrito, ou o protocolo recusou) | indeterminate (pode ter
+# sido escrito e o resultado é desconhecido) | expired (prazo vencido antes da escrita, ou feedback
+# não observado no prazo depois de aceito). Falha de log/persistência DEPOIS da escrita nunca vira
+# "falhou". A bridge nunca repete um comando automaticamente.
+#
+# Revisão Q01 05: guarda de reenvio, reserva da intenção, despacho e publicação do desfecho
+# acontecem dentro da MESMA trava por gerador (não bloqueante: um 2º pedido concorrente é
+# recusado sem escrever). A intenção é persistida ("sent") ANTES do despacho; se a bridge morrer
+# depois da escrita e antes do desfecho, o registro "sent" continua bloqueando após o restart.
+# Revisão Q01 09: o bloqueio só é liberado por uma leitura NOVA de RPM feita pela própria bridge
+# (somente leitura, pelo caminho do executor, dentro da trava do gerador), adquirida depois de
+# envio + RC_COMMAND_STATE_SETTLE_SECONDS, com valor finito e na faixa. Nunca pelo snapshot de
+# telemetria (que mistura valores last-known com carimbo global novo). A leitura libera o bloqueio
+# mas NÃO executa o pedido que a disparou: devolve o RPM lido e o operador decide se reenvia.
+COMMAND_STATE_FILE = Path(
+    os.environ.get(
+        "RC_COMMAND_STATE_FILE",
+        str(Path(os.environ.get("RC_DATA_DIR", "/var/lib/rc-geradores")) / "command-state.json"),
+    )
+)
+COMMAND_STATE_SETTLE_SECONDS = int(os.environ.get("RC_COMMAND_STATE_SETTLE_SECONDS", "45"))
+UNRESOLVED_COMMAND_STATES = frozenset({"sent", "indeterminate", "expired"})
+COMMAND_STATE_RPM_MAX = 4000
+_command_outcomes: dict[str, dict] = {}  # espelho do arquivo, relido a cada consulta
+DIRECT_COMMAND_EXECUTORS = frozenset({"ignt_basebox_privileged", "il4_amf25_privileged"})
+_generator_command_locks: dict[str, asyncio.Lock] = {}
+
+
+class CommandResendBlocked(PermissionError):
+    """Último comando do gerador sem resultado conhecido; exige leitura de estado antes."""
+
+
+class CommandStateUnreadable(PermissionError):
+    """Arquivo de pendências ilegível/corrompido: TODOS os comandos bloqueados (falha fechada)."""
+
+
+class CommandRequestExpired(PermissionError):
+    """Prazo do pedido vencido antes da 1ª escrita: nada foi escrito."""
+
+
+COMMAND_STATE_ACTIONS = frozenset({"start", "stop"})
+COMMAND_IDENTITY_REQUIRED = {"executor": str, "model": str, "port": int, "unit": int}
+COMMAND_STATE_INIT_AUDIT_ACTION = "command_state_journal_initialized"
+COMMAND_STATE_FUTURE_TOLERANCE_SECONDS = 300
+
+
+def _command_state_marker() -> Path:
+    return COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".initialized")
+
+
+_journal_db_marker_confirmed = False
+
+
+def _journal_initialized_in_db() -> bool:
+    """Registro de inicialização no audit_log (append-only; confirmado uma vez, fica em cache)."""
+    global _journal_db_marker_confirmed
+    if _journal_db_marker_confirmed:
+        return True
+    with db.connect() as conn:
+        found = conn.execute(
+            "SELECT 1 FROM audit_log WHERE action=? LIMIT 1", (COMMAND_STATE_INIT_AUDIT_ACTION,)
+        ).fetchone() is not None
+    _journal_db_marker_confirmed = found
+    return found
+
+
+def _write_journal_markers(*, db_marker: bool, file_marker: bool, reason: str) -> None:
+    """Grava os marcadores que faltam (banco primeiro, depois sentinela). Falha propaga."""
+    global _journal_db_marker_confirmed
+    if not db_marker:
+        db.add_audit("bridge", COMMAND_STATE_INIT_AUDIT_ACTION, "bridge", str(COMMAND_STATE_FILE), reason)
+        _journal_db_marker_confirmed = True
+    if not file_marker:
+        COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _command_state_marker().write_text(
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), encoding="utf-8"
+        )
+
+
+def _valid_command_entry(key, value) -> bool:
+    """Schema estrito (revisão Q01 13). Qualquer exceção na validação = inválido (Q01 rev.18)."""
+    try:
+        return _valid_command_entry_checked(key, value)
+    except Exception:
+        return False
+
+
+def _valid_command_entry_checked(key, value) -> bool:
+    """Schema estrito (revisão Q01 13): só pendências abertas, com enum fechado."""
+    if not isinstance(key, str) or not key or not isinstance(value, dict):
+        return False
+    if set(value) != {"state", "action", "at", "identity"}:
+        return False
+    if not isinstance(value["state"], str) or not isinstance(value["action"], str):
+        return False  # tipo antes do enum (Q01 rev.18): lista/dict não chegam ao "in frozenset"
+    if value["state"] not in UNRESOLVED_COMMAND_STATES or value["action"] not in COMMAND_STATE_ACTIONS:
+        return False
+    at = value["at"]
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        return False
+    if not 0 < at <= time.time() + COMMAND_STATE_FUTURE_TOLERANCE_SECONDS:
+        return False
+    identity = value["identity"]
+    if not isinstance(identity, dict):
+        return False
+    allowed = set(COMMAND_IDENTITY_REQUIRED) | {"host"}
+    if not set(COMMAND_IDENTITY_REQUIRED) <= set(identity) <= allowed:
+        return False
+    for field, kind in COMMAND_IDENTITY_REQUIRED.items():
+        if isinstance(identity[field], bool) or not isinstance(identity[field], kind):
+            return False
+    if "host" in identity and not isinstance(identity["host"], str):
+        return False
+    return identity["executor"] in (
+        "ig200_privileged", "comap_privileged", "icnt_privileged",
+        "ignt_basebox_privileged", "il4_amf25_privileged",
+    )
+
+
+COMMAND_STATE_INIT_RECENT_HOURS = 72  # janela MÍNIMA fixa (revisão Q01 16): só pode aumentar
+COMMAND_STATE_FORCE_AUDIT_ACTION = "command_state_journal_forced_after_loss"
+
+
+def recent_command_activity(hours: float) -> int:
+    """Eventos de comando nas últimas ``hours`` horas (auditoria da API e eventos da bridge).
+
+    Sem LIKE (o "_" é curinga): prefixos comparados com substr.
+    """
+    since = int(time.time() - float(hours) * 3600)
+    with db.connect() as conn:
+        audit = conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE created_at>=? AND substr(action,1,8)='command_' "
+            "AND action NOT IN (?, ?)",
+            (since, COMMAND_STATE_INIT_AUDIT_ACTION, COMMAND_STATE_FORCE_AUDIT_ACTION),
+        ).fetchone()[0]
+        events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE created_at>=? AND substr(message,1,15)='Controle remoto'",
+            (since,),
+        ).fetchone()[0]
+    return int(audit) + int(events)
+
+
+def init_command_journal(
+    *,
+    confirm: bool,
+    force_after_loss: str | None = None,
+    recent_hours: int = COMMAND_STATE_INIT_RECENT_HOURS,
+    actor: str = "operador",
+) -> str:
+    """Ato EXPLÍCITO do operador/instalador: cria o diário vazio. Nunca chamado pela bridge.
+
+    Recusa se o diário já existe, sem ``confirm``, ou se houve atividade de comando nas últimas
+    ``recent_hours`` horas (possível perda), salvo ``force_after_loss`` com justificativa, que é
+    auditada. Grava os marcadores (auditoria + sentinela) e só então o diário vazio.
+    """
+    if not confirm:
+        raise PermissionError("inicialização do diário exige --confirm")
+    if (
+        isinstance(recent_hours, bool)
+        or not isinstance(recent_hours, int)
+        or recent_hours < COMMAND_STATE_INIT_RECENT_HOURS
+    ):
+        raise PermissionError(
+            f"--recent-hours deve ser inteiro >= {COMMAND_STATE_INIT_RECENT_HOURS} "
+            f"(recebido {recent_hours!r}); a janela de verificação não pode ser reduzida"
+        )
+    if COMMAND_STATE_FILE.exists():
+        raise PermissionError(f"diário de pendências já existe ({COMMAND_STATE_FILE}); nada feito")
+    activity = recent_command_activity(recent_hours)
+    justification = str(force_after_loss or "").strip()
+    if activity and not justification:
+        raise PermissionError(
+            f"{activity} evento(s) de comando nas últimas {recent_hours:g} h: o diário pode ter sido "
+            "perdido. Confira o estado dos geradores e use --force-after-loss \"<justificativa>\""
+        )
+    if force_after_loss is not None and len(justification) < 10:
+        raise PermissionError("--force-after-loss exige justificativa com ao menos 10 caracteres")
+    if justification:
+        db.add_audit(
+            actor, COMMAND_STATE_FORCE_AUDIT_ACTION, "bridge", str(COMMAND_STATE_FILE),
+            f"{activity} evento(s) de comando em {recent_hours:g} h; justificativa: {justification}",
+        )
+    _write_journal_markers(
+        db_marker=False, file_marker=False,
+        reason=f"diário de pendências inicializado por {actor} (ato explícito)",
+    )
+    COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".tmp")
+    tmp.write_text("{}", encoding="utf-8")
+    os.replace(tmp, COMMAND_STATE_FILE)
+    message = f"diário de pendências inicializado em {COMMAND_STATE_FILE}"
+    log(message)
+    return message
+
+
+def _command_state_cli(argv: list[str]) -> int:
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(prog="python -m app.bridge command-state")
+    sub = parser.add_subparsers(dest="op", required=True)
+    init = sub.add_parser("init", help="cria o diário vazio (1ª instalação ou após perda conferida)")
+    init.add_argument("--confirm", action="store_true")
+    init.add_argument("--force-after-loss", metavar="JUSTIFICATIVA")
+    init.add_argument(
+        "--recent-hours", type=int, default=COMMAND_STATE_INIT_RECENT_HOURS,
+        help=f"janela de verificação em horas; inteiro >= {COMMAND_STATE_INIT_RECENT_HOURS}",
+    )
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # texto/valor inválido: argparse já explicou; exit 2
+        return 2 if exc.code else 0
+    try:
+        db.init_db()
+        print(init_command_journal(
+            confirm=args.confirm, force_after_loss=args.force_after_loss,
+            recent_hours=args.recent_hours, actor=f"cli:{getpass.getuser()}",
+        ))
+        return 0
+    except PermissionError as exc:
+        print(f"RECUSADO: {exc}")
+        return 2
+
+
+def _load_command_outcomes() -> dict[str, dict]:
+    """Falha fechada total (Q01 rev.18): qualquer exceção inesperada na leitura/validação do
+    diário vira CommandStateUnreadable (todos os comandos bloqueados, com alerta)."""
+    try:
+        return _load_command_outcomes_unchecked()
+    except CommandStateUnreadable:
+        raise
+    except Exception as exc:
+        raise CommandStateUnreadable(
+            f"falha inesperada ao ler/validar o diário de pendências ({type(exc).__name__}: {exc}); "
+            "todos os comandos bloqueados até intervenção"
+        ) from exc
+
+
+def _load_command_outcomes_unchecked() -> dict[str, dict]:
+    """Relê o diário de pendências (fonte da verdade) a cada consulta. Falha FECHADA.
+
+    - diário presente: JSON + schema/enum estritos; qualquer desvio = CommandStateUnreadable;
+      válido sem marcadores (upgrade) = adotado, marcadores gravados antes de liberar;
+    - diário AUSENTE: sempre CommandStateUnreadable (decisão M01, ciclo B3): a inicialização é
+      ato explícito do operador/instalador (init_command_journal / CLI command-state init);
+    - marcadores não confirmáveis/graváveis na adoção: CommandStateUnreadable.
+    Em qualquer CommandStateUnreadable TODOS os comandos ficam bloqueados, com alerta, e o
+    diário não é sobrescrito. Intervenção do operador: conferir o estado no local e corrigir o
+    diário (ex.: gravar "{}" ou remover a entrada); vale sem reiniciar.
+    """
+    try:
+        raw = COMMAND_STATE_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        # Decisão M01 (ciclo B3, Q01 rev.15): a bridge NUNCA inicializa o diário sozinha; perda
+        # conjunta (diário + sentinela + registro) é indistinguível de 1ª instalação.
+        raise CommandStateUnreadable(
+            f"diário de pendências ausente ({COMMAND_STATE_FILE}); todos os comandos bloqueados. "
+            "Inicialização é ato explícito do operador: python -m app.bridge command-state init --confirm"
+        ) from exc
+    except Exception as exc:
+        raise CommandStateUnreadable(
+            f"estado de comandos ilegível ({COMMAND_STATE_FILE}: {exc}); todos os comandos "
+            "bloqueados até intervenção"
+        ) from exc
+    else:
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise CommandStateUnreadable(
+                f"estado de comandos corrompido ({COMMAND_STATE_FILE}); todos os comandos "
+                "bloqueados até intervenção"
+            ) from exc
+        if not isinstance(data, dict) or not all(
+            _valid_command_entry(key, value) for key, value in data.items()
+        ):
+            raise CommandStateUnreadable(
+                f"estado de comandos fora do schema/enum ({COMMAND_STATE_FILE}); todos os "
+                "comandos bloqueados até intervenção"
+            )
+        # Revisão Q01 14 (upgrade): diário válido sem marcadores é ADOTADO; os marcadores que
+        # faltam são gravados ANTES de o controle ser liberado. Falha ao gravar = bloqueio.
+        try:
+            file_marker = _command_state_marker().exists()
+            db_marker = _journal_initialized_in_db()
+            if not (file_marker and db_marker):
+                _write_journal_markers(
+                    db_marker=db_marker, file_marker=file_marker,
+                    reason=f"diário de pendências existente adotado ({len(data)} pendência(s))",
+                )
+                log(f"diário de pendências adotado com {len(data)} pendência(s); marcadores gravados")
+        except Exception as exc:
+            raise CommandStateUnreadable(
+                f"marcadores do diário de pendências não puderam ser confirmados/gravados ({exc}); "
+                "todos os comandos bloqueados até intervenção"
+            ) from exc
+    _command_outcomes.clear()
+    _command_outcomes.update(data)
+    return _command_outcomes
+
+
+def command_identity(executor, generator, port, unit) -> dict:
+    """Identidade FÍSICA do alvo no momento do envio (revisão Q01 12): tipo + porta + Unit."""
+    identity = {
+        "executor": str(executor),
+        "model": str(generator.get("controller_model") or "").strip().casefold(),
+        "port": int(port or 0),
+        "unit": int(unit or 0),
+    }
+    if executor in DIRECT_COMMAND_EXECUTORS:
+        identity["host"] = str(generator.get("host") or "").strip()
+    return identity
+
+
+def _describe_identity(identity) -> str:
+    if not isinstance(identity, dict):
+        return "identidade não registrada"
+    where = f"{identity.get('host')}:{identity.get('port')}" if identity.get("host") else f"porta {identity.get('port')}"
+    return f"{identity.get('model') or '-'} {where} Unit {identity.get('unit')}"
+
+
+def _save_command_outcomes() -> bool:
+    try:
+        COMMAND_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COMMAND_STATE_FILE.with_name(COMMAND_STATE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(_command_outcomes, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, COMMAND_STATE_FILE)
+        return True
+    except Exception as exc:
+        log(f"falha ao persistir estado de comandos: {exc}")
+        return False
+
+
+def _valid_rpm(value) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0 <= value <= COMMAND_STATE_RPM_MAX
+    ):
+        raise ValueError(f"leitura de RPM inválida: {value!r}")
+    return int(value)
+
+
+async def read_command_feedback_rpm(executor, generator, port_bridge, unit) -> int:
+    """Leitura NOVA de RPM, somente leitura, pelo caminho do executor (nunca cache/snapshot)."""
+    if executor in ("ig200_privileged", "comap_privileged", "icnt_privileged"):
+        address = {
+            "ig200_privileged": IG200_RPM_ADDRESS,
+            "comap_privileged": IG4_RPM_ADDRESS,
+            "icnt_privileged": ICNT_RPM_ADDRESS,
+        }[executor]
+        return _valid_rpm((await port_bridge.read_registers_privileged(unit, address, 1))[0])
+    if executor not in ("il4_amf25_privileged", "ignt_basebox_privileged"):
+        raise PermissionError(f"executor sem leitura de estado: {executor}")
+    host = str(generator.get("host") or "").strip()
+    tcp_port = int(generator.get("listen_port") or 502)
+    tcp_unit = int(generator.get("modbus_unit") or 1)
+    reader = writer = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, tcp_port), timeout=4.0)
+        if executor == "il4_amf25_privileged":
+            rpm, _tid = await _il4_read_rpm(reader, writer, 0x6900, tcp_unit)
+            return _valid_rpm(rpm)
+        # BaseBox: mesma sequência de leitura do executor (AccessCode = autenticação, sem efeito).
+        tid = 0x5900
+        code = _ignt_basebox_access_code(str(generator.get("id") or ""))
+        auth = await _ignt_tcp_request(reader, writer, tid, tcp_unit, _ignt_access_pdu(code))
+        ensure_write_ok(auth, 16)
+        state, _tid = await _ignt_snapshot(reader, writer, tid, tcp_unit)
+        return _valid_rpm(state.get("rpm"))
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+async def resolve_resend_block(generator_id, identity, executor, generator, port_bridge, unit) -> dict | None:
+    """Chamado com a trava do gerador. None = sem bloqueio; senão {"reason", "stateRead"}.
+
+    Pendência aberta em OUTRO cadastro com a mesma identidade física, ou deste cadastro com
+    identidade diferente (remapeamento), mantém o bloqueio e exige intervenção do operador: a
+    leitura automática não é feita, porque leria outro alvo. Mesma identidade: antes de envio +
+    acomodação, bloqueado; depois, leitura NOVA de RPM; válida libera sem executar o pedido.
+    """
+    outcomes = _load_command_outcomes()  # CommandStateUnreadable propaga (falha fechada)
+    for other_id, other in outcomes.items():
+        if (
+            other_id != str(generator_id)
+            and other.get("state") in UNRESOLVED_COMMAND_STATES
+            and other.get("identity") == identity
+        ):
+            return {
+                "reason": (
+                    f"reenvio bloqueado: o cadastro {other_id} tem pendência "
+                    f"{other.get('state')} no mesmo controlador físico ({_describe_identity(identity)}); "
+                    "intervenção do operador necessária"
+                ),
+                "stateRead": None,
+            }
+    outcome = outcomes.get(str(generator_id))
+    if not outcome or outcome.get("state") not in UNRESOLVED_COMMAND_STATES:
+        return None
+    label = f"último {str(outcome.get('action') or '').upper()} terminou {outcome.get('state')}"
+    if outcome.get("identity") != identity:
+        return {
+            "reason": (
+                f"reenvio bloqueado: {label} em {_describe_identity(outcome.get('identity'))} e o "
+                f"cadastro agora aponta para {_describe_identity(identity)} (remapeado com "
+                "pendência aberta); intervenção do operador necessária"
+            ),
+            "stateRead": None,
+        }
+    release_at = int(outcome.get("at") or 0) + COMMAND_STATE_SETTLE_SECONDS
+    if time.time() < release_at:
+        return {
+            "reason": (
+                f"reenvio bloqueado: {label}; leitura de estado só depois de "
+                f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(release_at))}"
+            ),
+            "stateRead": None,
+        }
+    try:
+        rpm = await read_command_feedback_rpm(executor, generator, port_bridge, unit)
+    except Exception as exc:
+        return {
+            "reason": f"reenvio bloqueado: {label}; leitura de estado falhou ({exc})",
+            "stateRead": None,
+        }
+    acquired_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    outcomes = _load_command_outcomes()
+    outcomes.pop(str(generator_id), None)
+    _save_command_outcomes()
+    return {
+        "reason": (
+            f"{label}; leitura de estado agora: rpm={rpm} ({acquired_at}). Bloqueio liberado; "
+            "confira o estado e reenvie somente se ainda necessário"
+        ),
+        "stateRead": {"rpm": rpm, "acquiredAt": acquired_at},
+    }
+
+
+def _reserve_command_intent(generator_id: str, action: str, identity: dict) -> bool:
+    """Persiste a intenção ANTES do despacho; sem persistência, nada é enviado."""
+    outcomes = _load_command_outcomes()  # ilegível -> CommandStateUnreadable (nada enviado)
+    previous = outcomes.get(str(generator_id))
+    outcomes[str(generator_id)] = {
+        "state": "sent", "action": action, "at": int(time.time()), "identity": identity,
+    }
+    if _save_command_outcomes():
+        return True
+    if previous is None:
+        outcomes.pop(str(generator_id), None)
+    else:
+        outcomes[str(generator_id)] = previous
+    return False
+
+
+def _record_command_outcome(generator_id: str, action: str, state: str, written: bool, identity: dict) -> bool:
+    """Publica o desfecho (dentro da trava do gerador). Devolve se o reenvio ficou bloqueado."""
+    try:
+        outcomes = _load_command_outcomes()
+    except CommandStateUnreadable as exc:
+        # Não sobrescreve o arquivo corrompido; ele já bloqueia todos os comandos.
+        log(f"ALERTA: desfecho {state} de {generator_id} não registrado: {exc}")
+        return True
+    key = str(generator_id)
+    if state in UNRESOLVED_COMMAND_STATES and written:
+        outcomes[key] = {"state": state, "action": action, "at": int(time.time()), "identity": identity}
+        _save_command_outcomes()
+        return True
+    outcomes.pop(key, None)
+    if not _save_command_outcomes():
+        # O "sent" reservado antes do envio continua no diário: reenvio segue bloqueado.
+        log(f"ALERTA: desfecho {state} de {generator_id} não gravado no diário; reenvio bloqueado")
+        return True
+    return False
+
+
+def require_pack_command_homologation(pack, action, generator=None, *, audit: bool = True) -> dict:
+    generator = generator or {}
+    decision = command_homologation_decision(pack, action, generator.get("id"))
+    if not decision["allowed"]:
+        raise PermissionError(f"controle bloqueado: {decision['reason']}")
+    if audit and decision["mode"] == "field_validation":
+        expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(decision["expiresAt"])))
+        try:
+            db.add_audit(
+                "bridge",
+                f"command_{str(action).lower()}_field_validation_mode",
+                "generator",
+                str(generator.get("id") or ""),
+                f"{str(action).upper()} liberado pelo modo de validação em campo; janela expira {expires}",
+            )
+        except Exception as exc:
+            raise PermissionError(
+                "controle bloqueado: uso do modo de validação em campo não registrado na auditoria"
+            ) from exc
+    return decision
+
+
+@contextlib.contextmanager
+def command_authorization_scope(pack, action, generator, *, deadline=None, trace=None):
+    """Escopo da intenção autorizada pelo socket; os executores só escrevem dentro dele."""
+    token = _command_authorization.set(
+        {
+            "pack": pack,
+            "action": str(action or "").lower(),
+            "generator": dict(generator or {}),
+            "deadline": deadline,
+            "trace": trace,
+        }
+    )
+    try:
+        yield
+    finally:
+        _command_authorization.reset(token)
+
+
+def authorize_command_write() -> dict:
+    """Chamado pelo executor, dentro da exclusão, IMEDIATAMENTE antes da 1ª escrita de efeito."""
+    scope = _command_authorization.get()
+    if scope is None:
+        raise PermissionError(
+            "controle bloqueado: escrita de comando fora de uma intenção autorizada pelo socket"
+        )
+    deadline = scope.get("deadline")
+
+    def ensure_deadline() -> None:
+        if deadline is not None and time.time() > float(deadline):
+            raise CommandRequestExpired(
+                "pedido de comando expirou antes da escrita (espera por trava/intertravamento/"
+                "auditoria); nada escrito"
+            )
+
+    ensure_deadline()
+    # Revisão Q01 09: instante da decisão capturado UMA vez (UTC + monotônico); janela e prazo
+    # são reavaliados DEPOIS da auditoria gravada e imediatamente antes da escrita.
+    decided_utc = time.time()
+    decided_mono = time.monotonic()
+    decision = require_pack_command_homologation(scope["pack"], scope["action"], scope["generator"])
+    if decision["mode"] == "field_validation":
+        expires_at = float(decision["expiresAt"])
+        elapsed = time.monotonic() - decided_mono
+        if decided_utc + elapsed >= expires_at or time.time() >= expires_at:
+            raise PermissionError(
+                "controle bloqueado: janela de validação em campo venceu durante a autorização; "
+                "nada escrito"
+            )
+    ensure_deadline()
+    mark_control_write()  # Q01 rev.40: parada em curso já respondeu "não enviado" -> sem escrita
+    trace = scope.get("trace")
+    if trace is not None:
+        # RCG-07 FAB-0089 (B3/N08): a partir daqui o controlador pode receber a escrita; qualquer
+        # erro é "indeterminate", nunca "falhou".
+        trace["written"] = True
+    return decision
+
+
 def log(message):
     print(f"[rapid-bridge] {message}", flush=True)
 
@@ -178,6 +1096,62 @@ async def close_server(server, writers=(), label="listener"):
 
 def mbap(tid, unit, pdu):
     return struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
+
+
+class MbapSessionChanged(TimeoutError):
+    """RCG-07 B1: o par reader/writer (geração da sessão) mudou durante a transação.
+
+    Nada é entregue; não é timeout do Unit (sem backoff) nem erro da sessão nova.
+    """
+
+
+def expected_response_size(request_pdu: bytes) -> int | None:
+    """Tamanho exato do PDU de resposta normal para a requisição, quando a função o define."""
+    if not request_pdu:
+        return None
+    function = request_pdu[0]
+    if function in (1, 2) and len(request_pdu) == 5:
+        count = struct.unpack(">H", request_pdu[3:5])[0]
+        return 2 + (count + 7) // 8
+    if function in (3, 4) and len(request_pdu) == 5:
+        return 2 + 2 * struct.unpack(">H", request_pdu[3:5])[0]
+    if function in (5, 6) and len(request_pdu) == 5:
+        return 5
+    if function in (15, 16) and len(request_pdu) >= 6:
+        return 5
+    return None
+
+
+def validate_response_shape(request_pdu: bytes, response_pdu: bytes) -> None:
+    """RCG-07 B1: a resposta tem de ter a forma exata pedida (função, byte count, tamanho).
+
+    Exceção Modbus: exatamente 2 bytes (função|0x80, código). Qualquer desvio é ValueError
+    (enquadramento perdido: o chamador encerra a sessão).
+    """
+    if not request_pdu or not response_pdu:
+        raise ValueError("PDU de requisição/resposta vazio")
+    function = request_pdu[0]
+    head = response_pdu[0]
+    if head == (function | 0x80) & 0xFF:
+        if len(response_pdu) != 2:
+            raise ValueError(f"exceção FC{function:02d} com tamanho {len(response_pdu)} (esperado 2)")
+        return
+    if head != function:
+        raise ValueError(f"função remota inesperada {head}; esperada {function}")
+    size = expected_response_size(request_pdu)
+    if size is None:
+        return
+    if len(response_pdu) != size:
+        raise ValueError(
+            f"resposta FC{function:02d} com {len(response_pdu)} bytes; esperado {size} para a requisição"
+        )
+    if function in (1, 2, 3, 4) and response_pdu[1] != size - 2:
+        raise ValueError(f"byte count FC{function:02d}={response_pdu[1]}; esperado {size - 2}")
+    # Q01 rev.22: eco COMPLETO. FC05/FC06 = endereço + valor; FC15/FC16 = endereço + quantidade.
+    if function in (5, 6) and response_pdu != request_pdu[:5]:
+        raise ValueError(f"eco FC{function:02d} diferente do pedido (endereço/valor)")
+    if function in (15, 16) and response_pdu[1:5] != request_pdu[1:5]:
+        raise ValueError(f"eco FC{function:02d} diferente do pedido (endereço/quantidade)")
 
 
 def exception_pdu(function, code):
@@ -436,6 +1410,7 @@ async def il4_amf25_command(generator: dict, action: str) -> dict:
                 f"STOP InteliLite 4 recusado: RPM caiu antes do comando ({rpm_immediate})"
             )
 
+        authorize_command_write()
         tid += 1
         arg_resp = await _ignt_tcp_request(
             reader, writer, tid, unit,
@@ -572,8 +1547,14 @@ async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int, time
 
 
 async def _ignt_tcp_request(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
+    response = await _ignt_tcp_request_raw(reader, writer, tid, unit, pdu)
+    validate_response_shape(pdu, response)  # RCG-07 B1: forma exata da resposta
+    return response
+
+
+async def _ignt_tcp_request_raw(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
     writer.write(mbap(tid, unit, pdu))
-    await writer.drain()
+    await drain_with_deadline(writer, "TCP direto")
     return await _ignt_tcp_response(reader, tid, unit)
 
 
@@ -659,6 +1640,7 @@ async def ignt_basebox_command(generator: dict, action: str) -> dict:
                 f"{action.upper()} BaseBox recusado: estado crítico mudou entre validações"
             )
 
+        authorize_command_write()
         tid += 1
         arg_resp = await _ignt_tcp_request(
             reader, writer, tid, unit,
@@ -785,6 +1767,7 @@ class BridgePort:
         self.remote_lock = asyncio.Lock()
         self.command_locks = {}
         self.next_tid = 1
+        self.session_generation = 0  # RCG-07 B1: muda a cada sessão aceita ou encerrada
         self.connected_at = None
         self.last_rx_at = None
         self.last_tx_at = None
@@ -793,6 +1776,26 @@ class BridgePort:
         self.connection_count = 0
         self.timeouts = 0
         self.errors = 0
+        # RCG-07 N03: bytes não solicitados (heartbeat/registro do modem) entre transações.
+        self.unsolicited_bytes = 0
+        self.unsolicited_events = 0
+        self.framing_losses = 0
+
+    async def _discard_unsolicited(self, reader) -> None:
+        """Descarta, sem derrubar a sessão, o que chegou antes do envio (nada foi pedido)."""
+        pending = len(getattr(reader, "_buffer", b"") or b"")
+        if not pending:
+            return
+        data = await reader.read(pending)  # já está no buffer: não bloqueia
+        if not data:
+            return
+        self.unsolicited_bytes += len(data)
+        self.unsolicited_events += 1
+        if self.unsolicited_events == 1 or self.unsolicited_events % 100 == 0:
+            log(
+                f"porta {self.remote_port}: {len(data)} bytes não solicitados descartados antes do "
+                f"envio (total {self.unsolicited_events} ocorrências / {self.unsolicited_bytes} bytes)"
+            )
 
     def alloc_tid(self):
         tid = self.next_tid
@@ -825,6 +1828,9 @@ class BridgePort:
             "reconnections": max(0, self.connection_count - 1),
             "timeouts": self.timeouts,
             "errors": self.errors,
+            "unsolicitedBytes": self.unsolicited_bytes,
+            "unsolicitedEvents": self.unsolicited_events,
+            "framingLosses": self.framing_losses,
         }
 
     async def start(self):
@@ -869,14 +1875,19 @@ class BridgePort:
         await close_server(remote_server, (), label)
         await close_server(local_server, local_writers, f"porta local {self.local_port}")
 
+    def _forget_session(self, reader) -> None:
+        """Gancho: a sessão deste reader acabou; subclasses soltam referências a ele (Q01 rev.25)."""
+
     async def clear_remote(self, only_writer=None):
         writer = self.remote_writer
         if only_writer is not None and writer is not only_writer:
             return
+        self._forget_session(self.remote_reader)
         self.remote_reader = None
         self.remote_writer = None
         self.remote_peer = None
         self.connected_at = None
+        self.session_generation += 1
         if writer:
             await close_writer(writer)
 
@@ -885,10 +1896,14 @@ class BridgePort:
             await close_writer(writer)
             return
         peer = writer.get_extra_info("peername")
+        configure_keepalive(writer)
         old = self.remote_writer
+        if self.remote_reader is not None and self.remote_reader is not reader:
+            self._forget_session(self.remote_reader)
         self.remote_reader = reader
         self.remote_writer = writer
         self.remote_peer = peer
+        self.session_generation += 1
         self.connected_at = int(time.time())
         self.connection_count += 1
         if old and old is not writer:
@@ -900,27 +1915,46 @@ class BridgePort:
             pass
         finally:
             if self.remote_writer is writer:
+                self._forget_session(reader)
                 self.remote_reader = None
                 self.remote_writer = None
                 self.remote_peer = None
                 self.connected_at = None
+                self.session_generation += 1
                 log(f"porta {self.remote_port}: modem desconectado")
 
-    async def read_remote_response(self, expected_tid, expected_unit, expected_function):
+    def _require_session(self, reader, writer, generation) -> None:
+        if (
+            self.session_generation != generation
+            or self.remote_reader is not reader
+            or self.remote_writer is not writer
+        ):
+            raise MbapSessionChanged("sessão do modem mudou durante a transação; nada entregue")
+
+    async def read_remote_response(
+        self, expected_tid, expected_unit, expected_function, *,
+        reader=None, writer=None, generation=None, request_pdu=None,
+    ):
+        """Lê a resposta do PAR capturado no envio (RCG-07 B1); nunca relê o reader corrente."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TIMEOUT
+        if reader is None:  # compatibilidade: chamada direta sem par capturado
+            reader, writer, generation = self.remote_reader, self.remote_writer, self.session_generation
+            if reader is None:
+                raise ConnectionError("modem desconectado")
         while True:
+            self._require_session(reader, writer, generation)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
-            reader = self.remote_reader
-            if reader is None:
-                raise ConnectionError("modem desconectado")
             header = await asyncio.wait_for(reader.readexactly(7), remaining)
             self.bytes_rx += len(header)
             self.last_rx_at = int(time.time())
             tid, proto, length, unit = struct.unpack(">HHHB", header)
-            if proto != 0 or length < 2 or length > 260:
+            if proto != 0 or length < 2 or length > 254:
+                # Bytes de formato desconhecido no meio da transação: enquadramento perdido;
+                # só esta sessão é invalidada (o chamador a encerra).
+                self.framing_losses += 1
                 raise ValueError(f"MBAP remoto inválido: tid={tid} proto={proto} length={length} unit={unit}")
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -931,11 +1965,12 @@ class BridgePort:
             if tid != expected_tid or unit != expected_unit:
                 log(f"porta {self.remote_port}: descartado frame atrasado tid={tid} unit={unit}; esperado tid={expected_tid} unit={expected_unit}")
                 continue
-            if not pdu:
-                raise ValueError("PDU remoto vazio")
-            response_function = pdu[0]
-            if response_function not in (expected_function, expected_function | 0x80):
-                raise ValueError(f"função remota inesperada {response_function}; esperada {expected_function}")
+            if request_pdu is not None:
+                validate_response_shape(request_pdu, pdu)
+            else:
+                response_function = pdu[0]
+                if response_function not in (expected_function, expected_function | 0x80):
+                    raise ValueError(f"função remota inesperada {response_function}; esperada {expected_function}")
             return pdu
 
     async def request_locked(self, unit, pdu):
@@ -946,13 +1981,31 @@ class BridgePort:
         writer = self.remote_writer
         if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
+        # RCG-07 B1: envio e leitura presos ao MESMO par e geração da sessão, do início ao fim.
+        generation = self.session_generation
         remote_tid = self.alloc_tid()
         frame = mbap(remote_tid, unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-        return await self.read_remote_response(remote_tid, unit, function)
+        try:
+            await self._discard_unsolicited(reader)
+            self._require_session(reader, writer, generation)
+            writer.write(frame)
+            await drain_with_deadline(writer, f"porta {self.remote_port} modem")
+            self.bytes_tx += len(frame)
+            self.last_tx_at = int(time.time())
+            self._require_session(reader, writer, generation)  # troca durante o drain
+            return await self.read_remote_response(
+                remote_tid, unit, function,
+                reader=reader, writer=writer, generation=generation, request_pdu=pdu,
+            )
+        except MbapSessionChanged:
+            raise
+        except Exception as exc:
+            if self.session_generation != generation:
+                # Erro de I/O do par ANTIGO: não pode fechar a sessão nova nem gerar backoff.
+                raise MbapSessionChanged(
+                    f"sessão mudou durante a transação ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
 
     async def transact(self, local_tid, unit, pdu):
         if not pdu:
@@ -964,6 +2017,9 @@ class BridgePort:
             writer = self.remote_writer
             try:
                 return await self.request_locked(unit, pdu)
+            except MbapSessionChanged as exc:
+                log(f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}")
+                return exception_pdu(function, 11)
             except asyncio.TimeoutError:
                 self.timeouts += 1
                 log(f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; mantendo conexão compartilhada")
@@ -1041,6 +2097,7 @@ class BridgePort:
                     f"{action.upper()} InteliCompact NT recusado: RPM mudou antes do comando"
                 )
 
+            authorize_command_write()
             arg_resp = await self._icnt_request_locked(
                 unit,
                 write_multiple_u32_pdu(ICNT_COMMAND_ARGUMENT_ADDRESS, argument),
@@ -1153,6 +2210,8 @@ class BridgePort:
             rpm_before = parse_registers(rpm_pdu, 1)[0]
             if action == "start" and rpm_before > IG200_MAX_START_RPM:
                 return {"ok": False, "accepted": False, "reason": f"partida bloqueada: motor já apresenta {rpm_before} rpm", "rpm_before": rpm_before}
+            # Revisão Q01 09: a senha FC06 é a 1ª escrita do IG200; o checkpoint vem antes dela.
+            authorize_command_write()
             if password is not None:
                 pw = int(password)
                 if pw < 0 or pw > 65535:
@@ -1286,6 +2345,7 @@ class BridgePort:
                     f"{action.upper()} IG4 recusado: estado crítico mudou entre validações"
                 )
 
+            authorize_command_write()
             arg_resp = await self.request_locked(
                 unit,
                 write_multiple_u32_pdu(IG4_COMMAND_ARGUMENT_ADDRESS, argument),
@@ -1382,14 +2442,18 @@ class BridgePort:
         self.local_writers.add(writer)
         try:
             while not reader.at_eof():
-                header = await reader.readexactly(7)
+                try:
+                    header = await asyncio.wait_for(reader.readexactly(7), LOCAL_IDLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    log(f"porta local {self.local_port}: cliente ocioso por {LOCAL_IDLE_TIMEOUT:g}s; desconectado")
+                    break
                 local_tid, proto, length, unit = struct.unpack(">HHHB", header)
                 if proto != 0 or length < 2 or length > 260:
                     raise ValueError(f"MBAP local inválido: proto={proto} length={length} unit={unit}")
-                pdu = await reader.readexactly(length - 1)
+                pdu = await asyncio.wait_for(reader.readexactly(length - 1), LOCAL_IDLE_TIMEOUT)
                 response_pdu = await self.transact(local_tid, unit, pdu)
                 writer.write(mbap(local_tid, unit, response_pdu))
-                await writer.drain()
+                await drain_with_deadline(writer, f"porta local {self.local_port} Rapid")
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
         except Exception as exc:
@@ -1404,10 +2468,115 @@ bridges = {}
 control_server = None
 
 
+async def _dispatch_command_locked(req, generator, pack, executor, port_bridge, port, unit, action, stages):
+    """Executada com a trava do gerador: guarda, reserva, despacho e publicação do desfecho."""
+    generator_id = str(generator["id"])
+    identity = command_identity(executor, generator, port, unit)
+    block = await resolve_resend_block(generator_id, identity, executor, generator, port_bridge, unit)
+    if block is not None:
+        # Nada escrito: bloqueado, ou leitura de estado feita agora (o pedido não é executado).
+        return {
+            "device": int(req.get("device") or 0), "generator": generator.get("tag"), "port": port,
+            "unit": unit, "executor": executor, "action": action, "ok": False, "accepted": False,
+            "state": "rejected", "stages": stages, "written": False,
+            "resendBlocked": block["stateRead"] is None, "stateRead": block["stateRead"],
+            "error": block["reason"],
+        }
+    stages.append("authorized")
+    deadline = req.get("deadline")
+    deadline = float(deadline) if deadline is not None else None
+    base = {"device": int(req.get("device") or 0), "generator": generator.get("tag"), "port": port,
+            "unit": unit, "executor": executor, "action": action}
+    if deadline is not None and time.time() > deadline:
+        log(f"controle {action}: pedido expirado antes do envio gerador={generator.get('tag')}")
+        return {**base, "ok": False, "accepted": False, "state": "expired", "stages": stages,
+                "written": False, "resendBlocked": False,
+                "error": "pedido de comando expirou antes do envio; nada foi escrito"}
+    if not _reserve_command_intent(generator_id, action, identity):
+        raise PermissionError("intenção do comando não pôde ser persistida; nada foi enviado")
+
+    trace = {"written": False}
+    stages.append("sent")
+    controller_label = executor
+    try:
+        with command_authorization_scope(pack, action, generator, deadline=deadline, trace=trace):
+            if executor == "ig200_privileged":
+                result = await port_bridge.execute_privileged_command(
+                    executor, unit, action, password=req.get("password")
+                )
+                controller_label = "IG200"
+            elif executor == "comap_privileged":
+                result = await port_bridge.execute_privileged_command(executor, unit, action)
+                controller_label = "IG4"
+            elif executor == "ignt_basebox_privileged":
+                result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
+                controller_label = "IG-NT BaseBox"
+            elif executor == "il4_amf25_privileged":
+                result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
+                controller_label = "InteliLite 4 AMF25"
+            else:
+                result = await port_bridge.execute_privileged_command(executor, unit, action)
+                controller_label = "InteliCompact NT"
+    except Exception as exc:
+        written = bool(trace["written"])
+        if written:
+            state = "indeterminate"
+            error = (f"resultado indeterminado após a escrita ({exc}); não reenvie: "
+                     "aguarde a leitura de estado")
+        else:
+            state = "expired" if isinstance(exc, CommandRequestExpired) else "rejected"
+            error = str(exc)
+        blocked = _record_command_outcome(generator_id, action, state, written, identity)
+        try:  # Setor 4.4: fora do loop, fila de prioridade; falha só é informada (B3)
+            await persist_priority(
+                db.add_event, generator_id, "ERROR", f"Controle remoto {action.upper()} [{state}]: {error}"
+            )
+        except Exception as persist_exc:  # nome próprio: não apagar o "exc" externo
+            log(f"ALERTA: controle {action}: estado {state} mantido; evento não gravado: {persist_exc}")
+        log(f"controle privilegiado {state}: {exc}")
+        return {**base, "ok": False, "accepted": False, "error": error, "state": state,
+                "stages": stages, "written": written, "resendBlocked": blocked}
+
+    written = bool(trace["written"])
+    if result.get("accepted") is True:
+        stages.append("protocol_accepted")
+        if result.get("feedback_confirmed") is True:
+            stages.append("feedback_confirmed")
+            state = "confirmed"
+        else:
+            state = "expired"  # aceito, mas o feedback não veio no prazo do contrato
+    else:
+        state = "rejected"
+    response = {**result, **base, "state": state, "stages": stages, "written": written}
+    response["ok"] = state == "confirmed"
+    # Daqui em diante NADA muda o estado: falhas de persistência só são informadas.
+    response["resendBlocked"] = _record_command_outcome(generator_id, action, state, written, identity)
+    try:
+        # Setor 4.4: fora do loop, na fila de prioridade. Fila cheia ou banco falhando DEPOIS do
+        # envio nunca trocam o desfecho (B3): só eventPersisted=false + ALERTA.
+        await persist_priority(
+            db.add_event,
+            generator_id,
+            "INFO" if state == "confirmed" else "ERROR",
+            f"Controle remoto {controller_label} {action.upper()} [{state}]: "
+            f"{result.get('reason', '')}; retorno={result.get('return_value', '-')}",
+        )
+        response["eventPersisted"] = True
+    except Exception as exc:
+        response["eventPersisted"] = False
+        log(f"ALERTA: controle {action}: estado {state} mantido; falha ao gravar evento: {exc}")
+    log(
+        f"controle {controller_label} {action}: gerador={generator.get('tag')} "
+        f"unit={unit} estado={state} retorno={result.get('return_value')}"
+    )
+    return response
+
+
 async def handle_control(reader, writer):
-    response = {"ok": False, "error": "requisição inválida"}
+    response = {"ok": False, "error": "requisição inválida", "state": "rejected"}
     generator = None
     action = ""
+    stages = ["requested"]
     try:
         raw = await asyncio.wait_for(reader.readline(), 5)
         if not raw or len(raw) > 4096:
@@ -1423,18 +2592,20 @@ async def handle_control(reader, writer):
         if executor == "ig200_privileged":
             if not ENABLE_IG200_CONTROL:
                 raise PermissionError("controle IG200 desabilitado")
-            generator, port, unit = resolve_ig200(int(req.get("device") or 0))
+            generator, port, unit = await asyncio.to_thread(resolve_ig200, int(req.get("device") or 0))
         elif executor == "comap_privileged":
             if not ENABLE_IG4_PROD_CONTROL:
                 raise PermissionError("controle IG4 de produção desabilitado")
-            generator, port, unit = resolve_ig4_prod(
+            generator, port, unit = await asyncio.to_thread(
+                resolve_ig4_prod,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
         elif executor == "ignt_basebox_privileged":
             if not ENABLE_IGNT_BASEBOX_CONTROL:
                 raise PermissionError("controle InteliGen NT BaseBox desabilitado")
-            generator = resolve_ignt_basebox_control(
+            generator = await asyncio.to_thread(
+                resolve_ignt_basebox_control,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
@@ -1443,7 +2614,8 @@ async def handle_control(reader, writer):
         elif executor == "il4_amf25_privileged":
             if not ENABLE_IL4_AMF25_CONTROL:
                 raise PermissionError("controle InteliLite 4 AMF25 desabilitado")
-            generator = resolve_il4_amf25_control(
+            generator = await asyncio.to_thread(
+                resolve_il4_amf25_control,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
@@ -1452,7 +2624,8 @@ async def handle_control(reader, writer):
         elif executor == "icnt_privileged":
             if not ENABLE_ICNT_CONTROL:
                 raise PermissionError("controle InteliCompact NT desabilitado")
-            generator = resolve_icnt_control(
+            generator = await asyncio.to_thread(
+                resolve_icnt_control,
                 req.get("generator_id"),
                 int(req.get("device") or 0),
             )
@@ -1460,6 +2633,9 @@ async def handle_control(reader, writer):
             unit = int(generator.get("modbus_unit") or 0)
         else:
             raise PermissionError(f"executor não permitido no socket: {executor or 'N/D'}")
+
+        pack = pack_for_model(generator.get("controller_model") or "")
+        require_pack_command_homologation(pack, action, generator, audit=False)
 
         port_bridge = None
         if executor not in {"ignt_basebox_privileged", "il4_amf25_privileged"}:
@@ -1469,55 +2645,37 @@ async def handle_control(reader, writer):
             if port_bridge.remote_writer is None:
                 raise ConnectionError(f"modem da porta {port} está desconectado")
 
-        if executor == "ig200_privileged":
-            result = await port_bridge.execute_privileged_command(
-                executor, unit, action, password=req.get("password")
+        generator_key = str(generator["id"])
+        lock = _generator_command_locks.setdefault(generator_key, asyncio.Lock())
+        if lock.locked():
+            raise PermissionError("comando já em andamento para este gerador")
+        async with lock:
+            response = await _dispatch_command_locked(
+                req, generator, pack, executor, port_bridge, port, unit, action, stages
             )
-            controller_label = "IG200"
-        elif executor == "comap_privileged":
-            result = await port_bridge.execute_privileged_command(executor, unit, action)
-            controller_label = "IG4"
-        elif executor == "ignt_basebox_privileged":
-            result = await run_exclusive_direct_command(generator, ignt_basebox_command, action)
-            controller_label = "IG-NT BaseBox"
-        elif executor == "il4_amf25_privileged":
-            result = await run_exclusive_direct_command(generator, il4_amf25_command, action)
-            controller_label = "InteliLite 4 AMF25"
-        else:
-            result = await port_bridge.execute_privileged_command(executor, unit, action)
-            controller_label = "InteliCompact NT"
-
-        response = {
-            **result,
-            "device": int(req.get("device")),
-            "generator": generator.get("tag"),
-            "port": port,
-            "unit": unit,
-            "executor": executor,
-        }
-        level = "INFO" if result.get("feedback_confirmed") else "ERROR"
-        db.add_event(
-            generator["id"],
-            level,
-            f"Controle remoto {controller_label} {action.upper()}: "
-            f"{result.get('reason', '')}; retorno={result.get('return_value', '-')}",
-        )
-        log(
-            f"controle {controller_label} {action}: gerador={generator.get('tag')} "
-            f"unit={unit} aceito={result.get('accepted')} retorno={result.get('return_value')}"
-        )
     except Exception as exc:
-        response = {"ok": False, "accepted": False, "error": str(exc), "action": action}
+        # Só falhas ANTES da trava/reserva chegam aqui: nada foi escrito.
+        response = {
+            "ok": False, "accepted": False, "error": str(exc), "action": action,
+            "state": "rejected", "stages": stages, "written": False,
+            "resendBlocked": isinstance(exc, (CommandResendBlocked, CommandStateUnreadable)),
+        }
+        if isinstance(exc, CommandStateUnreadable):
+            log(f"ALERTA: {exc}")
         if generator:
             try:
-                db.add_event(generator["id"], "ERROR", f"Controle remoto IG200 falhou: {exc}")
+                await persist_priority(
+                    db.add_event, generator["id"], "ERROR",
+                    f"Controle remoto {action.upper()} [rejected]: {exc}",
+                )
             except Exception:
                 pass
-        log(f"controle privilegiado recusado/falhou: {exc}")
+        log(f"controle privilegiado recusado: {exc}")
     finally:
         try:
-            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+            if not control_reply_taken():  # a parada já respondeu explicitamente (rev.40)
+                writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+                await drain_with_deadline(writer, "socket de controle")
         except Exception:
             pass
         writer.close()
@@ -1535,7 +2693,9 @@ async def start_control_server():
         socket_path.unlink(missing_ok=True)
     except Exception:
         pass
-    control_server = await asyncio.start_unix_server(handle_control, path=str(socket_path))
+    control_server = await asyncio.start_unix_server(
+        tracked_control_handler("controle", handle_control), path=str(socket_path)
+    )
     os.chmod(socket_path, 0o660)
     modes = []
     if ENABLE_IG200_CONTROL:
@@ -1555,9 +2715,8 @@ async def start_control_server():
 async def stop_control_server():
     global control_server
     if control_server:
-        control_server.close()
-        await control_server.wait_closed()
-        control_server = None
+        server, control_server = control_server, None
+        await stop_control_listener(server, "controle")  # I4: com prazo, sem depender dos clientes
     try:
         Path(CONTROL_SOCKET).unlink(missing_ok=True)
     except Exception:
@@ -1565,4 +2724,8 @@ async def stop_control_server():
 
 
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "command-state":
+        raise SystemExit(_command_state_cli(sys.argv[2:]))
     raise SystemExit("runtime legado desativado; execute: python -m app.bridge_runtime")

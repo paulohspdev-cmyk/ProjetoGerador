@@ -8,6 +8,7 @@ PROVISION_SOCKET="/run/rc-geradores/provision.sock"
 WEB_TLS_MODE="${RC_WEB_TLS_MODE:-managed}"
 REQUIRE_GENERATOR=0
 REQUIRE_HEALTHY_DEVICES=0
+REQUIRE_BRIDGE_METRICS=0
 FAILURES=0
 SMOKE_SESSION_HASH=""
 
@@ -19,13 +20,16 @@ while [[ $# -gt 0 ]]; do
     --require-healthy-devices)
       REQUIRE_HEALTHY_DEVICES=1
       ;;
+    --require-bridge-metrics)
+      REQUIRE_BRIDGE_METRICS=1
+      ;;
     --help|-h)
-      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices]"
+      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices] [--require-bridge-metrics]"
       exit 0
       ;;
     *)
       echo "Argumento desconhecido: $1" >&2
-      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices]" >&2
+      echo "Uso: sudo $0 [--require-generator] [--require-healthy-devices] [--require-bridge-metrics]" >&2
       exit 2
       ;;
   esac
@@ -172,6 +176,42 @@ fi
 for svc in "${SERVICES[@]}"; do
   check_service "$svc"
 done
+
+# RCG-07 FAB-0091: metricas da bridge (contrato v1, docs/technical/BRIDGE_METRICS_CONTRACT.md).
+# Somente leitura. Bridge anterior ao contrato = INFO; violacao = ERRO; ALERTA nao falha.
+BRIDGE_STATUS_FILES=()
+[[ -f "${RC_BRIDGE_STATUS_FILE:-/run/rc-geradores/bridge-status.json}" ]] && BRIDGE_STATUS_FILES+=("${RC_BRIDGE_STATUS_FILE:-/run/rc-geradores/bridge-status.json}")
+for instance_status in /run/rc-geradores/bridge-*-status.json; do
+  [[ -f "$instance_status" ]] && BRIDGE_STATUS_FILES+=("$instance_status")
+done
+if [[ ${#BRIDGE_STATUS_FILES[@]} -eq 0 ]]; then
+  fail "status da bridge ausente em /run/rc-geradores"
+elif [[ ! -f "$BASE/ops/bridge_metrics_check.py" ]]; then
+  if (( REQUIRE_BRIDGE_METRICS == 1 )); then
+    fail "verificador de metricas da bridge ausente com --require-bridge-metrics (sem evidencia do contrato v1)"
+  else
+    info "verificador de metricas da bridge ausente neste release"
+  fi
+else
+  METRICS_RC=0
+  METRICS_ARGS=()
+  (( REQUIRE_BRIDGE_METRICS == 1 )) && METRICS_ARGS+=(--require-v1)
+  METRICS_OUT="$(python3 "$BASE/ops/bridge_metrics_check.py" "${METRICS_ARGS[@]}" "${BRIDGE_STATUS_FILES[@]}" 2>&1)" || METRICS_RC=$?
+  while IFS= read -r line; do
+    case "$line" in
+      ERRO\ *) fail "bridge metricas: ${line#ERRO }" ;;
+      ALERTA\ *) info "ALERTA bridge metricas: ${line#ALERTA }" ;;
+      OK\ *) ok "bridge ${line#OK }" ;;
+      INFO\ *) info "bridge ${line#INFO }" ;;
+      ?*) info "bridge metricas: $line" ;;
+    esac
+  done <<<"$METRICS_OUT"
+  # So 0 (contrato atendido) e 3 (bridge legada, sem --require-bridge-metrics) passam.
+  # Codigo 1 falha sempre, mesmo sem linha ERRO (ex.: traceback); qualquer outro tambem.
+  if [[ $METRICS_RC -ne 0 && $METRICS_RC -ne 3 ]]; then
+    fail "verificador de metricas da bridge terminou com codigo $METRICS_RC"
+  fi
+fi
 
 [[ -S "$CONTROL_SOCKET" ]] && ok "socket de controle presente: $CONTROL_SOCKET" || fail "socket de controle ausente: $CONTROL_SOCKET"
 [[ -S "$PROVISION_SOCKET" ]] && ok "socket de provisionamento presente: $PROVISION_SOCKET" || fail "socket de provisionamento ausente: $PROVISION_SOCKET"

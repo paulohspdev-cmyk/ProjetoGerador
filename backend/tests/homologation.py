@@ -147,3 +147,29 @@ alarms_fence = subprocess.run(
 )
 assert alarms_fence.returncode == 0, alarms_fence.stdout
 print("Alarmes: preservação por gerador e commit_guard (RCG-06 FAB-0071): OK")
+
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21): regra única de homologação de comando no pack.
+command_rule = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_homologation_rule.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert command_rule.returncode == 0, command_rule.stdout
+print("Regra única de homologação de comando no pack (RCG-07 FAB-0089): OK")
+
+# RCG-07 Setor 4 (5) / N02: pack_for_model em cache (processo separado).
+import subprocess as _pc_subprocess  # noqa: E402
+import sys as _pc_sys  # noqa: E402
+from pathlib import Path as _PcPath  # noqa: E402
+
+_pc = _pc_subprocess.run(
+    [_pc_sys.executable, str(_PcPath(__file__).resolve().parent / "pack_cache.py")],
+    cwd=_PcPath(__file__).resolve().parents[1], stdout=_pc_subprocess.PIPE,
+    stderr=_pc_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _pc.returncode == 0, _pc.stdout
+print("pack_for_model em cache (RCG-07 Setor 4.5 / N02): OK")

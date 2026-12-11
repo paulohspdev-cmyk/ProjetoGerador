@@ -1,6 +1,9 @@
 import json
+import os
 import threading
+import time
 from collections import Counter
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -233,6 +236,28 @@ def _read_manifest(path: Path, lifecycle: str) -> dict:
 _PACKS_CACHE_LOCK = threading.Lock()
 _PACKS_CACHE_SIGNATURE: tuple[tuple[str, str, int, int], ...] | None = None
 _PACKS_CACHE_VALUE: list[dict] | None = None
+# RCG-07 Setor 4 (5) / N02 (H12): o inventário (rglob + stat de cada manifesto, ~3 ms) era
+# refeito a cada pack_for_model (>= 2 por gerador a cada passada: ~3 s de CPU a cada 5 s com 500
+# geradores). Agora é varrido no máximo uma vez por PACK_INVENTORY_TTL s e o índice
+# modelo/alias -> pack é montado uma vez por assinatura do inventário. Mudança de manifesto em
+# disco continua detectada (pela assinatura) em até PACK_INVENTORY_TTL s.
+try:
+    PACK_INVENTORY_TTL = min(60.0, max(0.0, float(os.environ.get("RC_PACK_INVENTORY_TTL", "5") or 5)))
+except ValueError:
+    PACK_INVENTORY_TTL = 5.0
+_PACKS_CHECKED_AT: float | None = None
+# Single-flight (Q01 rev.35): só uma thread varre o inventário; as demais esperam neste lock e,
+# na dupla checagem, usam o resultado dela (1 varredura por TTL mesmo com N threads no miss).
+_PACKS_SCAN_LOCK = threading.Lock()
+_PACKS_INDEX: dict[str, dict] | None = None
+pack_cache_stats = {"inventoryScans": 0, "rebuilds": 0, "lookups": 0}
+
+
+def invalidate_controller_packs_cache() -> None:
+    """Força nova varredura na próxima consulta (ex.: depois de instalar um pack)."""
+    global _PACKS_CHECKED_AT
+    with _PACKS_CACHE_LOCK:
+        _PACKS_CHECKED_AT = None
 
 
 def _controller_pack_inventory() -> list[tuple[str, Path, int, int]]:
@@ -248,21 +273,54 @@ def _controller_pack_inventory() -> list[tuple[str, Path, int, int]]:
 
 
 def list_controller_packs() -> list[dict]:
-    global _PACKS_CACHE_SIGNATURE, _PACKS_CACHE_VALUE
+    def fresh() -> bool:
+        return (
+            _PACKS_CACHE_VALUE is not None
+            and _PACKS_CHECKED_AT is not None
+            and time.monotonic() - _PACKS_CHECKED_AT < PACK_INVENTORY_TTL
+        )
 
+    with _PACKS_CACHE_LOCK:
+        if fresh():
+            return _PACKS_CACHE_VALUE
+    with _PACKS_SCAN_LOCK:
+        return _scan_controller_packs_locked(fresh)
+
+
+def _scan_controller_packs_locked(fresh) -> list[dict]:
+    """Chamada só com _PACKS_SCAN_LOCK: dupla checagem e, se ainda vencido, uma varredura."""
+    global _PACKS_CACHE_SIGNATURE, _PACKS_CACHE_VALUE, _PACKS_CHECKED_AT, _PACKS_INDEX
+
+    with _PACKS_CACHE_LOCK:
+        if fresh():  # outra thread varreu enquanto esperávamos
+            return _PACKS_CACHE_VALUE
+    now = time.monotonic()
     inventory = _controller_pack_inventory()
+    pack_cache_stats["inventoryScans"] += 1
     signature = tuple(
         (lifecycle, path.as_posix(), mtime_ns, size)
         for lifecycle, path, mtime_ns, size in inventory
     )
 
-    with _PACKS_CACHE_LOCK:
-        if _PACKS_CACHE_VALUE is not None and signature == _PACKS_CACHE_SIGNATURE:
+    if _PACKS_CACHE_VALUE is not None and signature == _PACKS_CACHE_SIGNATURE:
+        with _PACKS_CACHE_LOCK:
+            _PACKS_CHECKED_AT = now
             return _PACKS_CACHE_VALUE
 
-        result = [_read_manifest(path, lifecycle) for lifecycle, path, _mtime, _size in inventory]
+    # Leitura dos manifestos fora do lock do cache: consultas com cache válido não esperam.
+    result = [_read_manifest(path, lifecycle) for lifecycle, path, _mtime, _size in inventory]
+    index: dict[str, dict] = {}
+    for pack in result:
+        for name in (pack.get("model"), *(pack.get("aliases") or [])):
+            key = _norm(name)
+            if key and key not in index:  # 1º na ordem do inventário vence, como antes
+                index[key] = pack
+    with _PACKS_CACHE_LOCK:
         _PACKS_CACHE_SIGNATURE = signature
         _PACKS_CACHE_VALUE = result
+        _PACKS_INDEX = index
+        _PACKS_CHECKED_AT = now
+        pack_cache_stats["rebuilds"] += 1
         return result
 
 
@@ -339,6 +397,99 @@ def _firmware_state(pack: dict | None) -> dict:
         "testedFirmware": tested,
         "firmwareMatrixComplete": bool(tested),
     }
+
+
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21, H05) — PONTO ÚNICO da regra de homologação de comando.
+# Usado pela API (control.command_contract) e pela bridge (socket de controle).
+#
+# Operação normal: só "field_validated" libera a escrita.
+# "authorized_first_field_validation_pending" (BaseBox, InteliLite 4 AMF 25, InteliCompact NT)
+# só libera dentro de um MODO DE VALIDAÇÃO EM CAMPO explícito: por gerador, com expiração,
+# ligado por configuração e desligado por padrão (revisão Q01 FAB-0092-REVISAO-LOCAL-01, ordem do
+# diretor sec. 13: não liberar modelo não homologado). Cada uso é auditado pelo chamador.
+#   RC_FIELD_VALIDATION_WINDOWS="<generator_id>@<expiração ISO-8601 UTC>[,...]"
+#   ex.: gen-abc123@2026-12-11T18:00:00Z
+# Entrada sem expiração, ilegível, vencida ou com expiração além de
+# FIELD_VALIDATION_WINDOW_MAX_SECONDS no futuro é ignorada (fail-closed).
+# Qualquer outro fieldState ("pending", "lab_path_prepared_...", ausente) bloqueia sempre.
+COMMAND_FIELD_STATE_VALIDATED = "field_validated"
+COMMAND_FIELD_STATE_FIRST_VALIDATION = "authorized_first_field_validation_pending"
+FIELD_VALIDATION_WINDOWS_ENV = "RC_FIELD_VALIDATION_WINDOWS"
+FIELD_VALIDATION_WINDOW_MAX_SECONDS = 72 * 3600
+
+
+def field_validation_windows(raw: str | None = None, now: float | None = None) -> dict[str, float]:
+    """Janelas válidas {generator_id: expiração epoch}. Sem configuração: vazio (desligado)."""
+    raw = os.environ.get(FIELD_VALIDATION_WINDOWS_ENV, "") if raw is None else raw
+    now = time.time() if now is None else now
+    windows: dict[str, float] = {}
+    for item in str(raw or "").split(","):
+        generator_id, sep, expiry = item.strip().partition("@")
+        generator_id = generator_id.strip()
+        if not generator_id or not sep:
+            continue
+        try:
+            parsed = datetime.fromisoformat(expiry.strip().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            continue
+        expires_at = parsed.timestamp()
+        if now < expires_at <= now + FIELD_VALIDATION_WINDOW_MAX_SECONDS:
+            windows[generator_id] = expires_at
+    return windows
+
+
+def command_homologation_decision(
+    pack: dict | None,
+    action: object,
+    generator_id: object = None,
+    *,
+    windows: dict[str, float] | None = None,
+) -> dict:
+    """Decisão da regra: {"allowed", "reason", "mode": "normal"|"field_validation", "expiresAt"}.
+
+    Exige no próprio pack ``capabilities[ação] is True`` e contrato em ``commands[ação]``; o
+    fieldState decide o modo. Gate de ambiente e allowlist nunca substituem a regra.
+    """
+    action = str(action or "").strip().lower()
+    label = action.upper() or "-"
+
+    def blocked(reason: str) -> dict:
+        return {"allowed": False, "reason": reason, "mode": None, "expiresAt": None}
+
+    if not pack:
+        return blocked("Controller Pack não encontrado")
+    if dict(pack.get("capabilities") or {}).get(action) is not True:
+        return blocked(f"capability de comando {label} desligada no Controller Pack")
+    commands = pack.get("commands") or {}
+    if not isinstance(commands, dict) or not isinstance(commands.get(action), dict):
+        return blocked(f"Controller Pack sem contrato de comando {label} (commands vazio)")
+    candidate = dict((pack.get("homologationCandidates") or {}).get(action) or {})
+    field_state = str(candidate.get("fieldState") or "").strip()
+    if field_state == COMMAND_FIELD_STATE_VALIDATED:
+        return {"allowed": True, "reason": None, "mode": "normal", "expiresAt": None}
+    if field_state == COMMAND_FIELD_STATE_FIRST_VALIDATION:
+        windows = field_validation_windows() if windows is None else windows
+        expires_at = windows.get(str(generator_id or ""))
+        if expires_at:
+            return {"allowed": True, "reason": None, "mode": "field_validation", "expiresAt": expires_at}
+        return blocked(
+            f"{label} sem validação em campo concluída (fieldState={field_state}); só liberado em "
+            f"modo de validação em campo configurado para este gerador ({FIELD_VALIDATION_WINDOWS_ENV})"
+        )
+    return blocked(
+        f"validação em campo de {label} não registrada no Controller Pack "
+        f"(fieldState={field_state or 'ausente'})"
+    )
+
+
+def command_homologation_block(
+    pack: dict | None, action: object, generator_id: object = None
+) -> str | None:
+    """Motivo do bloqueio de ``action`` pela regra única, ou None se a escrita é permitida."""
+    decision = command_homologation_decision(pack, action, generator_id)
+    return None if decision["allowed"] else decision["reason"]
 
 
 def command_firmware_approval(pack: dict | None, firmware: object) -> tuple[bool, str]:
@@ -535,11 +686,11 @@ def pack_for_model(model: str) -> dict | None:
     wanted = _norm(model)
     if not wanted:
         return None
-    for pack in list_controller_packs():
-        names = [pack.get("model"), *(pack.get("aliases") or [])]
-        if any(_norm(name) == wanted for name in names):
-            return pack
-    return None
+    pack_cache_stats["lookups"] += 1
+    list_controller_packs()  # revalida o inventário (no máximo 1x por PACK_INVENTORY_TTL)
+    with _PACKS_CACHE_LOCK:
+        index = _PACKS_INDEX or {}
+    return index.get(wanted)
 
 
 def catalog_for_model(model: str) -> dict | None:

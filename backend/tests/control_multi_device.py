@@ -14,7 +14,14 @@ os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "test.db")
 os.environ["RC_RAPID_BINDINGS"] = str(Path(tmp.name) / "bindings.json")
 
 from app import bridge, bridge_runtime, control, db, domain_store, rapid  # noqa: E402
-from app.controller_library import command_firmware_approval  # noqa: E402
+from app.controller_library import command_firmware_approval, pack_for_model  # noqa: E402
+
+
+def IG200_WRITE_SCOPE(action):
+    # RCG-07 FAB-0089 (Q01 rev.05): executores só escrevem dentro de uma intenção autorizada.
+    return bridge.command_authorization_scope(
+        pack_for_model("InteliGen 200"), action, {"id": "gen-ig200-fixture"}
+    )
 
 
 db.init_db()
@@ -153,16 +160,27 @@ async def validate_payload():
         result = await control.send_homologated_command(generator, "start")
 
     assert result["accepted"] is True
-    assert result["state"] == "failed" and result["ok"] is False
+    # RCG-07 B3: aceito pela bridge sem feedback depois do envio nunca é "failed": fica
+    # in_progress (não repita; confira o estado do gerador), commandState expired.
+    assert result["state"] == "in_progress" and result["ok"] is False, result
+    assert result["commandState"] == "expired", result
     payload = json.loads(writer.payload.decode("utf-8").strip())
     assert payload["device"] == 204
     assert payload["action"] == "start"
     assert payload["confirm"] == "REMOTE_CONTROL_CONFIRMED"
-    for accepted, confirmed, state in ((True, True, "confirmed"), (True, False, "failed"), (False, False, "rejected")):
-        with patch.object(control, "command_firmware_approval", return_value=(True, "teste")), patch.object(control, "_send_socket_command", AsyncMock(return_value={"ok": True, "accepted": accepted, "feedback_confirmed": confirmed})):
+    # B3: "rejected" só com recusa explícita da bridge; aceite=False sem estado depois do
+    # envio é indeterminado (a bridge antiga usa o mesmo formato para recusa e falha pós-escrita).
+    cases = (
+        ({"ok": True, "accepted": True, "feedback_confirmed": True}, "confirmed", "confirmed"),
+        ({"ok": True, "accepted": True, "feedback_confirmed": False}, "in_progress", "expired"),
+        ({"ok": True, "accepted": False, "feedback_confirmed": False}, "in_progress", "indeterminate"),
+        ({"ok": False, "accepted": False, "state": "rejected", "written": False}, "rejected", "rejected"),
+    )
+    for reply, state, command_state in cases:
+        with patch.object(control, "command_firmware_approval", return_value=(True, "teste")), patch.object(control, "_send_socket_command", AsyncMock(return_value=reply)):
             result = await control.send_homologated_command(generator, "start")
-        assert result["state"] == state
-        assert result["ok"] is (accepted and confirmed)
+        assert result["state"] == state and result["commandState"] == command_state, (reply, result)
+        assert result["ok"] is (command_state == "confirmed")
 
 
 async def validate_unit_backoff():
@@ -371,7 +389,8 @@ async def validate_ig200_physical_feedback():
         with patch.object(bridge, "parse_registers", side_effect=[[before], [0, expected]]), \
              patch.object(bridge, "ensure_write_ok"), \
              patch.object(bridge.asyncio, "sleep", sleep), \
-             patch.object(bridge.asyncio, "get_running_loop", return_value=SimpleNamespace(time=lambda: clock[0])):
+             patch.object(bridge.asyncio, "get_running_loop", return_value=SimpleNamespace(time=lambda: clock[0])), \
+             IG200_WRITE_SCOPE(action):
             result = await bridge.BridgePort.ig200_command(port, 1, action)
         assert result["accepted"] is True
         assert result["ok"] is confirmed, (action, result)
@@ -380,7 +399,8 @@ async def validate_ig200_physical_feedback():
 
     port = SimpleNamespace(remote_lock=asyncio.Lock(), request_locked=AsyncMock(return_value=b"mock"))
     with patch.object(bridge, "parse_registers", side_effect=[[0], [0, 2]]), \
-         patch.object(bridge, "ensure_write_ok"), patch.object(bridge.asyncio, "sleep", AsyncMock()):
+         patch.object(bridge, "ensure_write_ok"), patch.object(bridge.asyncio, "sleep", AsyncMock()), \
+         IG200_WRITE_SCOPE("start"):
         result = await bridge.BridgePort.ig200_command(port, 1, "start")
     assert result["ok"] is False and result["accepted"] is False
     assert result["feedback_confirmed"] is False
