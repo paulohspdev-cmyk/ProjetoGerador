@@ -34,6 +34,29 @@ _collector_inflight = False
 # líder consulta; quem chega durante a consulta recebe o último resultado conhecido.
 _reader_inflight = threading.Event()
 _reader_launches = 0
+
+
+def _env_seconds(name: str, default: float, minimum: float, maximum: float) -> float:
+    """Prazo/intervalo em segundos vindo do ambiente, sempre finito e dentro de [minimum, maximum].
+
+    FAB-0106 (Q01 rev 53): ``float("inf")`` era aceito e ``Thread.join``/``Event.wait`` lançam
+    OverflowError com prazos acima de ~9,2e9 s; valor não numérico derrubava o import da API.
+    Valor inválido ou não finito volta ao padrão, com alerta.
+    """
+    raw = os.environ.get(name)
+    value = float(default)
+    if raw is not None and raw.strip():
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = math.nan
+        if math.isfinite(parsed):
+            value = parsed
+        else:
+            print(f"[rapid] ALERTA: {name}={raw!r} inválido; usando {default:g}s", flush=True)
+    return min(float(maximum), max(float(minimum), value))
+
+
 # Idade máxima de uma amostra do reader para ainda valer como leitura atual. O carimbo é o
 # instante real da amostra (fim do reader), nunca o instante em que o cache foi servido.
 RAPID_SAMPLE_MAX_AGE = max(1.0, float(os.environ.get("RC_RAPID_SAMPLE_MAX_AGE_SECONDS", "15")))
@@ -465,7 +488,7 @@ SNAPSHOT_RELOAD_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_R
 _snapshot_pending: dict[str, tuple] = {}
 # FAB-0099: intervalo mínimo por gerador quando difere do geral (IB-COM: a validade do snapshot
 # no worker é RC_IBCOM_WEB_STALE_SECONDS, 20 s; o intervalo geral de 30 s o deixaria stale).
-IBCOM_SNAPSHOT_MIN_SECONDS = max(1.0, float(os.environ.get("RC_IBCOM_SNAPSHOT_MIN_SECONDS", "5")))
+IBCOM_SNAPSHOT_MIN_SECONDS = _env_seconds("RC_IBCOM_SNAPSHOT_MIN_SECONDS", 5.0, 1.0, 3600.0)
 _snapshot_min_seconds: dict[str, float] = {}
 _snapshot_last_write: dict[str, float] = {}
 _snapshot_cv = threading.Condition()
@@ -1676,7 +1699,7 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
 # a bomba compõe só os geradores IB-COM pelo MESMO caminho do overlay (mesma validação e
 # carimbo), sem reader .NET, e persiste a leitura direta (persist=True). Não abre sessão
 # nova: usa o cache do coletor (ibcom_web.telemetry). Num processo em modo snapshot não faz nada.
-IBCOM_PUMP_SECONDS = max(2.0, float(os.environ.get("RC_IBCOM_SNAPSHOT_PUMP_SECONDS", "10")))
+IBCOM_PUMP_SECONDS = _env_seconds("RC_IBCOM_SNAPSHOT_PUMP_SECONDS", 10.0, 2.0, 3600.0)
 _ibcom_pump: dict = {"thread": None, "stop": threading.Event(), "ticks": 0, "errors": 0, "failing": False}
 _ibcom_pump_lock = threading.Lock()
 
@@ -1695,7 +1718,10 @@ def ibcom_snapshot_pump_tick(generator_provider) -> int:
     return len(generators)
 
 
-IBCOM_PUMP_STOP_SECONDS = max(0.1, float(os.environ.get("RC_IBCOM_SNAPSHOT_PUMP_STOP_SECONDS", "5")))
+IBCOM_PUMP_STOP_MAX_SECONDS = 60.0
+IBCOM_PUMP_STOP_SECONDS = _env_seconds(
+    "RC_IBCOM_SNAPSHOT_PUMP_STOP_SECONDS", 5.0, 0.1, IBCOM_PUMP_STOP_MAX_SECONDS
+)
 
 
 def _pump_thread_alive() -> bool:
@@ -1751,7 +1777,12 @@ def stop_ibcom_snapshot_pump(timeout: float | None = None) -> bool:
     (ex.: presa na coleta ou numa leitura do banco), devolve False, registra o alerta e mantém a
     referência à thread: stats segue o estado real (running=True, stopping=True) até ela sair.
     """
-    limit = IBCOM_PUMP_STOP_SECONDS if timeout is None else max(0.0, float(timeout))
+    limit = IBCOM_PUMP_STOP_SECONDS
+    if timeout is not None:
+        requested = float(timeout)
+        # Prazo explícito infinito/NaN viraria OverflowError no join (rev 53): limita ao teto.
+        limit = min(IBCOM_PUMP_STOP_MAX_SECONDS, max(0.0, requested)) if math.isfinite(requested) \
+            else IBCOM_PUMP_STOP_MAX_SECONDS
     with _ibcom_pump_lock:
         thread = _ibcom_pump["thread"]
         _ibcom_pump["stop"].set()
