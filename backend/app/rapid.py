@@ -446,6 +446,8 @@ def _sample_at(binding, channel_data):
 #   usuário). A API e os demais processos só atualizam o last-known em memória e leem o banco.
 #   RC_TELEMETRY_SNAPSHOT_PRODUCER=1/0 força o papel; sem a variável, produtor = processo
 #   iniciado como ``python -m app.worker``;
+# - FAB-0099: exceção por FONTE: o IB-COM é coletado só no processo do coletor (API) e é
+#   persistido ali; o worker em RC_IBCOM_WEB_MODE=snapshot só lê e não regrava o eco;
 # - cada ciclo do gravador grava TODOS os snapshots vencidos numa única transação;
 # - cada métrica carrega o próprio carimbo (metric_at): last-known herdado não rejuvenesce;
 # - o overlay pré-carrega todos os snapshots do banco numa consulta (no máximo a cada
@@ -453,6 +455,10 @@ def _sample_at(binding, channel_data):
 SNAPSHOT_MIN_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_MIN_SECONDS", "30")))
 SNAPSHOT_RELOAD_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_RELOAD_SECONDS", "5")))
 _snapshot_pending: dict[str, tuple] = {}
+# FAB-0099: intervalo mínimo por gerador quando difere do geral (IB-COM: a validade do snapshot
+# no worker é RC_IBCOM_WEB_STALE_SECONDS, 20 s; o intervalo geral de 30 s o deixaria stale).
+IBCOM_SNAPSHOT_MIN_SECONDS = max(1.0, float(os.environ.get("RC_IBCOM_SNAPSHOT_MIN_SECONDS", "5")))
+_snapshot_min_seconds: dict[str, float] = {}
 _snapshot_last_write: dict[str, float] = {}
 _snapshot_cv = threading.Condition()
 _snapshot_thread = None
@@ -558,8 +564,14 @@ def latest_telemetry_snapshot(generator_id):
     return _copy_snapshot(max(candidates, key=lambda item: int(item.get("updated_at") or 0)))
 
 
-def queue_telemetry_snapshot(generator_id, values, defined=None, metric_at=None, **kwargs) -> None:
-    """Não bloqueia: registra o snapshot mais recente do gerador; só o produtor persiste."""
+def queue_telemetry_snapshot(
+    generator_id, values, defined=None, metric_at=None, *, persist=None, min_seconds=None, **kwargs
+) -> None:
+    """Não bloqueia: registra o snapshot mais recente do gerador; só o produtor persiste.
+
+    ``persist``: None = papel do processo (snapshot_producer); True = este processo é a fonte
+    da leitura (IB-COM coletado aqui); False = só memória (eco de um snapshot já gravado).
+    ``min_seconds``: intervalo mínimo de gravação deste gerador (padrão SNAPSHOT_MIN_SECONDS)."""
     global _snapshot_thread
     safe_values = {
         str(key): value
@@ -570,7 +582,7 @@ def queue_telemetry_snapshot(generator_id, values, defined=None, metric_at=None,
         return  # db.save_telemetry_snapshot também ignora snapshot sem valor numérico
     updated_at = int(kwargs.get("updated_at") or time.time())
     stamps = _normalized_metric_at(safe_values, metric_at, updated_at)
-    producer = snapshot_producer()
+    producer = snapshot_producer() if persist is None else bool(persist)
     with _snapshot_cv:
         _snapshot_latest[str(generator_id)] = {
             "values": safe_values,
@@ -582,6 +594,10 @@ def queue_telemetry_snapshot(generator_id, values, defined=None, metric_at=None,
         if not producer:
             _snapshot_stats["memoryOnly"] += 1
             return
+        if min_seconds is None:
+            _snapshot_min_seconds.pop(str(generator_id), None)
+        else:
+            _snapshot_min_seconds[str(generator_id)] = max(1.0, float(min_seconds))
         _snapshot_pending[str(generator_id)] = (
             dict(values or {}),
             list(defined or []),
@@ -603,11 +619,13 @@ def _snapshot_writer() -> None:
             now = time.monotonic()
             due = {
                 gid: item for gid, item in _snapshot_pending.items()
-                if now - _snapshot_last_write.get(gid, -1e9) >= SNAPSHOT_MIN_SECONDS
+                if now - _snapshot_last_write.get(gid, -1e9)
+                >= _snapshot_min_seconds.get(gid, SNAPSHOT_MIN_SECONDS)
             }
             if not due:
                 wait = min(
-                    SNAPSHOT_MIN_SECONDS - (now - _snapshot_last_write.get(gid, -1e9))
+                    _snapshot_min_seconds.get(gid, SNAPSHOT_MIN_SECONDS)
+                    - (now - _snapshot_last_write.get(gid, -1e9))
                     for gid in _snapshot_pending
                 )
                 _snapshot_cv.wait(timeout=max(0.05, wait))
@@ -1197,16 +1215,16 @@ def _frontend_generator(
     }
 
 
-def _overlay_generators(generators):
+def _overlay_generators(generators, *, ibcom_only=False):
     previous_scope = getattr(_overlay_scope, "packs", None)
     _overlay_scope.packs = {} if previous_scope is None else previous_scope
     try:
-        return _overlay_generators_body(generators)
+        return _overlay_generators_body(generators, ibcom_only=ibcom_only)
     finally:
         _overlay_scope.packs = previous_scope
 
 
-def _overlay_generators_body(generators):
+def _overlay_generators_body(generators, *, ibcom_only=False):
     bindings = load_bindings()
     bridge_status = _load_bridge_status()
     port_index = _bridge_port_index(bridge_status)
@@ -1226,7 +1244,12 @@ def _overlay_generators_body(generators):
             if "cnl" in cfg:
                 all_channels.append(int(cfg["cnl"]))
 
-    channel_data, read_error = read_channels(all_channels)
+    if ibcom_only:
+        # Bomba IB-COM (FAB-0099): não dispara o reader .NET do parque; sem leitura IB-COM o
+        # gerador cai no caminho Rapid sem valores e nada é gravado.
+        channel_data, read_error = {}, ""
+    else:
+        channel_data, read_error = read_channels(all_channels)
     if read_error == READER_BUSY_ERROR:
         read_error = ""  # sem amostra ainda: tratado por gerador como "pendente", não erro
     collection_error = _collector_error()
@@ -1338,7 +1361,13 @@ def _overlay_generators_body(generators):
             continue
 
         ibcom_mode = os.environ.get("RC_IBCOM_WEB_MODE", "direct").strip().lower() or "direct"
-        if ibcom_mode == "snapshot" and ibcom_web.supports(generator):
+        # FAB-0099: o produtor de snapshot é por FONTE. O IB-COM é coletado só no processo que
+        # roda o coletor (API, ibcom_web.start_background); o worker com
+        # RC_IBCOM_WEB_MODE=snapshot (drop-in 70-ibcom-snapshot.conf) apenas lê o que a API
+        # gravou. Leitura IB-COM direta -> persiste aqui; eco do snapshot -> só memória (não
+        # sobrescreve com dado mais velho a linha que a API acabou de gravar).
+        ibcom_echo = ibcom_mode == "snapshot" and ibcom_web.supports(generator)
+        if ibcom_echo:
             web_data = None
             web_error = ""
             web_metric_at = {}
@@ -1405,6 +1434,8 @@ def _overlay_generators_body(generators):
                 defined,
                 metric_at={key: web_metric_at.get(key, web_at) for key in values},
                 updated_at=web_at,
+                persist=not ibcom_echo,
+                min_seconds=None if ibcom_echo else IBCOM_SNAPSHOT_MIN_SECONDS,
             )
             detail_parts = []
             if web_error:
@@ -1629,6 +1660,115 @@ def _overlay_generators_body(generators):
         for row in result:
             row["health"]["rapidMutation"] = mutation_note
     return result
+
+
+# FAB-0099: bomba de snapshot IB-COM no processo do coletor (API), independente de GET.
+# Alarme/evento/histórico do worker (RC_IBCOM_WEB_MODE=snapshot) precisam do snapshot IB-COM
+# gravado mesmo sem nenhum painel aberto. A cada RC_IBCOM_SNAPSHOT_PUMP_SECONDS (padrão 10 s)
+# a bomba compõe só os geradores IB-COM pelo MESMO caminho do overlay (mesma validação e
+# carimbo), sem reader .NET, e persiste a leitura direta (persist=True). Não abre sessão
+# nova: usa o cache do coletor (ibcom_web.telemetry). Num processo em modo snapshot não faz nada.
+IBCOM_PUMP_SECONDS = max(2.0, float(os.environ.get("RC_IBCOM_SNAPSHOT_PUMP_SECONDS", "10")))
+_ibcom_pump: dict = {"thread": None, "stop": threading.Event(), "ticks": 0, "errors": 0, "failing": False}
+_ibcom_pump_lock = threading.Lock()
+
+
+def ibcom_snapshot_pump_tick(generator_provider) -> int:
+    """Uma passada da bomba: devolve quantos geradores IB-COM foram compostos."""
+    mode = os.environ.get("RC_IBCOM_WEB_MODE", "direct").strip().lower() or "direct"
+    if mode == "snapshot":
+        return 0  # este processo não é o coletor: só lê o snapshot
+    generators = [
+        g for g in generator_provider()
+        if g.get("enabled") and ibcom_web.supports(g)
+    ]
+    if generators:
+        _overlay_generators(generators, ibcom_only=True)
+    return len(generators)
+
+
+IBCOM_PUMP_STOP_SECONDS = max(0.1, float(os.environ.get("RC_IBCOM_SNAPSHOT_PUMP_STOP_SECONDS", "5")))
+
+
+def _pump_thread_alive() -> bool:
+    thread = _ibcom_pump["thread"]
+    return bool(thread is not None and thread.is_alive())
+
+
+def start_ibcom_snapshot_pump(generator_provider) -> bool:
+    """Inicia a bomba (idempotente). Chamada pela API junto com ibcom_web.start_background.
+
+    Devolve True se a bomba está rodando ao final. Se uma bomba anterior ainda está encerrando
+    (presa numa passada), espera até IBCOM_PUMP_STOP_SECONDS; se não terminar, NÃO inicia uma
+    segunda (duas bombas no mesmo processo) e registra o alerta.
+    """
+    with _ibcom_pump_lock:
+        thread = _ibcom_pump["thread"]
+        if thread is not None and thread.is_alive():
+            if not _ibcom_pump["stop"].is_set():
+                return True
+            thread.join(IBCOM_PUMP_STOP_SECONDS)
+            if thread.is_alive():
+                print("[rapid] ALERTA: bomba IB-COM anterior ainda não terminou; nova bomba não iniciada",
+                      flush=True)
+                return False
+        stop = threading.Event()
+        _ibcom_pump["stop"] = stop
+
+        def run() -> None:
+            while not stop.is_set():
+                try:
+                    ibcom_snapshot_pump_tick(generator_provider)
+                    _ibcom_pump["ticks"] += 1
+                    if _ibcom_pump["failing"]:
+                        print("[rapid] bomba IB-COM recuperada", flush=True)
+                    _ibcom_pump["failing"] = False
+                except Exception as exc:  # noqa: BLE001 - a bomba nunca morre
+                    _ibcom_pump["errors"] += 1
+                    if not _ibcom_pump["failing"]:  # loga só a transição
+                        print(f"[rapid] bomba IB-COM falhou: {type(exc).__name__}: {exc}", flush=True)
+                    _ibcom_pump["failing"] = True
+                stop.wait(IBCOM_PUMP_SECONDS)
+
+        thread = threading.Thread(target=run, name="rc-ibcom-snapshot-pump", daemon=True)
+        _ibcom_pump["thread"] = thread
+        thread.start()
+        return True
+
+
+def stop_ibcom_snapshot_pump(timeout: float | None = None) -> bool:
+    """Pede o fim da bomba e ESPERA a thread terminar, com prazo.
+
+    Devolve True se terminou (ou não havia bomba). Se a passada em curso não terminar no prazo
+    (ex.: presa na coleta ou numa leitura do banco), devolve False, registra o alerta e mantém a
+    referência à thread: stats segue o estado real (running=True, stopping=True) até ela sair.
+    """
+    limit = IBCOM_PUMP_STOP_SECONDS if timeout is None else max(0.0, float(timeout))
+    with _ibcom_pump_lock:
+        thread = _ibcom_pump["thread"]
+        _ibcom_pump["stop"].set()
+    if thread is None:
+        return True
+    thread.join(limit)
+    if thread.is_alive():
+        print(f"[rapid] ALERTA: bomba IB-COM não terminou em {limit:.1f}s (passada em curso); "
+              "segue encerrando", flush=True)
+        return False
+    with _ibcom_pump_lock:
+        if _ibcom_pump["thread"] is thread:
+            _ibcom_pump["thread"] = None
+    return True
+
+
+def ibcom_snapshot_pump_stats() -> dict:
+    alive = _pump_thread_alive()
+    return {
+        "running": alive,  # estado real da thread, não o pedido de parada
+        "stopping": alive and _ibcom_pump["stop"].is_set(),
+        "ticks": _ibcom_pump["ticks"],
+        "errors": _ibcom_pump["errors"],
+        "intervalSeconds": IBCOM_PUMP_SECONDS,
+    }
 
 
 def overlay_generators(generators):

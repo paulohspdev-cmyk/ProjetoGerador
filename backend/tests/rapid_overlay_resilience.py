@@ -264,4 +264,13 @@ assert _scale.returncode == 0, _scale.stdout
 print("\n".join(line for line in _scale.stdout.splitlines() if "mediana" in line))
 print("Overlay em escala e snapshot com carimbo por métrica (FAB-0097 R2): OK")
 
+# FAB-0099: IB-COM persistido pela API (coletor) e lido pelo worker em modo snapshot.
+_ibcom = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "ibcom_snapshot_producer.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _ibcom.returncode == 0, _ibcom.stdout
+print("Produtor de snapshot inclui IB-COM (FAB-0099): OK")
+
 print("RC Geradores overlay Rapid resiliente: OK")
