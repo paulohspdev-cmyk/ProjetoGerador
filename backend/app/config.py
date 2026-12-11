@@ -22,6 +22,11 @@ AUTH_SESSION_TTL = int(os.environ.get("RC_AUTH_SESSION_TTL", "43200"))
 AUTH_COOKIE_SECURE = os.environ.get("RC_AUTH_COOKIE_SECURE", "0").strip() == "1"
 LOGIN_MAX_FAILURES = int(os.environ.get("RC_LOGIN_MAX_FAILURES", "5"))
 LOGIN_LOCK_SECONDS = int(os.environ.get("RC_LOGIN_LOCK_SECONDS", "900"))
+# FAB-0109 M8: limites por conta (qualquer IP) e por IP (qualquer conta) na mesma janela.
+LOGIN_ACCOUNT_MAX_FAILURES = int(
+    os.environ.get("RC_LOGIN_ACCOUNT_MAX_FAILURES", str(2 * LOGIN_MAX_FAILURES))
+)
+LOGIN_IP_MAX_FAILURES = int(os.environ.get("RC_LOGIN_IP_MAX_FAILURES", str(4 * LOGIN_MAX_FAILURES)))
 PASSWORD_RESET_TTL = int(os.environ.get("RC_PASSWORD_RESET_TTL", "1800"))
 PUBLIC_BASE_URL = os.environ.get("RC_PUBLIC_BASE_URL", "").rstrip("/")
 TOTP_KEY_FILE = Path(os.environ.get("RC_TOTP_KEY_FILE", DATA_DIR / ".secrets" / "totp-fernet.key"))
