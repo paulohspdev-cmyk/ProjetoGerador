@@ -61,6 +61,8 @@ subprocess.run = fake_run
 import time as _t
 import service_guard; service_guard.time.sleep = lambda s: None
 import deprovision_generator as dg, rapid_dat
+import provision_generator as pg
+pg.STATE = root / "state"  # backup do BaseDAT: nunca /var/lib real (runner do CI não é root)
 from app import db
 INT, BOOL, STR = rapid_dat.TYPE_INTEGER, rapid_dat.TYPE_BOOLEAN, rapid_dat.TYPE_STRING
 def field_def(name, t, nul):
