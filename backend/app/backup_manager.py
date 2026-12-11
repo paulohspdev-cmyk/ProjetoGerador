@@ -115,6 +115,15 @@ def _validate_binding_file(path: Path) -> None:
         raise ValueError(f"Bindings Rapid inválidos no backup: {exc}") from exc
 
 
+# FAB-0109 (FAB-0096 I8): configuração dos demais serviços do Rapid (arquivos/retenção/módulos do
+# Server, Web e Agent). Antes só BaseDAT, Config e ScadaComm/Config entravam no backup.
+RAPID_SERVICE_CONFIG_DIRS = (
+    ("ScadaServer/Config", "rapid-scada/ScadaServerConfig"),
+    ("ScadaWeb/config", "rapid-scada/ScadaWebConfig"),
+    ("ScadaAgent/Config", "rapid-scada/ScadaAgentConfig"),
+)
+
+
 def _add_if_exists(tar: tarfile.TarFile, path: Path, arcname: str):
     if path.exists():
         tar.add(path, arcname=arcname, recursive=True)
@@ -462,6 +471,8 @@ def create_full_backup(actor: str = "system", retention: int | None = None) -> d
                 _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / "BaseDAT", "rapid-scada/BaseDAT")
                 _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / "Config", "rapid-scada/Config")
                 _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / "ScadaComm/Config", "rapid-scada/ScadaCommConfig")
+                for relative, arcname in RAPID_SERVICE_CONFIG_DIRS:
+                    _add_if_exists(tar, Path(RAPID_SCADA_ROOT) / relative, arcname)
                 if Path(RAPID_ARCHIVE_DIR).exists():
                     _add_if_exists(tar, Path(RAPID_ARCHIVE_DIR), "rapid-scada/Archive")
                     rapid_archive_included = True
@@ -898,6 +909,10 @@ def restore_archive(archive_path: str | Path, restore_rapid: bool = True) -> dic
                     (root / "rapid-scada/BaseDAT", Path(RAPID_SCADA_ROOT) / "BaseDAT"),
                     (root / "rapid-scada/Config", Path(RAPID_SCADA_ROOT) / "Config"),
                     (root / "rapid-scada/ScadaCommConfig", Path(RAPID_SCADA_ROOT) / "ScadaComm/Config"),
+                    *(
+                        (root / arcname, Path(RAPID_SCADA_ROOT) / relative)
+                        for relative, arcname in RAPID_SERVICE_CONFIG_DIRS
+                    ),
                     (root / "rapid-scada/Archive", Path(RAPID_ARCHIVE_DIR)),
                 ]
                 for src, dst in pairs:
