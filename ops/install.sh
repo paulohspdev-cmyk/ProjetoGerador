@@ -157,13 +157,18 @@ if [[ -n "$ADMIN_PASSWORD_FILE" ]]; then
   }
 fi
 
-# FAB-0106 A6 (Q01 rev 55/56): numa VM já instalada este script fazia git pull da main, recriava o
-# venv, migrava e apagava o leitor Rapid com os serviços ativos e SEM backup nem rollback. Agora:
+# FAB-0106 A6 (Q01 rev 55/56/57): numa VM já instalada este script fazia git pull da main,
+# recriava o venv, migrava e apagava o leitor Rapid com os serviços ativos e SEM backup nem
+# rollback. Agora:
 # - exige --reapply; código novo só pelo deploy_release.sh (transacional);
 # - marcador de instalação sem checkout .git = estado inconsistente: recusa (nunca apaga/clona);
 # - --reapply PARA os serviços RC (parada confirmada), faz backup completo (código, banco, env,
 #   venv/leitor/frontend, units/drop-ins, rede, web e configuração Rapid) e restaura TUDO se
-#   qualquer passo falhar ou o script receber INT/TERM/HUP.
+#   qualquer passo falhar ou o script receber INT/TERM/HUP;
+# - o estado é armado ANTES de parar qualquer serviço (rev 57): um sinal na janela entre a
+#   parada e a troca do runtime religa o que estava ativo; depois dela, rollback integral;
+# - cada passo do rollback é conferido; rollback incompleto sai com código 70 e nunca anuncia
+#   sucesso (rev 57).
 RC_SERVICES=(rc-geradores-provision rc-geradores-worker rc-geradores-bridge rc-geradores-api rc-geradores-frontend)
 RAPID_SERVICES=(scadaagent6 scadaserver6 scadacomm6 scadaweb6)
 REAPPLY_MANAGED_PATHS=(
@@ -193,8 +198,11 @@ REAPPLY_MANAGED_PATHS=(
   /opt/scada/ScadaComm/Config
 )
 REAPPLY_RUNTIME_DIRS=(backend/.venv .rapid-reader .output)
-REAPPLY_ACTIVE=0
+# "" = nada feito; quiesced = serviços podem estar parados, nada mais mudou;
+# active = runtime/configuração podem ter mudado (exige rollback integral).
+REAPPLY_STATE=""
 REAPPLY_BACKUP=""
+REAPPLY_ROLLBACK_FAILED_RC=70
 
 existing_installation() {
   [[ -f "$INSTALLED_MARKER" || -d "$BASE/.git" ]]
@@ -216,12 +224,18 @@ stop_units_verified() {
 }
 
 restart_previously_active() {
-  local svc
+  # Religa o que estava ativo antes da reaplicação; falha em qualquer um = retorno != 0.
+  local svc failed=0
   [[ -f "$REAPPLY_BACKUP/active-services.txt" ]] || return 0
-  systemctl daemon-reload 2>/dev/null || true
+  systemctl daemon-reload 2>/dev/null || { echo "ERRO: daemon-reload falhou." >&2; failed=1; }
   while IFS= read -r svc; do
-    [[ -n "$svc" ]] && { systemctl restart "$svc" 2>/dev/null || echo "AVISO: $svc não religou" >&2; }
+    [[ -n "$svc" ]] || continue
+    if ! systemctl restart "$svc" 2>/dev/null; then
+      echo "ERRO: $svc não religou." >&2
+      failed=1
+    fi
   done <"$REAPPLY_BACKUP/active-services.txt"
+  return "$failed"
 }
 
 reapply_prepare() {
@@ -229,14 +243,18 @@ reapply_prepare() {
   local -a existing=()
   REAPPLY_BACKUP="${REAPPLY_BACKUP_ROOT:?}/reapply-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$REAPPLY_BACKUP" && chmod 0700 "$REAPPLY_BACKUP" || return 5
-  : >"$REAPPLY_BACKUP/active-services.txt"
+  # A lista completa do que estava ativo vem ANTES de armar o estado e de parar qualquer coisa.
+  : >"$REAPPLY_BACKUP/active-services.tmp"
   for svc in "${RC_SERVICES[@]}" "${RAPID_SERVICES[@]}"; do
-    systemctl is-active --quiet "$svc" 2>/dev/null && echo "$svc" >>"$REAPPLY_BACKUP/active-services.txt"
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+      echo "$svc" >>"$REAPPLY_BACKUP/active-services.tmp"
+    fi
   done
+  mv "$REAPPLY_BACKUP/active-services.tmp" "$REAPPLY_BACKUP/active-services.txt" || return 5
+  REAPPLY_STATE="quiesced"  # a partir daqui qualquer saída religa os serviços
   # 1) Quiescência: nada grava no banco nem lê o venv/leitor durante a troca.
   if ! stop_units_verified "${RC_SERVICES[@]}"; then
     echo "ERRO: serviços RC não pararam; reaplicação abortada sem alterar nada." >&2
-    restart_previously_active
     return 7
   fi
   # 2) Banco (API de backup do SQLite, já sem escritores), marcador e commit.
@@ -261,22 +279,17 @@ if rows != ["ok"]:
 PY
     then
       echo "ERRO: snapshot do banco falhou; reaplicação abortada sem alterar nada." >&2
-      restart_previously_active
       return 5
     fi
   fi
   if ! git -c safe.directory="$BASE" -C "$BASE" rev-parse HEAD >"$REAPPLY_BACKUP/git-head" 2>/dev/null; then
     echo "ERRO: commit atual ilegível; reaplicação abortada sem alterar nada." >&2
-    restart_previously_active
     return 5
   fi
   # 3) Código (como o deploy: sem .git e sem os diretórios de runtime, salvos à parte).
-  if ! tar --exclude='./.git' --exclude='./node_modules' --exclude='./.output*' \
-      --exclude='./backend/.venv*' --exclude='./.rapid-reader*' \
-      -C "$BASE" -czf "$REAPPLY_BACKUP/source-before.tgz" .; then
-    restart_previously_active
-    return 5
-  fi
+  tar --exclude='./.git' --exclude='./node_modules' --exclude='./.output*' \
+    --exclude='./backend/.venv*' --exclude='./.rapid-reader*' \
+    -C "$BASE" -czf "$REAPPLY_BACKUP/source-before.tgz" . || return 5
   # 4) Configuração de sistema e Rapid (env incluso): só o que existe; o que não existia será
   #    removido no rollback.
   : >"$REAPPLY_BACKUP/managed-existing.txt"
@@ -287,14 +300,11 @@ PY
     fi
   done
   if (( ${#existing[@]} )); then
-    if ! tar -C / -czf "$REAPPLY_BACKUP/managed-before.tgz" "${existing[@]}"; then
-      restart_previously_active
-      return 5
-    fi
+    tar -C / -czf "$REAPPLY_BACKUP/managed-before.tgz" "${existing[@]}" || return 5
   fi
   # 5) Runtime: venv, leitor e frontend saem do lugar (o rollback os devolve intactos).
   : >"$REAPPLY_BACKUP/runtime-moved.txt"
-  REAPPLY_ACTIVE=1  # daqui em diante qualquer falha restaura tudo
+  REAPPLY_STATE="active"  # antes do 1º mv: daqui em diante qualquer saída restaura tudo
   for rel in "${REAPPLY_RUNTIME_DIRS[@]}"; do
     dir="${BASE:?}/${rel:?}"
     if [[ -e "$dir" ]]; then
@@ -306,33 +316,42 @@ PY
 }
 
 reapply_rollback() {
+  # Devolve 0 só se TODOS os passos deram certo; caso contrário lista as falhas e devolve != 0.
   local rel path head db_ok=1
+  local -a failed=()
   trap '' INT TERM HUP  # um segundo sinal não interrompe o rollback
   set +e
-  REAPPLY_ACTIVE=0
+  REAPPLY_STATE=""
   echo; echo "========================================="; echo " FALHA NA REAPLICAÇÃO - ROLLBACK INTEGRAL"; echo "========================================="
-  stop_units_verified "${RC_SERVICES[@]}" || db_ok=0
+  if ! stop_units_verified "${RC_SERVICES[@]}"; then
+    db_ok=0
+    failed+=("serviços RC não pararam")
+  fi
   while IFS= read -r rel; do
     [[ -n "$rel" ]] || continue
-    rm -rf "${BASE:?}/${rel:?}"
-    mv "${BASE:?}/${rel:?}.before-reapply" "${BASE:?}/${rel:?}"
+    if ! rm -rf "${BASE:?}/${rel:?}" || ! mv "${BASE:?}/${rel:?}.before-reapply" "${BASE:?}/${rel:?}"; then
+      failed+=("runtime $rel não restaurado (cópia em ${BASE}/${rel}.before-reapply)")
+    fi
   done <"$REAPPLY_BACKUP/runtime-moved.txt"
   head="$(cat "$REAPPLY_BACKUP/git-head" 2>/dev/null)"
-  if [[ -n "$head" ]]; then
-    git -c safe.directory="$BASE" -C "$BASE" checkout --detach "$head" >/dev/null 2>&1
-    git -c safe.directory="$BASE" -C "$BASE" reset --hard "$head" >/dev/null 2>&1
+  if [[ -z "$head" ]] \
+    || ! git -c safe.directory="$BASE" -C "$BASE" checkout --detach "$head" >/dev/null 2>&1 \
+    || ! git -c safe.directory="$BASE" -C "$BASE" reset --hard "$head" >/dev/null 2>&1; then
+    failed+=("checkout do commit ${head:-desconhecido}")
   fi
-  tar -C "$BASE" -xzf "$REAPPLY_BACKUP/source-before.tgz"
+  if ! tar -C "$BASE" -xzf "$REAPPLY_BACKUP/source-before.tgz"; then
+    failed+=("código (source-before.tgz)")
+  fi
   for path in "${REAPPLY_MANAGED_PATHS[@]}"; do
     [[ "$path" == /?*/?* ]] || continue  # nunca um diretório de topo
-    rm -rf "${path:?}"
+    rm -rf "${path:?}" || failed+=("remoção de $path")
   done
   if [[ -f "$REAPPLY_BACKUP/managed-before.tgz" ]]; then
-    tar -C / -xzf "$REAPPLY_BACKUP/managed-before.tgz"
+    tar -C / -xzf "$REAPPLY_BACKUP/managed-before.tgz" || failed+=("configuração (managed-before.tgz)")
   fi
   if [[ -f "$REAPPLY_BACKUP/product-db-before.sqlite3" ]]; then
     if (( db_ok )); then
-      python3 - "$REAPPLY_BACKUP/product-db-before.sqlite3" "$REAPPLY_DB_FILE" <<'PY'
+      if python3 - "$REAPPLY_BACKUP/product-db-before.sqlite3" "$REAPPLY_DB_FILE" <<'PY'
 import os, shutil, sqlite3, sys
 src, dst = sys.argv[1:3]
 tmp = dst + ".rollback.tmp"
@@ -351,28 +370,59 @@ for suffix in ("-wal", "-shm"):
         pass
 os.replace(tmp, dst)
 PY
-      chown rcgeradores:rcgeradores "$REAPPLY_DB_FILE" 2>/dev/null
-      chmod 0640 "$REAPPLY_DB_FILE" 2>/dev/null
+      then
+        chown rcgeradores:rcgeradores "$REAPPLY_DB_FILE" 2>/dev/null
+        chmod 0640 "$REAPPLY_DB_FILE" 2>/dev/null
+      else
+        failed+=("banco (snapshot em $REAPPLY_BACKUP)")
+      fi
     else
-      echo "ERRO: serviços RC não pararam; banco NÃO restaurado (snapshot em $REAPPLY_BACKUP)." >&2
+      failed+=("banco NÃO restaurado: serviços ativos (snapshot em $REAPPLY_BACKUP)")
     fi
   fi
-  restart_previously_active
+  restart_previously_active || failed+=("religar serviços")
+  if (( ${#failed[@]} )); then
+    echo "ERRO: ROLLBACK INCOMPLETO; intervenção manual necessária. Backup em $REAPPLY_BACKUP." >&2
+    printf '  - falhou: %s\n' "${failed[@]}" >&2
+    return 1
+  fi
   echo "Rollback da reaplicação concluído; backup preservado em $REAPPLY_BACKUP."
 }
 
 reapply_on_exit() {
   local rc=$?
-  if [[ "$REAPPLY_ACTIVE" -eq 1 ]]; then
-    reapply_rollback
-    (( rc == 0 )) && rc=1
-  fi
+  # O sinal pode chegar durante um comando com saída redirecionada (ex.: "systemctl stop ...
+  # 2>/dev/null"); o rollback e seus erros sempre vão para a saída original do script.
+  # (exec fora de grupo/redirecionamento: dentro de "{ ...; } 2>/dev/null" o bash desfaria a troca)
+  if { true >&8 && true >&9; } 2>/dev/null; then exec 1>&8 2>&9; fi
+  case "$REAPPLY_STATE" in
+    active)
+      if reapply_rollback; then
+        (( rc == 0 )) && rc=1
+      else
+        rc=$REAPPLY_ROLLBACK_FAILED_RC
+      fi
+      ;;
+    quiesced)
+      # Saída (erro ou sinal) depois de parar serviços e antes de trocar o runtime: nada mais
+      # mudou; só religa o que estava ativo.
+      trap '' INT TERM HUP
+      REAPPLY_STATE=""
+      echo "Reaplicação interrompida antes de alterar o runtime; religando serviços." >&2
+      if restart_previously_active; then
+        (( rc == 0 )) && rc=1
+      else
+        echo "ERRO: serviços não religaram; intervenção manual necessária." >&2
+        rc=$REAPPLY_ROLLBACK_FAILED_RC
+      fi
+      ;;
+  esac
   exit "$rc"
 }
 
 reapply_finish() {
   local rel
-  REAPPLY_ACTIVE=0
+  REAPPLY_STATE=""
   trap - INT TERM HUP
   while IFS= read -r rel; do
     [[ -n "$rel" ]] && rm -rf "${BASE:?}/${rel:?}.before-reapply"
@@ -381,7 +431,6 @@ reapply_finish() {
 }
 
 guard_existing_installation() {
-  local rc
   existing_installation || return 0
   if [[ "$REAPPLY" -ne 1 ]]; then
     echo "ERRO: RC Geradores já instalado em $BASE." >&2
@@ -394,17 +443,13 @@ guard_existing_installation() {
     echo "  Estado inconsistente: nada foi alterado; exige intervenção manual." >&2
     return 6
   fi
+  # Traps armados ANTES de parar qualquer serviço; o que fazer na saída depende de REAPPLY_STATE.
+  exec 8>&1 9>&2  # saída original, restaurada em reapply_on_exit
   trap reapply_on_exit EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
-  reapply_prepare
-  rc=$?
-  if (( rc != 0 )); then
-    # Falhou antes de mexer no runtime: só religa; depois de mexer, o EXIT restaura tudo.
-    [[ "$REAPPLY_ACTIVE" -eq 1 ]] || trap - EXIT INT TERM HUP
-    return "$rc"
-  fi
+  reapply_prepare  # falha -> exit com o código; o EXIT religa (quiesced) ou restaura (active)
 }
 
 guard_existing_installation || exit $?
@@ -845,7 +890,7 @@ fi
 "$BASE/ops/status.sh" || true
 
 echo "[15/15] Instalação concluída."
-if [[ "$REAPPLY_ACTIVE" -eq 1 ]]; then reapply_finish; fi
+if [[ "$REAPPLY_STATE" == "active" ]]; then reapply_finish; fi
 IP="${VM_IP:-$(hostname -I | awk '{print $1}')}"
 echo
 echo "============================================================"

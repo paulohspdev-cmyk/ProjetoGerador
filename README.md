@@ -266,7 +266,8 @@ Numa VM já instalada o instalador exige `--reapply`. A reaplicação para os se
 (parada confirmada; se algum não parar, aborta sem alterar nada), faz backup completo em
 `/var/lib/rc-geradores/reapply-backups/reapply-*` (código, banco, env, venv/leitor/frontend,
 units, rede, web e configuração do Rapid) e, se qualquer passo falhar ou a sessão cair,
-restaura tudo e religa os serviços. Ela **não** atualiza o código: código novo entra só por
+restaura tudo e religa os serviços; se algum passo do rollback falhar, ele lista o que falhou e
+sai com código 70 (intervenção manual), sem anunciar sucesso. Ela **não** atualiza o código: código novo entra só por
 `ops/deploy_release.sh`, que é transacional. Marcador de instalação sem checkout git é
 recusado e exige intervenção manual.
 
