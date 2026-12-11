@@ -9,7 +9,8 @@ Esperado:
      chegam a verificar a senha; as demais recebem 429;
   2) 5 falhas da conta a partir de 4 IPs diferentes, com limite por conta 10: a conta trava na
      11ª tentativa, qualquer que seja o IP;
-  3) falhas de contas diferentes a partir do mesmo IP: o IP trava no limite por IP (20);
+  3) falhas de contas diferentes a partir do mesmo IP: o IP trava no limite por IP (20), também
+     com as tentativas em paralelo (Q01 rev 73: a vaga do IP é reservada antes do scrypt);
   4) login correto dentro do limite zera o par e a conta (não trava o usuário legítimo), e
      logins corretos repetidos do mesmo IP não consomem o limite do IP.
 """
@@ -83,6 +84,28 @@ print("Conta travada no limite por conta (10) mesmo trocando de IP: OK")
 statuses = [post(f"ninguem{i}@example.invalid", "errada", ip="192.0.2.99") for i in range(21)]
 assert statuses[:20] == [401] * 20 and statuses[20] == 429, statuses
 print("IP travado no limite por IP (20) com contas diferentes: OK")
+
+# 3b) Q01 rev 73: contas diferentes, mesmo IP, EM PARALELO. Antes o IP só contava a falha depois
+# do scrypt e as 30 verificavam a senha; agora a vaga é reservada antes: no máximo 20.
+checks.clear()
+results = []
+threads = [threading.Thread(target=lambda i=i: results.append(post(f"paralelo{i}@example.invalid", "errada", ip="192.0.2.120")))
+           for i in range(30)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+assert len(checks) <= 20, (len(checks), sorted(results))
+assert results.count(401) == len(checks) and results.count(429) == 30 - len(checks), results
+assert post("outra@example.invalid", "errada", ip="192.0.2.120") == 429  # IP travado depois
+print(f"30 contas diferentes em paralelo no mesmo IP: {len(checks)} senhas verificadas (limite 20): OK")
+
+# 3c) Vaga devolvida: se o par/conta recusa, a vaga do IP não fica presa.
+for _ in range(10):
+    assert post("op2@example.invalid", "errada", ip="192.0.2.130") == 429  # conta travada (caso 2)
+for i in range(20):
+    assert post(f"livre{i}@example.invalid", "errada", ip="192.0.2.130") == 401
+print("Recusa por conta devolve a vaga do IP (20 falhas reais ainda cabem): OK")
 
 # 4) Login correto dentro do limite zera par e conta; logins corretos não consomem o IP.
 db.create_user({"name": "Op3", "email": "op3@example.invalid", "password_hash": PWHASH,
