@@ -847,13 +847,21 @@ for (const marker of [
   'mapping.get("readOnly") is True',
   "COMMAND_CAPABILITIES",
   'provision(str(generator["id"]), restart=False)',
-  // FAB-0109 M6: o lote abre UMA janela de mutação e a fecha no finally (religa o que estava ativo).
-  "window_state = stop_for_mutation()",
-  "restore_after_mutation(window_state)",
 ]) {
   if (!dseProvisioner.includes(marker)) {
     failures.push(`provisionador DSE perdeu guardrail: ${marker}`);
   }
+}
+// O lote precisa religar o Rapid no fim: ou o restart único legado, ou (FAB-0109 M6) a janela de
+// mutação única aberta antes do 1º provisionamento e fechada no finally. Sem nenhum dos dois, falha.
+const dseLegacyRestart = dseProvisioner.includes("_restart_rapid()");
+const dseMutationWindow =
+  dseProvisioner.includes("window_state = stop_for_mutation()") &&
+  dseProvisioner.includes("restore_after_mutation(window_state)");
+if (!dseLegacyRestart && !dseMutationWindow) {
+  failures.push(
+    "provisionador DSE perdeu guardrail: religar o Rapid no fim do lote (_restart_rapid() ou stop_for_mutation/restore_after_mutation)",
+  );
 }
 
 const card = read("frontend/src/features/generators/PowerFlowCard.tsx");
