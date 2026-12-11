@@ -638,4 +638,83 @@ legacy = subprocess.run([sys.executable, "-m", "app.bridge"], cwd=Path(__file__)
 assert legacy.returncode != 0 and "runtime legado desativado" in legacy.stdout, legacy.stdout
 print("CLI command-state init: sem --confirm = 2; cria diário = 0; repetido = 2; sem subcomando "
       "mantém o aviso do runtime legado: OK")
+
+# 22) Setor 4.4 / Q01 rev.34: persistência fora do loop (fila de prioridade) nunca troca o
+#     desfecho executado. DEPOIS do envio: fila cheia ou banco falhando = desfecho mantido,
+#     eventPersisted=false, ALERTA. ANTES do envio: falha de gravação = recusa sem envio.
+real_file.write_text("{}", encoding="utf-8")
+bridge.resolve_ig200 = lambda device: (IG200, 15001, 1)
+behaviour.update(mode="confirmed", delay=0.0, gate=None, entered=None)
+real_submit = bridge.persistence.submit_priority
+
+
+def queue_full(*args, **kwargs):
+    raise bridge.PersistenceQueueFull("fila de persistência de comando/auditoria cheia (1024)")
+
+
+bridge.persistence.submit_priority = queue_full
+calls.clear()
+r = call()
+bridge.persistence.submit_priority = real_submit
+assert r["state"] == "confirmed" and r["ok"] is True and r["accepted"] is True, r
+assert r["eventPersisted"] is False and calls == ["start"], r
+print("Depois do envio, fila de auditoria cheia: desfecho confirmed mantido, eventPersisted=false: OK")
+
+real_add_event = bridge.db.add_event
+
+
+def db_locked(*args, **kwargs):
+    raise RuntimeError("database is locked")
+
+
+bridge.db.add_event = db_locked
+calls.clear()
+r = call()
+assert r["state"] == "confirmed" and r["accepted"] is True and r["eventPersisted"] is False, r
+print("Depois do envio, db.add_event falhando na thread de persistência: desfecho mantido: OK")
+
+behaviour["mode"] = "echo_error"  # falha DEPOIS da escrita
+bridge.persistence.submit_priority = queue_full
+calls.clear()
+r = call()
+bridge.persistence.submit_priority = real_submit
+bridge.db.add_event = real_add_event
+assert r["state"] == "indeterminate" and r["resendBlocked"] is True and r["accepted"] is False, r
+assert r["written"] is True and calls == ["start"], r
+r = call()
+assert r["resendBlocked"] is True and calls == ["start"], r  # reenvio bloqueado
+print("Escrita feita e resultado perdido + fila cheia: indeterminate, reenvio bloqueado: OK")
+real_file.write_text("{}", encoding="utf-8")
+behaviour["mode"] = "confirmed"
+
+# ANTES do envio: a reserva da intenção falha (com a fila também cheia) -> recusa sem envio.
+real_save = bridge._save_command_outcomes
+bridge._save_command_outcomes = lambda: False
+bridge.persistence.submit_priority = queue_full
+calls.clear()
+r = call()
+bridge.persistence.submit_priority = real_submit
+bridge._save_command_outcomes = real_save
+assert r["state"] == "rejected" and r["written"] is False and calls == [], r
+print("Antes do envio, gravação falhando (reserva + fila cheia): recusa sem envio: OK")
+
+# Confirmado, mas a limpeza do diário falha: o "sent" reservado continua -> reenvio bloqueado.
+saves = {"n": 0}
+
+
+def save_then_fail():
+    saves["n"] += 1
+    return real_save() if saves["n"] == 1 else False
+
+
+bridge._save_command_outcomes = save_then_fail
+calls.clear()
+r = call()
+bridge._save_command_outcomes = real_save
+assert r["state"] == "confirmed" and r["resendBlocked"] is True, r
+calls.clear()
+r = call()
+assert r["resendBlocked"] is True and calls == [], r
+real_file.write_text("{}", encoding="utf-8")
+print("Confirmado com o diário sem limpar: reenvio informado e mantido bloqueado: OK")
 print("RC Geradores estados explícitos do comando na bridge (FAB-0089 B3/N08): OK")

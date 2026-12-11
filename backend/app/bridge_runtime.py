@@ -472,17 +472,25 @@ class ModemAdmissionPort:
         bucket.append(now)
         return True
 
+    def _note_persist_error(self, exc) -> None:
+        self.persistence_errors += 1
+        if self.persistence_errors == 1 or self.persistence_errors % 100 == 0:
+            bridge.log(
+                f"porta {self.remote_port}: falha ao registrar peer de admissão "
+                f"({self.persistence_errors}x): {type(exc).__name__}: {exc}"
+            )
+
     def _persist(self, action, address, **kwargs) -> None:
-        """Persistência do peer é auditoria: falha é contada/logada e nunca derruba a conexão."""
-        try:
-            action(self.remote_port, str(address), **kwargs)
-        except Exception as exc:
-            self.persistence_errors += 1
-            if self.persistence_errors == 1 or self.persistence_errors % 100 == 0:
-                bridge.log(
-                    f"porta {self.remote_port}: falha ao registrar peer de admissão "
-                    f"({self.persistence_errors}x): {type(exc).__name__}: {exc}"
-                )
+        """Persistência do peer é observação: vai para a fila (fora do loop), coalescida por
+        (porta, origem, ação); falha é contada/logada e nunca derruba a conexão (Setor 4.4)."""
+        key = ("admission", self.remote_port, str(address), getattr(action, "__name__", str(action)),
+               kwargs.get("reason") if action is traffic_store.record_bridge_peer else None)
+        queued = bridge.persistence.submit_observation(
+            key, action, self.remote_port, str(address),
+            on_error=self._note_persist_error, **kwargs,
+        )
+        if not queued:
+            self._note_persist_error(RuntimeError("fila de observações cheia"))
 
     async def start(self):
         self._closing = False
@@ -666,17 +674,18 @@ class HardenedBridgePort(bridge.BridgePort):
         address = self._peer_ip(peer)
         if address is None:
             return
-        try:
-            traffic_store.record_bridge_peer(
-                self.remote_port,
-                str(address),
-                accepted=accepted,
-                reason=reason,
-            )
-        except Exception as exc:
-            bridge.log(
-                f"porta {self.remote_port}: falha ao registrar peer {address}: {type(exc).__name__}"
-            )
+        port = self.remote_port
+
+        def failed(exc) -> None:
+            bridge.log(f"porta {port}: falha ao registrar peer {address}: {type(exc).__name__}")
+
+        # Setor 4.4: observação na fila de persistência (fora do loop), coalescida por chave.
+        if not bridge.persistence.submit_observation(
+            ("bridge", port, str(address), accepted, reason),
+            traffic_store.record_bridge_peer, port, str(address),
+            accepted=accepted, reason=reason, on_error=failed,
+        ):
+            failed(RuntimeError("fila de observações cheia"))
 
     async def _reject(self, writer, reason: str) -> None:
         self.rejected_connections += 1
@@ -1462,7 +1471,8 @@ async def handle_ig4_lab_control(reader, writer):
         if str(req.get("action") or "").strip().lower() != "start":
             raise PermissionError("socket IG4 LAB aceita somente START")
 
-        generator, port, unit = resolve_ig4_lab_bound_device(
+        generator, port, unit = await asyncio.to_thread(
+            resolve_ig4_lab_bound_device,
             req.get("generator_id"),
             req.get("device"),
         )
@@ -1482,7 +1492,8 @@ async def handle_ig4_lab_control(reader, writer):
             "lab": True,
         }
         level = "WARN" if result.get("accepted") else "ERROR"
-        db.add_event(
+        await bridge.persist_priority(
+            db.add_event,
             generator["id"],
             level,
             "Controle IG4 LAB START: "
@@ -1497,7 +1508,9 @@ async def handle_ig4_lab_control(reader, writer):
         response = {"ok": False, "accepted": False, "error": str(exc), "action": "start", "lab": True}
         if generator:
             try:
-                db.add_event(generator["id"], "ERROR", f"Controle IG4 LAB START falhou: {exc}")
+                await bridge.persist_priority(
+                    db.add_event, generator["id"], "ERROR", f"Controle IG4 LAB START falhou: {exc}"
+                )
             except Exception:
                 pass
         bridge.log(f"controle IG4 LAB recusado/falhou: {exc}")
@@ -1544,7 +1557,13 @@ async def stop_ig4_lab_control_server():
         pass
 
 
-def write_status(enabled: list[dict]) -> None:
+status_stats = {
+    "writes": 0, "errors": 0, "lastWriteMs": None, "lastWrittenAt": None, "lastError": None,
+}
+
+
+def _status_generators(enabled: list[dict]) -> dict[int, list[dict]]:
+    """Dados de gerador do status (packs/framing): calculados fora do loop, junto do plano."""
     by_port: dict[int, list[dict]] = {}
     for generator in enabled:
         port = int(generator.get("listen_port") or 0)
@@ -1558,7 +1577,40 @@ def write_status(enabled: list[dict]) -> None:
                 "remoteFraming": _remote_framing_for_generator(generator),
             }
         )
+    return by_port
 
+
+def _write_status_file(payload: dict) -> None:
+    STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATUS_FILE.with_name(f".{STATUS_FILE.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, STATUS_FILE)
+
+
+def write_status(enabled: list[dict]) -> None:
+    """Compatibilidade (síncrono): monta e grava no próprio chamador."""
+    _write_status_file(_status_payload(_status_generators(enabled)))
+
+
+async def publish_status(by_port: dict[int, list[dict]]) -> None:
+    """Snapshot no loop (barato); serialização + gravação numa thread. Falha não interrompe a
+    passada: fica em status_stats (degradação visível) e é logada."""
+    started = time.monotonic()
+    try:
+        payload = _status_payload(by_port)
+        await asyncio.to_thread(_write_status_file, payload)
+    except Exception as exc:
+        status_stats["errors"] += 1
+        status_stats["lastError"] = f"{type(exc).__name__}: {exc}"
+        bridge.log(f"falha ao publicar status da bridge: {exc}")
+        return
+    status_stats["writes"] += 1
+    status_stats["lastWriteMs"] = round((time.monotonic() - started) * 1000, 1)
+    status_stats["lastWrittenAt"] = int(time.time())
+
+
+def _status_payload(by_port: dict[int, list[dict]]) -> dict:
     payload = {
         "updatedAt": int(time.time()),
         "pid": os.getpid(),
@@ -1585,12 +1637,10 @@ def write_status(enabled: list[dict]) -> None:
             }
             for port, item in sorted(bridge.bridges.items())
         ],
+        "persistence": bridge.persistence.snapshot(),
+        "statusPublisher": dict(status_stats),
     }
-    STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATUS_FILE.with_name(f".{STATUS_FILE.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    os.chmod(tmp, 0o640)
-    os.replace(tmp, STATUS_FILE)
+    return payload
 
 
 _port_start_failures: dict[tuple[str, int], str] = {}
@@ -1653,7 +1703,8 @@ async def reconcile_reverse_tcp():
         await asyncio.sleep(bridge.RECONCILE_SECONDS)
 
 
-async def reconcile_once():
+def _plan_reverse_tcp() -> tuple[list[dict], dict[int, str], dict[int, list[dict]]]:
+    """Banco, bindings e packs — roda numa thread (Setor 4.4: nada disso no event loop)."""
     enabled = [
         g
         for g in db.list_generators()
@@ -1665,6 +1716,7 @@ async def reconcile_once():
     by_port: dict[int, list[dict]] = {}
     for generator in enabled:
         by_port.setdefault(int(generator["listen_port"]), []).append(generator)
+    status_generators = _status_generators(enabled)
 
     wanted: dict[int, str] = {}
     for port, generators in sorted(by_port.items()):
@@ -1688,6 +1740,11 @@ async def reconcile_once():
             bridge.log(f"porta {port}: framing misto no mesmo listener ({labels}); porta bloqueada")
             continue
         wanted[port] = next(iter(framings))
+    return enabled, wanted, status_generators
+
+
+async def reconcile_once():
+    enabled, wanted, status_generators = await asyncio.to_thread(_plan_reverse_tcp)
 
     claimed_ports = set(wanted)
     for port in sorted(claimed_ports):
@@ -1741,10 +1798,7 @@ async def reconcile_once():
         await _stop_isolated(item, f"porta {port} (admissão)")
         bridge.log(f"porta {port}: admissão removida")
 
-    try:
-        write_status(enabled)
-    except Exception as exc:
-        bridge.log(f"falha ao publicar status da bridge: {exc}")
+    await publish_status(status_generators)
 
 
 async def main():
