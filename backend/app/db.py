@@ -722,6 +722,52 @@ def update_generator(
     return get_generator(current["id"])
 
 
+GENERATOR_CAS_COLUMNS = frozenset({
+    "tag", "name", "customer", "site", "controller_type", "controller_model",
+    "transport", "host", "listen_port", "modbus_unit", "rapid_device_num",
+    "nominal_power_kw", "fuel_capacity_l", "power_topology", "enabled",
+})
+
+
+def revert_generator_fields(generator_id, expected: dict, restore: dict, actor="system") -> list:
+    """FAB-0109 M9 (Q01 rev 74): compensação com compare-and-swap por campo, numa só transação.
+
+    Cada campo de ``restore`` volta ao valor dado SOMENTE se ainda tiver o valor ``expected``
+    (o que a operação a desfazer gravou): ``UPDATE ... WHERE id=? AND campo IS ?`` dentro de
+    BEGIN IMMEDIATE. Campo alterado por outra pessoa depois fica como ela deixou (não é perda:
+    o valor já não é nosso). A identidade de rede do estado resultante é revalidada na mesma
+    transação. Devolve os campos efetivamente restaurados.
+    """
+    keys = [key for key in restore if key in expected]
+    unknown = [key for key in keys if key not in GENERATOR_CAS_COLUMNS]
+    if unknown:
+        raise ValueError(f"campos fora do contrato de gerador: {unknown}")
+    if not keys:
+        return []
+    now = int(time.time())
+    restored = []
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for key in keys:
+            cursor = conn.execute(
+                f"UPDATE generators SET {key}=?, updated_at=? WHERE id=? AND {key} IS ?",
+                (restore[key], now, generator_id, expected[key]),
+            )
+            if cursor.rowcount:
+                restored.append(key)
+        if restored:
+            row = conn.execute("SELECT * FROM generators WHERE id=?", (generator_id,)).fetchone()
+            prospective = _row(row) or {}
+            _validate_generator_network_identity(prospective)
+            _validate_domain_connection_conflicts(conn, prospective)
+            conn.execute(
+                "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
+                (now, actor, "revert", "generator", generator_id,
+                 "; ".join(f"{key}={restore[key]}" for key in restored)),
+            )
+    return restored
+
+
 def delete_generator(generator_id, actor="system"):
     current = get_generator(generator_id)
     if not current:
