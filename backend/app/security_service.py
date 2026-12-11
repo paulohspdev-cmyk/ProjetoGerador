@@ -8,7 +8,15 @@ from urllib.parse import quote
 
 from . import db, platform_store
 from .auth import hash_password, request_remote_ip, verify_password
-from .config import PASSWORD_RESET_TTL, PUBLIC_BASE_URL, SMTP_FROM, SMTP_HOST, TWO_FACTOR_ENFORCED
+from .config import (
+    LOGIN_ACCOUNT_MAX_FAILURES,
+    LOGIN_IP_MAX_FAILURES,
+    PASSWORD_RESET_TTL,
+    PUBLIC_BASE_URL,
+    SMTP_FROM,
+    SMTP_HOST,
+    TWO_FACTOR_ENFORCED,
+)
 from .secret_box import protect_secret, reveal_secret
 
 
@@ -17,9 +25,49 @@ def remote_ip(request) -> str:
 
 
 def begin_login(email: str, request, max_failures: int, lock_seconds: int):
-    key = platform_store.login_key(email, remote_ip(request))
-    allowed, retry = platform_store.login_allowed(key, max_failures=max_failures, lock_seconds=lock_seconds)
-    return key, allowed, retry
+    """Reserva a tentativa ANTES do scrypt (FAB-0109 M8).
+
+    Três contadores na tabela login_attempts (mesma janela e bloqueio):
+    - par e-mail+IP (limite ``max_failures``) e conta, de qualquer IP (LOGIN_ACCOUNT_MAX_FAILURES):
+      a tentativa é contada de forma atômica (BEGIN IMMEDIATE) antes de verificar a senha; a
+      tentativa acima do limite trava a chave e recebe 429. Antes, só se lia o contador e a
+      falha era gravada depois do scrypt: 30 logins paralelos testavam 23 senhas com limite 5;
+    - IP, de qualquer conta (LOGIN_IP_MAX_FAILURES): só falhas contam (login correto não consome
+      o limite de quem divide o IP); o limite por conta já fecha a corrida contra uma conta.
+    Sucesso zera par e conta (``finish_login(..., ok=True)``).
+    """
+    email = str(email or "")
+    ip = remote_ip(request)
+    keys = {
+        "pair": platform_store.login_key(email, ip),
+        "account": platform_store.login_key(email, "*conta*"),
+        "ip": platform_store.login_key("*origem*", ip),
+    }
+    limits = {"pair": max_failures, "account": LOGIN_ACCOUNT_MAX_FAILURES, "ip": LOGIN_IP_MAX_FAILURES}
+    login = {"keys": keys, "limits": limits, "lock": lock_seconds}
+    for name in ("pair", "account", "ip"):  # bloqueio vigente: nada é reservado
+        allowed, retry = platform_store.login_allowed(keys[name], lock_seconds=lock_seconds)
+        if not allowed:
+            return login, False, retry
+    for name in ("pair", "account"):
+        # Conta a tentativa já agora; a (limite+1)-ésima trava a chave.
+        platform_store.record_login_failure(keys[name], max_failures=limits[name] + 1, lock_seconds=lock_seconds)
+    for name in ("pair", "account"):
+        allowed, retry = platform_store.login_allowed(keys[name], lock_seconds=lock_seconds)
+        if not allowed:
+            return login, False, retry
+    return login, True, 0
+
+
+def finish_login(login: dict, ok: bool) -> None:
+    """Desfecho da tentativa reservada por ``begin_login``."""
+    keys, limits = login["keys"], login["limits"]
+    if ok:
+        platform_store.clear_login_failures(keys["pair"])
+        platform_store.clear_login_failures(keys["account"])
+        return
+    # Par e conta já foram contados na reserva; o IP conta só falhas.
+    platform_store.record_login_failure(keys["ip"], max_failures=limits["ip"], lock_seconds=login["lock"])
 
 
 def totp_code(secret_base32: str, at: int | None = None, step: int = 30, digits: int = 6) -> str:
