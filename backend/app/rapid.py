@@ -1034,8 +1034,6 @@ def _overlay_generators(generators):
     for generator, binding in zip(generators, matched):
         configured = sorted((binding.get("channels") or {}).keys()) if binding else []
         health = _transport_health(generator, bridge_status)
-        if mutation_note:
-            health["rapidMutation"] = mutation_note
         acquisition_at, device_error = _device_collection_at(generator)
         snapshot = latest_telemetry_snapshot(generator["id"])
 
@@ -1378,6 +1376,9 @@ def _overlay_generators(generators):
                 )
             )
 
+    if mutation_note:  # FAB-0097 R1: identifica a janela de mutação em curso em cada linha
+        for row in result:
+            row["health"]["rapidMutation"] = mutation_note
     return result
 
 
