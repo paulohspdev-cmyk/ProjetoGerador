@@ -168,7 +168,9 @@ fi
 # - o estado é armado ANTES de parar qualquer serviço (rev 57): um sinal na janela entre a
 #   parada e a troca do runtime religa o que estava ativo; depois dela, rollback integral;
 # - cada passo do rollback é conferido; rollback incompleto sai com código 70 e nunca anuncia
-#   sucesso (rev 57).
+#   sucesso (rev 57);
+# - o runtime tem journal de intenção gravado ANTES do 1º mv e o rollback descobre o estado de
+#   cada diretório pelo que existe (rev 58): sinal entre o mv e qualquer registro não perde nada.
 RC_SERVICES=(rc-geradores-provision rc-geradores-worker rc-geradores-bridge rc-geradores-api rc-geradores-frontend)
 RAPID_SERVICES=(scadaagent6 scadaserver6 scadacomm6 scadaweb6)
 REAPPLY_MANAGED_PATHS=(
@@ -258,7 +260,9 @@ reapply_prepare() {
     return 7
   fi
   # 2) Banco (API de backup do SQLite, já sem escritores), marcador e commit.
-  if [[ -f "$REAPPLY_DB_FILE" ]]; then
+  if [[ ! -f "$REAPPLY_DB_FILE" ]]; then
+    : >"$REAPPLY_BACKUP/db-absent" || return 5  # o rollback remove um banco criado pela reaplicação
+  else
     if ! python3 - "$REAPPLY_DB_FILE" "$REAPPLY_BACKUP/product-db-before.sqlite3" <<'PY'
 import sqlite3, sys
 src, dst = sys.argv[1:3]
@@ -303,15 +307,18 @@ PY
     tar -C / -czf "$REAPPLY_BACKUP/managed-before.tgz" "${existing[@]}" || return 5
   fi
   # 5) Runtime: venv, leitor e frontend saem do lugar (o rollback os devolve intactos).
-  : >"$REAPPLY_BACKUP/runtime-moved.txt"
-  REAPPLY_STATE="active"  # antes do 1º mv: daqui em diante qualquer saída restaura tudo
+  #    Journal de intenção: quais existiam, gravado (atômico) ANTES de armar e do 1º mv. O rollback
+  #    não depende de registro depois do mv: <dir>.before-reapply presente = movido.
+  : >"$REAPPLY_BACKUP/runtime-existing.tmp" || return 5
   for rel in "${REAPPLY_RUNTIME_DIRS[@]}"; do
-    dir="${BASE:?}/${rel:?}"
-    if [[ -e "$dir" ]]; then
-      mv "$dir" "$dir.before-reapply" || return 5
-      echo "$rel" >>"$REAPPLY_BACKUP/runtime-moved.txt"
-    fi
+    if [[ -e "${BASE:?}/${rel:?}" ]]; then echo "$rel" >>"$REAPPLY_BACKUP/runtime-existing.tmp" || return 5; fi
   done
+  mv "$REAPPLY_BACKUP/runtime-existing.tmp" "$REAPPLY_BACKUP/runtime-existing.txt" || return 5
+  REAPPLY_STATE="active"  # antes do 1º mv: daqui em diante qualquer saída restaura tudo
+  while IFS= read -r rel; do
+    dir="${BASE:?}/${rel:?}"
+    mv "$dir" "$dir.before-reapply" || return 5
+  done <"$REAPPLY_BACKUP/runtime-existing.txt"
   echo "Reaplicação: serviços parados; backup completo em $REAPPLY_BACKUP"
 }
 
@@ -327,12 +334,22 @@ reapply_rollback() {
     db_ok=0
     failed+=("serviços RC não pararam")
   fi
-  while IFS= read -r rel; do
-    [[ -n "$rel" ]] || continue
-    if ! rm -rf "${BASE:?}/${rel:?}" || ! mv "${BASE:?}/${rel:?}.before-reapply" "${BASE:?}/${rel:?}"; then
-      failed+=("runtime $rel não restaurado (cópia em ${BASE}/${rel}.before-reapply)")
-    fi
-  done <"$REAPPLY_BACKUP/runtime-moved.txt"
+  # Runtime: o estado de cada diretório é descoberto pelo que existe (rev 58).
+  if [[ -f "$REAPPLY_BACKUP/runtime-existing.txt" ]]; then
+    for rel in "${REAPPLY_RUNTIME_DIRS[@]}"; do
+      dir="${BASE:?}/${rel:?}"
+      if [[ -e "$dir.before-reapply" ]]; then
+        { rm -rf "${dir:?}" && mv "$dir.before-reapply" "$dir"; } \
+          || failed+=("runtime $rel não restaurado (cópia em $dir.before-reapply)")
+      elif grep -Fxq "$rel" "$REAPPLY_BACKUP/runtime-existing.txt"; then
+        [[ -e "$dir" ]] || failed+=("runtime $rel ausente (não estava movido)")  # mv não aconteceu
+      else
+        rm -rf "${dir:?}" || failed+=("remoção do runtime novo $rel")
+      fi
+    done
+  else
+    failed+=("journal do runtime ausente; runtime não verificado")
+  fi
   head="$(cat "$REAPPLY_BACKUP/git-head" 2>/dev/null)"
   if [[ -z "$head" ]] \
     || ! git -c safe.directory="$BASE" -C "$BASE" checkout --detach "$head" >/dev/null 2>&1 \
@@ -342,12 +359,20 @@ reapply_rollback() {
   if ! tar -C "$BASE" -xzf "$REAPPLY_BACKUP/source-before.tgz"; then
     failed+=("código (source-before.tgz)")
   fi
-  for path in "${REAPPLY_MANAGED_PATHS[@]}"; do
-    [[ "$path" == /?*/?* ]] || continue  # nunca um diretório de topo
-    rm -rf "${path:?}" || failed+=("remoção de $path")
-  done
-  if [[ -f "$REAPPLY_BACKUP/managed-before.tgz" ]]; then
-    tar -C / -xzf "$REAPPLY_BACKUP/managed-before.tgz" || failed+=("configuração (managed-before.tgz)")
+  # Configuração: só remove o que existe agora se o backup for legível (senão nada é apagado).
+  if [[ -s "$REAPPLY_BACKUP/managed-existing.txt" ]] \
+    && ! tar -tzf "$REAPPLY_BACKUP/managed-before.tgz" >/dev/null 2>&1; then
+    failed+=("configuração: managed-before.tgz ilegível; nada removido")
+  elif [[ ! -f "$REAPPLY_BACKUP/managed-existing.txt" ]]; then
+    failed+=("configuração: lista managed-existing.txt ausente; nada removido")
+  else
+    for path in "${REAPPLY_MANAGED_PATHS[@]}"; do
+      [[ "$path" == /?*/?* ]] || continue  # nunca um diretório de topo
+      rm -rf "${path:?}" || failed+=("remoção de $path")
+    done
+    if [[ -f "$REAPPLY_BACKUP/managed-before.tgz" ]]; then
+      tar -C / -xzf "$REAPPLY_BACKUP/managed-before.tgz" || failed+=("configuração (managed-before.tgz)")
+    fi
   fi
   if [[ -f "$REAPPLY_BACKUP/product-db-before.sqlite3" ]]; then
     if (( db_ok )); then
@@ -371,14 +396,25 @@ for suffix in ("-wal", "-shm"):
 os.replace(tmp, dst)
 PY
       then
-        chown rcgeradores:rcgeradores "$REAPPLY_DB_FILE" 2>/dev/null
-        chmod 0640 "$REAPPLY_DB_FILE" 2>/dev/null
+        # rev 58: dono/modo errados = API/worker sem acesso ao banco restaurado; é falha.
+        if ! chown rcgeradores:rcgeradores "$REAPPLY_DB_FILE" || ! chmod 0640 "$REAPPLY_DB_FILE"; then
+          failed+=("permissões do banco restaurado (chown/chmod)")
+        fi
       else
         failed+=("banco (snapshot em $REAPPLY_BACKUP)")
       fi
     else
       failed+=("banco NÃO restaurado: serviços ativos (snapshot em $REAPPLY_BACKUP)")
     fi
+  elif [[ -f "$REAPPLY_BACKUP/db-absent" ]]; then
+    if (( db_ok )); then
+      rm -f "${REAPPLY_DB_FILE:?}" "${REAPPLY_DB_FILE:?}-wal" "${REAPPLY_DB_FILE:?}-shm" \
+        || failed+=("remoção do banco criado pela reaplicação")
+    else
+      failed+=("banco criado pela reaplicação NÃO removido: serviços ativos")
+    fi
+  else
+    failed+=("estado anterior do banco desconhecido (sem snapshot nem db-absent)")
   fi
   restart_previously_active || failed+=("religar serviços")
   if (( ${#failed[@]} )); then
@@ -391,6 +427,7 @@ PY
 
 reapply_on_exit() {
   local rc=$?
+  trap '' INT TERM HUP  # nada interrompe o tratamento de saída
   # O sinal pode chegar durante um comando com saída redirecionada (ex.: "systemctl stop ...
   # 2>/dev/null"); o rollback e seus erros sempre vão para a saída original do script.
   # (exec fora de grupo/redirecionamento: dentro de "{ ...; } 2>/dev/null" o bash desfaria a troca)
@@ -424,10 +461,13 @@ reapply_finish() {
   local rel
   REAPPLY_STATE=""
   trap - INT TERM HUP
-  while IFS= read -r rel; do
-    [[ -n "$rel" ]] && rm -rf "${BASE:?}/${rel:?}.before-reapply"
-  done <"$REAPPLY_BACKUP/runtime-moved.txt"
   echo "Reaplicação validada; backup em $REAPPLY_BACKUP"
+  for rel in "${REAPPLY_RUNTIME_DIRS[@]}"; do
+    if [[ -e "${BASE:?}/${rel:?}.before-reapply" ]]; then
+      rm -rf "${BASE:?}/${rel:?}.before-reapply" \
+        || echo "AVISO: sobra ${BASE}/${rel}.before-reapply não removida; remova manualmente." >&2
+    fi
+  done
 }
 
 guard_existing_installation() {
@@ -443,6 +483,14 @@ guard_existing_installation() {
     echo "  Estado inconsistente: nada foi alterado; exige intervenção manual." >&2
     return 6
   fi
+  local rel
+  for rel in "${REAPPLY_RUNTIME_DIRS[@]}"; do
+    if [[ -e "${BASE:?}/${rel:?}.before-reapply" ]]; then
+      echo "ERRO: sobra de reaplicação anterior: ${BASE}/${rel}.before-reapply." >&2
+      echo "  Estado inconsistente: nada foi alterado; exige intervenção manual." >&2
+      return 6
+    fi
+  done
   # Traps armados ANTES de parar qualquer serviço; o que fazer na saída depende de REAPPLY_STATE.
   exec 8>&1 9>&2  # saída original, restaurada em reapply_on_exit
   trap reapply_on_exit EXIT

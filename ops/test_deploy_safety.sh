@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FAB-0106 A4/A5/A6 (auditoria FAB-0105, Q01 rev 56): segurança do deploy e da reinstalação.
+# FAB-0106 A4/A5/A6 (auditoria FAB-0105, Q01 rev 56/57/58): segurança do deploy e da reinstalação.
 #  A4  rollback restaura o banco só com a bridge e os serviços que gravam CONFIRMADAMENTE
 #      parados; se algum não parar, aborta sem tocar no banco;
 #  A5  INT/TERM/HUP durante a troca de runtime executam o rollback (antes só ERR);
@@ -80,7 +80,20 @@ python3() {
   "${PYTHON_BIN}" "$@" || return $?
   if [[ -n "${SIGNAL_ON_SNAPSHOT:-}" ]]; then local sig="${SIGNAL_ON_SNAPSHOT}"; SIGNAL_ON_SNAPSHOT=""; kill -"${sig}" $$; fi
 }
-chown() { :; }
+chown() { [[ -z "${FAIL_CHOWN:-}" ]]; }
+# mv com sinal na janela exata: SIGNAL_ON_MV=before:SIG|after:SIG, no 1º mv cujo destino termina
+# em MV_MATCH (antes do mv = intenção registrada e nada movido; depois = movido e nada mais).
+mv() {
+  local dest="${*: -1}" spec when sig
+  if [[ -n "${SIGNAL_ON_MV:-}" && "${dest}" == *"${MV_MATCH:-.before-reapply}" ]]; then
+    spec="${SIGNAL_ON_MV}"; SIGNAL_ON_MV=""; when="${spec%%:*}"; sig="${spec#*:}"
+    if [[ "${when}" == before ]]; then kill -"${sig}" $$; fi
+    command mv "$@" || return $?
+    if [[ "${when}" == after ]]; then kill -"${sig}" $$; fi
+    return 0
+  fi
+  command mv "$@"
+}
 SH
 
 # ---------------------------------------------------------------- A5: sinais disparam rollback
@@ -156,6 +169,104 @@ rc="$(run_restore api rc-geradores-api)"
 DEPLOY_ROLLBACK="$(extract "${DEPLOY}" rollback)"
 [[ "${DEPLOY_ROLLBACK}" == *"restore_db_snapshot ||"* ]] || fail "rollback não trata a recusa do restore"
 echo "A4 banco só é restaurado com bridge/serviços parados; senão aborta sem tocar: OK"
+
+# ------------------------- Q01 rev 58 (deploy): troca de runtime com sinal na janela exata do mv
+SWAP_FUNCS="$(extract "${DEPLOY}" swap_aside)
+$(extract "${DEPLOY}" restore_aside)"
+run_swap() {  # run_swap <nome> <SIGNAL_ON_MV> <existia 0|1> -> código; estado em ${TMP}/sw-<nome>
+  local dir="${TMP}/sw-$1"
+  mkdir -p "${dir}"
+  if [[ "$3" == 1 ]]; then mkdir -p "${dir}/rt"; echo v1 >"${dir}/rt/marker"; fi
+  set +e
+  CALLS="${dir}/calls" SIGNAL_ON_MV="$2" MV_MATCH=.before-x bash -c "
+set -Eeuo pipefail
+source '${TMP}/fake_systemctl.sh'
+${SWAP_FUNCS}
+VENV_SWAPPED=0; VENV_EXISTED=0
+trap 'restore_aside VENV \"${dir}/rt\" \"${dir}/rt.before-x\" || echo RESTORE-FALHOU; exit 143' TERM
+swap_aside VENV '${dir}/rt' '${dir}/rt.before-x'
+mkdir -p '${dir}/rt'; echo v2 >'${dir}/rt/marker'
+kill -TERM \$\$
+sleep 5" >"${dir}/out" 2>&1
+  local rc=$?
+  set -e
+  echo "${rc}"
+}
+for spec in before:TERM after:TERM none; do
+  name="${spec/:/-}"
+  rc="$(run_swap "${name}" "$([[ "${spec}" == none ]] || echo "${spec}")" 1)"
+  [[ "${rc}" == 143 ]] || fail "troca de runtime (${spec}): código ${rc}"
+  ! grep -q RESTORE-FALHOU "${TMP}/sw-${name}/out" || fail "troca de runtime (${spec}): restore falhou"
+  [[ "$(cat "${TMP}/sw-${name}/rt/marker" 2>/dev/null)" == v1 && ! -e "${TMP}/sw-${name}/rt.before-x" ]] \
+    || fail "sinal ${spec} na troca de runtime: original não restaurado"
+done
+rc="$(run_swap absent '' 0)"
+[[ "${rc}" == 143 && ! -e "${TMP}/sw-absent/rt" ]] || fail "runtime criado pelo deploy não removido no rollback"
+grep -Eq '^(VENV|READER|OUTPUT)_SWAPPED=1$' "${DEPLOY}" && fail "flag de troca setada fora de swap_aside (depois do mv)"
+for name in VENV READER OUTPUT; do
+  grep -q "^swap_aside ${name} " "${DEPLOY}" || fail "${name} não usa swap_aside"
+  grep -q "restore_aside ${name} .* || failed+=" "${DEPLOY}" || fail "${name}: rollback não confere restore_aside"
+done
+line_of() { grep -n -- "$1" "${DEPLOY}" | head -n1 | cut -d: -f1; }
+[[ "$(line_of '^RAPID_NETWORK_APPLIED=1')" -lt "$(line_of 'configure_rapid_network.sh" --apply')" ]] \
+  || fail "RAPID_NETWORK_APPLIED marcado só depois de aplicar a rede"
+[[ "$(line_of 'python3 - "${DB_FILE}" "${DB_SNAPSHOT_PARTIAL}"')" -lt "$(line_of '^  DB_SNAPSHOT="${BACKUP}/product-db-before.sqlite3"')" ]] \
+  || fail "DB_SNAPSHOT vale antes de o snapshot estar completo"
+[[ "$(line_of 'snapshot não seria autoritativo')" -lt "$(line_of 'DB_SNAPSHOT_PARTIAL=')" ]] \
+  || fail "snapshot do deploy sem confirmar a parada dos serviços"
+
+# ----------------------------- Q01 rev 57/58 (deploy): rollback conferido, nunca sucesso falso
+DEPLOY_RB_FUNCS="$(extract "${DEPLOY}" unit_stopped)
+$(extract "${DEPLOY}" restore_db_snapshot)
+$(extract "${DEPLOY}" restore_aside)
+$(extract "${DEPLOY}" rollback)"
+run_deploy_rollback() {  # run_deploy_rollback <nome> <script antes do rollback> -> código
+  local d="${TMP}/drb-$1"
+  mkdir -p "${d}/units" "${d}/backup" "${d}/stage" "${d}/etc"
+  git init -q "${d}/base"; git -C "${d}/base" config core.autocrlf false
+  printf 'v1\n' >"${d}/base/app.txt"; git -C "${d}/base" add app.txt
+  git -C "${d}/base" -c user.name=t -c user.email=t@t commit -qm v1
+  tar -C "${d}/base" --exclude=./.git -czf "${d}/backup/source-before.tgz" .
+  echo env-v1 >"${d}/backup/rc-geradores.env"; echo env-v2 >"${d}/etc/rc.env"
+  make_db "${d}/live.db" migrado; make_db "${d}/backup/snap.db" live
+  for unit in rc-geradores-api rc-geradores-worker rc-geradores-bridge; do echo active >"${d}/units/${unit}"; done
+  set +e
+  CALLS="${d}/calls" UNITS_DIR="${d}/units" bash -c "
+source '${TMP}/fake_systemctl.sh'
+${DEPLOY_RB_FUNCS}
+BASE='${d}/base'; BACKUP='${d}/backup'; STAGE='${d}/stage'; ENV_FILE='${d}/etc/rc.env'
+PREV_BRANCH=''; PREV_HEAD=\$(git -C '${d}/base' rev-parse HEAD)
+SERVICES=(rc-geradores-api rc-geradores-worker rc-geradores-bridge); SWAP_SERVICES=(rc-geradores-api rc-geradores-worker)
+OLD_OUTPUT='${d}/o.old'; OLD_VENV='${d}/v.old'; OLD_READER='${d}/r.old'
+OUTPUT_SWAPPED=0; VENV_SWAPPED=0; READER_SWAPPED=0; OUTPUT_EXISTED=0; VENV_EXISTED=0; READER_EXISTED=0
+RAPID_NETWORK_APPLIED=0; RAPID_NETWORK_SERVICES=(); MARKER_EXISTED=0; WEB_TLS_MODE=external_proxy
+DB_FILE='${d}/live.db'; DB_SNAPSHOT='${d}/backup/snap.db'; ROLLBACK_FAILED_RC=70
+$2
+rollback
+exit 1" >"${d}/out" 2>&1
+  local rc=$?
+  set -e
+  echo "${rc}"
+}
+rc="$(run_deploy_rollback ok '')"
+[[ "${rc}" == 1 ]] || fail "rollback do deploy completo: código ${rc}: $(cat "${TMP}/drb-ok/out")"
+grep -q "Rollback concluído" "${TMP}/drb-ok/out" || fail "rollback do deploy completo sem confirmação"
+[[ "$(read_db "${TMP}/drb-ok/live.db")" == live && "$(cat "${TMP}/drb-ok/etc/rc.env")" == env-v1 ]] \
+  || fail "rollback do deploy não restaurou banco/env"
+rc="$(run_deploy_rollback chown 'export FAIL_CHOWN=1')"
+[[ "${rc}" == 70 ]] || fail "deploy: chown do banco falhando deveria sair 70 (rc=${rc})"
+grep -q "chown/chmod" "${TMP}/drb-chown/out" && grep -q "falhou: banco" "${TMP}/drb-chown/out" \
+  || fail "deploy: falha de chown/chmod do banco não reportada: $(cat "${TMP}/drb-chown/out")"
+! grep -q "Rollback concluído" "${TMP}/drb-chown/out" || fail "deploy: chown falhou e anunciou sucesso"
+rc="$(run_deploy_rollback tar 'echo corrompido >"$BACKUP/source-before.tgz"')"
+[[ "${rc}" == 70 ]] && grep -q "falhou: código (source-before.tgz)" "${TMP}/drb-tar/out" \
+  || fail "deploy: passo do rollback falhando não reportado (rc=${rc})"
+! grep -q "Rollback concluído" "${TMP}/drb-tar/out" || fail "deploy: rollback com falha anunciou sucesso"
+rc="$(run_deploy_rollback restart 'export FAIL_RESTART=rc-geradores-api')"
+[[ "${rc}" == 70 ]] && grep -q "falhou: religar serviços RC" "${TMP}/drb-restart/out" \
+  || fail "deploy: religar falhando não reportado (rc=${rc})"
+! grep -Eq '\|\| true' <<<"$(extract "${DEPLOY}" rollback)" || fail "rollback do deploy ainda ignora falhas (|| true)"
+echo "Deploy: intenção da troca antes do mv, snapshot só completo, rollback conferido (70): OK"
 
 # --------------------------------------------- A6: install.sh numa VM já instalada
 A6_NAMES=(existing_installation unit_stopped stop_units_verified restart_previously_active
@@ -361,6 +472,44 @@ rc="$(FAIL_RESTART=rc-geradores-api SIGNAL_ON_STOP=HUP run_reapply "${vm}" 1 '' 
 [[ "${rc}" == 70 ]] || fail "janela com religar falhando deveria sair 70 (rc=${rc})"
 grep -q "não religaram" "${vm}/out" || fail "janela: falha ao religar não reportada: $(cat "${vm}/out")"
 
+# 11) Q01 rev 58 (1): sinal na janela exata do mv do runtime (antes/depois do mv, 1º e 2º dir).
+for case in "before:TERM:143:.venv.before-reapply" "after:TERM:143:.venv.before-reapply" \
+  "after:HUP:129:.venv.before-reapply" "after:INT:130:.rapid-reader.before-reapply"; do
+  IFS=: read -r when sig expected match <<<"${case}"
+  vm="$(new_vm "mv-${when}-${sig}-${match%%.before*}")"
+  rc="$(SIGNAL_ON_MV="${when}:${sig}" MV_MATCH="${match}" run_reapply "${vm}" 1 '' 'echo seguiu')"
+  [[ "${rc}" == "${expected}" ]] || fail "SIG${sig} ${when} do mv (${match}): código ${rc}: $(cat "${vm}/out")"
+  ! grep -q seguiu "${vm}/out" || fail "SIG${sig} ${when} do mv: instalação continuou"
+  grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "SIG${sig} ${when} do mv: rollback incompleto: $(cat "${vm}/out")"
+  [[ "$(read_db "${vm}/state/rc.db")" == live ]] || fail "SIG${sig} ${when} do mv: banco alterado"
+  assert_vm_original "${vm}" "SIG${sig} ${when} do mv (${match})"
+done
+
+# 12) Q01 rev 58 (2): chown/chmod do banco restaurado falhando -> falha listada, código 70.
+vm="$(new_vm rbchown)"
+rc="$(FAIL_CHOWN=1 run_reapply "${vm}" 1 '' "${MUTATE}
+false")"
+[[ "${rc}" == 70 ]] || fail "chown do banco falhando deveria sair 70 (rc=${rc})"
+grep -q "falhou: permissões do banco restaurado (chown/chmod)" "${vm}/out" || fail "falha de chown/chmod não reportada"
+! grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "chown falhou e anunciou sucesso"
+
+# 13) Sobra .before-reapply de execução anterior: recusa (6) sem tocar em nada.
+vm="$(new_vm leftover)"
+mkdir -p "${vm}/base/.output.before-reapply"
+rc="$(run_reapply "${vm}" 1 '' 'echo seguiu')"
+[[ "${rc}" == 6 && ! -d "${vm}/backups" ]] || fail "sobra .before-reapply deveria recusar (rc=${rc})"
+[[ "$(cat "${vm}/units/rc-geradores-api")" == active ]] || fail "recusa por sobra parou serviços"
+
+# 14) Backup de configuração ilegível: o rollback não apaga a configuração atual (70).
+vm="$(new_vm rbmanaged)"
+rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
+echo corrompido >\"\$REAPPLY_BACKUP/managed-before.tgz\"
+false")"
+[[ "${rc}" == 70 ]] || fail "managed ilegível deveria sair 70 (rc=${rc})"
+grep -q "managed-before.tgz ilegível; nada removido" "${vm}/out" || fail "managed ilegível não reportado"
+[[ -f "${vm}/etc/rc-geradores.env" && -f "${vm}/scada/BaseDAT/device.dat" ]] \
+  || fail "rollback apagou configuração sem backup legível"
+
 # 8) Sucesso: mudanças ficam, sobras removidas, sem rollback.
 vm="$(new_vm ok)"
 rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
@@ -373,6 +522,6 @@ reapply_finish")"
   || fail "sobras .before-reapply após sucesso"
 grep -q 'if \[\[ "\$REAPPLY_STATE" == "active" \]\]; then reapply_finish; fi' "${INSTALL}" \
   || fail "install.sh não finaliza a reaplicação"
-echo "A6 --reapply: recusa estado inconsistente, janela coberta, backup completo, rollback integral conferido: OK"
+echo "A6 --reapply: recusa estado inconsistente, janelas (parada e mv) cobertas, backup completo, rollback integral conferido: OK"
 
 echo "FAB-0106 deploy/instalação seguros: OK"

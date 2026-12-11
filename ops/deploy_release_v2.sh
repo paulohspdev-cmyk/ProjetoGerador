@@ -27,6 +27,10 @@ MARKER_EXISTED=0
 VENV_SWAPPED=0
 READER_SWAPPED=0
 OUTPUT_SWAPPED=0
+VENV_EXISTED=0
+READER_EXISTED=0
+OUTPUT_EXISTED=0
+ROLLBACK_FAILED_RC=70
 DB_SNAPSHOT=""
 NGINX_SITE_EXISTED=0
 NGINX_ENABLED_EXISTED=0
@@ -271,7 +275,7 @@ install -d -m 0750 -o root -g rcgeradores "${BACKUP}"
 printf '%s\n' "${PREV_HEAD}" >"${BACKUP}/git-head-before"
 printf '%s\n' "${PREV_BRANCH}" >"${BACKUP}/git-branch-before"
 cp -a "${ENV_FILE}" "${BACKUP}/rc-geradores.env"
-[[ -f /var/lib/rc-geradores/rapid-bindings.json ]] && cp -a /var/lib/rc-geradores/rapid-bindings.json "${BACKUP}/rapid-bindings.json" || true
+if [[ -f /var/lib/rc-geradores/rapid-bindings.json ]]; then cp -a /var/lib/rc-geradores/rapid-bindings.json "${BACKUP}/rapid-bindings.json"; fi
 if [[ -f /var/lib/rc-geradores/deployed-commit ]]; then cp -a /var/lib/rc-geradores/deployed-commit "${BACKUP}/deployed-commit-before"; MARKER_EXISTED=1; fi
 
 mkdir -p "${BACKUP}/systemd" "${BACKUP}/web"
@@ -361,8 +365,35 @@ for suffix in ("-wal", "-shm"):
 os.replace(tmp, dst)
 PY
   [[ $? -eq 0 ]] || return 1
-  chown rcgeradores:rcgeradores "${DB_FILE}" 2>/dev/null || true
-  chmod 0640 "${DB_FILE}" 2>/dev/null || true
+  # Q01 rev 58: banco restaurado com dono/modo errados = API/worker sem acesso; é falha.
+  if ! chown rcgeradores:rcgeradores "${DB_FILE}" || ! chmod 0640 "${DB_FILE}"; then
+    echo "ERRO: banco restaurado, mas chown/chmod de ${DB_FILE} falhou." >&2
+    return 1
+  fi
+}
+
+# Q01 rev 58: a intenção é registrada ANTES do mv (EXISTED e SWAPPED), e o rollback descobre o
+# estado pelo que existe: um sinal entre o mv e o registro não deixa mais o runtime original
+# esquecido em <dir>.before-*.
+swap_aside() {  # swap_aside <VAR> <atual> <antigo>
+  local var="$1" cur="$2" old="$3"
+  rm -rf "${old:?}"
+  if [[ -e "${cur}" ]]; then printf -v "${var}_EXISTED" 1; else printf -v "${var}_EXISTED" 0; fi
+  printf -v "${var}_SWAPPED" 1
+  if [[ -e "${cur}" ]]; then mv "${cur}" "${old}"; fi
+}
+
+restore_aside() {  # restore_aside <VAR> <atual> <antigo> -> 0 só se o original voltou
+  local var="$1" cur="$2" old="$3" swapped existed
+  swapped="${var}_SWAPPED"; existed="${var}_EXISTED"
+  [[ "${!swapped}" -eq 1 ]] || return 0
+  if [[ -e "${old}" ]]; then
+    rm -rf "${cur:?}" && mv "${old}" "${cur}"
+  elif [[ "${!existed}" -eq 1 ]]; then
+    [[ -e "${cur}" ]]  # o mv não chegou a acontecer: o original continua no lugar
+  else
+    rm -rf "${cur:?}"  # não existia antes: remove o que o deploy criou
+  fi
 }
 
 # FAB-0106 A5: além de ERR, Ctrl-C (INT), kill (TERM) e queda da sessão SSH (HUP) no meio da
@@ -382,67 +413,87 @@ rollback() {
   trap - ERR
   trap '' INT TERM HUP  # um segundo sinal não interrompe o rollback já em curso
   set +e
+  # Q01 rev 58: cada passo é conferido; qualquer falha é listada e o script sai com 70
+  # (intervenção manual), nunca com "Rollback concluído".
+  local unit svc dir target
+  local -a failed=()
   echo; echo "========================================="; echo " FALHA - ROLLBACK TRANSACIONAL"; echo "========================================="
-  systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null || true
+  systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null
+  for unit in "${SWAP_SERVICES[@]}"; do unit_stopped "${unit}" || failed+=("${unit} não parou"); done
 
-  if [[ ${OUTPUT_SWAPPED} -eq 1 ]]; then rm -rf "${BASE}/.output"; [[ -d "${OLD_OUTPUT}" ]] && mv "${OLD_OUTPUT}" "${BASE}/.output"; fi
-  if [[ ${VENV_SWAPPED} -eq 1 ]]; then rm -rf "${BASE}/backend/.venv"; [[ -d "${OLD_VENV}" ]] && mv "${OLD_VENV}" "${BASE}/backend/.venv"; fi
-  if [[ ${READER_SWAPPED} -eq 1 ]]; then rm -rf "${BASE}/.rapid-reader"; [[ -d "${OLD_READER}" ]] && mv "${OLD_READER}" "${BASE}/.rapid-reader"; fi
+  restore_aside OUTPUT "${BASE}/.output" "${OLD_OUTPUT}" || failed+=("frontend .output (anterior em ${OLD_OUTPUT})")
+  restore_aside VENV "${BASE}/backend/.venv" "${OLD_VENV}" || failed+=("venv (anterior em ${OLD_VENV})")
+  restore_aside READER "${BASE}/.rapid-reader" "${OLD_READER}" || failed+=("leitor Rapid (anterior em ${OLD_READER})")
 
-  if [[ -n "${PREV_BRANCH}" ]]; then git -c safe.directory="${BASE}" -C "${BASE}" checkout -B "${PREV_BRANCH}" "${PREV_HEAD}" || true; else git -c safe.directory="${BASE}" -C "${BASE}" checkout --detach "${PREV_HEAD}" || true; fi
-  git -c safe.directory="${BASE}" -C "${BASE}" reset --hard "${PREV_HEAD}" || true
-  tar -C "${BASE}" -xzf "${BACKUP}/source-before.tgz" || true
+  if [[ -n "${PREV_BRANCH}" ]]; then
+    git -c safe.directory="${BASE}" -C "${BASE}" checkout -B "${PREV_BRANCH}" "${PREV_HEAD}" || failed+=("checkout ${PREV_HEAD}")
+  else
+    git -c safe.directory="${BASE}" -C "${BASE}" checkout --detach "${PREV_HEAD}" || failed+=("checkout ${PREV_HEAD}")
+  fi
+  git -c safe.directory="${BASE}" -C "${BASE}" reset --hard "${PREV_HEAD}" || failed+=("reset ${PREV_HEAD}")
+  tar -C "${BASE}" -xzf "${BACKUP}/source-before.tgz" || failed+=("código (source-before.tgz)")
 
-  for unit in "${STAGE}"/infrastructure/systemd/*.service; do rm -f "/etc/systemd/system/$(basename "${unit}")"; done
-  if [[ -d "${BACKUP}/systemd" ]]; then cp -a "${BACKUP}/systemd"/*.service /etc/systemd/system/ 2>/dev/null || true; fi
+  for unit in "${STAGE}"/infrastructure/systemd/*.service; do
+    rm -f "/etc/systemd/system/$(basename "${unit}")" || failed+=("remoção da unit $(basename "${unit}")")
+  done
+  if [[ -d "${BACKUP}/systemd" ]]; then
+    cp -a "${BACKUP}/systemd"/*.service /etc/systemd/system/ || failed+=("units systemd anteriores")
+  fi
 
   if [[ ${RAPID_NETWORK_APPLIED} -eq 1 ]]; then
     for svc in "${RAPID_NETWORK_SERVICES[@]}"; do
       dir="/etc/systemd/system/${svc}.service.d"
       target="${dir}/${RAPID_NETWORK_DROPIN}"
-      rm -f "${target}"
+      rm -f "${target}" || failed+=("remoção de ${target}")
       if grep -Fxq "${svc}" "${BACKUP}/rapid-network-existing.txt" 2>/dev/null; then
-        install -d -m 0755 "${dir}"
-        cp -a "${BACKUP}/rapid-network/${svc}.conf" "${target}" 2>/dev/null || true
+        { install -d -m 0755 "${dir}" && cp -a "${BACKUP}/rapid-network/${svc}.conf" "${target}"; } \
+          || failed+=("drop-in de rede ${svc}")
       fi
     done
   fi
-  systemctl daemon-reload || true
+  systemctl daemon-reload || failed+=("daemon-reload")
   if [[ ${RAPID_NETWORK_APPLIED} -eq 1 && -f "${BACKUP}/rapid-network-active.txt" ]]; then
     while IFS= read -r svc; do
       [[ -n "${svc}" ]] || continue
-      systemctl restart "${svc}.service" >/dev/null 2>&1 || true
+      systemctl restart "${svc}.service" >/dev/null 2>&1 || failed+=("religar ${svc}")
     done <"${BACKUP}/rapid-network-active.txt"
   fi
 
   if [[ -n "${DB_SNAPSHOT}" && -f "${DB_SNAPSHOT}" ]]; then
-    restore_db_snapshot || echo "ERRO: rollback SEM restaurar o banco; veja a mensagem acima." >&2
+    restore_db_snapshot || failed+=("banco (snapshot preservado em ${DB_SNAPSHOT})")
   fi
 
-  cp -a "${BACKUP}/rc-geradores.env" "${ENV_FILE}" 2>/dev/null || true
-  if [[ ${MARKER_EXISTED} -eq 1 && -f "${BACKUP}/deployed-commit-before" ]]; then cp -a "${BACKUP}/deployed-commit-before" /var/lib/rc-geradores/deployed-commit; else rm -f /var/lib/rc-geradores/deployed-commit; fi
+  cp -a "${BACKUP}/rc-geradores.env" "${ENV_FILE}" || failed+=("env")
+  if [[ ${MARKER_EXISTED} -eq 1 && -f "${BACKUP}/deployed-commit-before" ]]; then
+    cp -a "${BACKUP}/deployed-commit-before" /var/lib/rc-geradores/deployed-commit || failed+=("marcador deployed-commit")
+  else
+    rm -f /var/lib/rc-geradores/deployed-commit || failed+=("remoção do marcador deployed-commit")
+  fi
 
   if [[ "${WEB_TLS_MODE}" != "external_proxy" ]]; then
     if [[ ${NGINX_SITE_EXISTED} -eq 1 && -e "${BACKUP}/web/nginx-site-before" ]]; then
-      rm -f "${NGINX_SITE}"
-      cp -a "${BACKUP}/web/nginx-site-before" "${NGINX_SITE}" 2>/dev/null || true
+      { rm -f "${NGINX_SITE}" && cp -a "${BACKUP}/web/nginx-site-before" "${NGINX_SITE}"; } || failed+=("site nginx")
     else
-      rm -f "${NGINX_SITE}"
+      rm -f "${NGINX_SITE}" || failed+=("remoção do site nginx")
     fi
     if [[ ${NGINX_ENABLED_EXISTED} -eq 1 && -d "${BACKUP}/web/sites-enabled-before" ]]; then
-      rm -rf "${NGINX_ENABLED_DIR}"
-      cp -a "${BACKUP}/web/sites-enabled-before" "${NGINX_ENABLED_DIR}" 2>/dev/null || true
+      { rm -rf "${NGINX_ENABLED_DIR:?}" && cp -a "${BACKUP}/web/sites-enabled-before" "${NGINX_ENABLED_DIR}"; } \
+        || failed+=("sites-enabled")
     fi
     if [[ ${TLS_DIR_EXISTED} -eq 1 && -d "${BACKUP}/web/tls-before" ]]; then
-      rm -rf "${TLS_DIR}"
-      cp -a "${BACKUP}/web/tls-before" "${TLS_DIR}" 2>/dev/null || true
+      { rm -rf "${TLS_DIR:?}" && cp -a "${BACKUP}/web/tls-before" "${TLS_DIR}"; } || failed+=("TLS")
     else
-      rm -rf "${TLS_DIR}"
+      rm -rf "${TLS_DIR:?}" || failed+=("remoção do TLS novo")
     fi
-    nginx -t >/dev/null 2>&1 && systemctl restart nginx >/dev/null 2>&1 || true
+    { nginx -t >/dev/null 2>&1 && systemctl restart nginx >/dev/null 2>&1; } || failed+=("nginx")
   fi
 
-  systemctl start "${SERVICES[@]}" 2>/dev/null || true
+  systemctl start "${SERVICES[@]}" 2>/dev/null || failed+=("religar serviços RC")
+  if (( ${#failed[@]} )); then
+    echo "ERRO: ROLLBACK INCOMPLETO para ${PREV_HEAD}; intervenção manual necessária. Backup em ${BACKUP}." >&2
+    printf '  - falhou: %s\n' "${failed[@]}" >&2
+    exit "${ROLLBACK_FAILED_RC}"
+  fi
   echo "Rollback concluído para ${PREV_HEAD}."
 }
 
@@ -451,11 +502,16 @@ arm_rollback_traps
 
 log "PARANDO SERVIÇOS RC PARA TROCA DE RUNTIME"
 systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null || true
+for unit in "${SWAP_SERVICES[@]}"; do
+  unit_stopped "${unit}" || { rollback; fail "${unit} não parou; snapshot não seria autoritativo"; }
+done
 
 log "CRIANDO SNAPSHOT AUTORITATIVO APÓS INTERROMPER ESCRITAS"
 if [[ -f "${DB_FILE}" ]]; then
-  DB_SNAPSHOT="${BACKUP}/product-db-before.sqlite3"
-  python3 - "${DB_FILE}" "${DB_SNAPSHOT}" <<'PY'
+  # Q01 rev 58: o snapshot só passa a valer (DB_SNAPSHOT) depois de completo e conferido; um
+  # sinal no meio da cópia não pode fazer o rollback restaurar um arquivo parcial/vazio.
+  DB_SNAPSHOT_PARTIAL="${BACKUP}/product-db-before.sqlite3.partial"
+  python3 - "${DB_FILE}" "${DB_SNAPSHOT_PARTIAL}" <<'PY'
 import sqlite3, sys
 src, dst = sys.argv[1:3]
 a = sqlite3.connect(src); b = sqlite3.connect(dst)
@@ -467,7 +523,9 @@ finally: c.close()
 if rows != ["ok"]: raise SystemExit("snapshot SQLite inválido: " + "; ".join(rows))
 print("Snapshot SQLite pós-quiescência: OK")
 PY
-  chmod 0640 "${DB_SNAPSHOT}"
+  chmod 0640 "${DB_SNAPSHOT_PARTIAL}"
+  mv "${DB_SNAPSHOT_PARTIAL}" "${BACKUP}/product-db-before.sqlite3"
+  DB_SNAPSHOT="${BACKUP}/product-db-before.sqlite3"
 fi
 
 log "ALINHANDO CHECKOUT AO COMMIT ${COMMIT}"
@@ -476,9 +534,7 @@ git -c safe.directory="${BASE}" -C "${BASE}" reset --hard "${COMMIT}"
 [[ "$(git -c safe.directory="${BASE}" -C "${BASE}" rev-parse HEAD)" == "${COMMIT}" ]] || { rollback; fail "HEAD não ficou no commit solicitado"; }
 
 log "INSTALANDO VENV DO BACKEND"
-rm -rf "${OLD_VENV}"
-[[ -d "${BASE}/backend/.venv" ]] && mv "${BASE}/backend/.venv" "${OLD_VENV}"
-VENV_SWAPPED=1
+swap_aside VENV "${BASE}/backend/.venv" "${OLD_VENV}"
 if ! python3 -m venv "${BASE}/backend/.venv"; then rollback; fail "falha ao criar venv"; fi
 if ! "${BASE}/backend/.venv/bin/pip" install --disable-pip-version-check -r "${BASE}/backend/requirements.txt"; then rollback; fail "falha ao instalar dependências Python"; fi
 chown -R root:root "${BASE}/backend/.venv"
@@ -486,9 +542,7 @@ chmod -R u=rwX,go=rX "${BASE}/backend/.venv"
 
 log "COMPILANDO LEITOR RAPID"
 [[ -f "${SCADA_COMMON}" ]] || { rollback; fail "ScadaCommon.dll desapareceu durante o deploy"; }
-rm -rf "${OLD_READER}"
-[[ -d "${BASE}/.rapid-reader" ]] && mv "${BASE}/.rapid-reader" "${OLD_READER}"
-READER_SWAPPED=1
+swap_aside READER "${BASE}/.rapid-reader" "${OLD_READER}"
 mkdir -p "${BASE}/.rapid-reader"
 if ! dotnet build "${BASE}/rapid/reader/RcRapidReader.csproj" -c Release -o "${BASE}/.rapid-reader" -p:ScadaCommonPath="${SCADA_COMMON}" --nologo; then rollback; fail "falha ao compilar leitor Rapid"; fi
 find "$(dirname "${SCADA_COMMON}")" -maxdepth 1 -type f -name 'Scada*.dll' -exec cp --update=none {} "${BASE}/.rapid-reader/" \; 2>/dev/null || true
@@ -537,9 +591,8 @@ if ! preserve_previous_frontend_assets "${BASE}/.output" "${NEW_OUTPUT}"; then
 fi
 chown -R root:root "${NEW_OUTPUT}"
 chmod -R u=rwX,go=rX "${NEW_OUTPUT}"
-[[ -d "${BASE}/.output" ]] && mv "${BASE}/.output" "${OLD_OUTPUT}"
+swap_aside OUTPUT "${BASE}/.output" "${OLD_OUTPUT}"
 mv "${NEW_OUTPUT}" "${BASE}/.output"
-OUTPUT_SWAPPED=1
 
 if [[ "${WEB_TLS_MODE}" == "external_proxy" ]]; then
   log "PROXY EXTERNO — HTTPS NÃO SERÁ ALTERADO"
@@ -555,11 +608,11 @@ CONTROL_SOCKET="${RC_RAPID_CONTROL_SOCKET:-${CONTROL_SOCKET}}"
 WEB_TLS_MODE="${RC_WEB_TLS_MODE:-${WEB_TLS_MODE}}"
 
 log "APLICANDO POLÍTICA DE REDE RAPID SCADA"
+RAPID_NETWORK_APPLIED=1  # antes: aplicação parcial também é desfeita (backup feito antes)
 if ! bash "${BASE}/ops/configure_rapid_network.sh" --apply; then
   rollback
   fail "não foi possível aplicar política de rede do Rapid SCADA"
 fi
-RAPID_NETWORK_APPLIED=1
 
 log "REINICIANDO SERVIÇOS"
 START_SERVICES=(rc-geradores-api rc-geradores-provision rc-geradores-worker rc-geradores-frontend)
@@ -656,7 +709,8 @@ chmod 0640 /var/lib/rc-geradores/deployed-commit
 
 # A partir deste ponto a nova release foi integralmente validada.
 disarm_rollback_traps
-rm -rf "${OLD_OUTPUT}" "${OLD_VENV}" "${OLD_READER}"
+rm -rf "${OLD_OUTPUT:?}" "${OLD_VENV:?}" "${OLD_READER:?}" \
+  || echo "AVISO: release instalada, mas sobras ${OLD_OUTPUT}/${OLD_VENV}/${OLD_READER} não foram removidas." >&2
 
 if ! bash "${BASE}/ops/prune_deploy_backups.sh" "${BACKUP_ROOT}" "${RC_DEPLOY_BACKUP_RETENTION:-30}"; then
   echo "AVISO: falha ao aplicar retenção de backups de deploy; release permanece instalada." >&2
