@@ -2,8 +2,13 @@
 """Provisiona em lote controladoras DSE GenComm homologadas para leitura.
 
 O script nunca habilita comandos. Ele somente aceita Controller Packs DSE de
-produção cujo contrato seja estritamente read-only e reinicia o Rapid SCADA uma
-única vez ao final do lote.
+produção cujo contrato seja estritamente read-only.
+
+FAB-0109 M6: o lote abre UMA janela de mutação (service_guard.stop_for_mutation) antes do
+primeiro provisionamento com restart=False e a fecha no fim (restore_after_mutation): só os
+serviços que estavam ativos voltam; o Server volta com start depois de parado, o que recarrega
+o BaseDAT. Antes, provision(restart=False) recusava todo DSE com o Rapid ativo e o finally
+reiniciava o scadacomm6 mesmo sem nada aplicado.
 """
 
 from __future__ import annotations
@@ -11,9 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 BASE = Path(os.environ.get("RC_PROJECT_ROOT", "/opt/rc-geradores"))
@@ -23,6 +26,7 @@ sys.path.insert(0, str(BASE / "rapid/provisioning"))
 from app import db  # noqa: E402
 from app.controller_library import pack_for_model, pack_is_production_ready  # noqa: E402
 from provision_generator import provision  # noqa: E402
+from service_guard import restore_after_mutation, stop_for_mutation  # noqa: E402
 
 COMMAND_CAPABILITIES = (
     "start",
@@ -59,12 +63,6 @@ def _safe_read_only_pack(pack: dict | None) -> bool:
         and bool(rapid.get("channels"))
         and not any(bool(capabilities.get(name)) for name in COMMAND_CAPABILITIES)
     )
-
-
-def _restart_rapid() -> None:
-    subprocess.run(["systemctl", "start", "scadaserver6.service"], check=False)
-    time.sleep(2)
-    subprocess.run(["systemctl", "restart", "scadacomm6.service"], check=False)
 
 
 def main() -> int:
@@ -105,7 +103,8 @@ def main() -> int:
         "registrationOnly": [],
         "errors": [],
     }
-    provision_attempted = False
+    window_state: dict[str, bool] | None = None
+    window_failed = False
 
     try:
         for generator in generators:
@@ -138,10 +137,20 @@ def main() -> int:
                 )
                 continue
 
+            if window_failed:
+                report["errors"].append({**identity, "error": "janela de mutação não estabelecida"})
+                continue
+            if window_state is None:
+                try:
+                    # Para só o que está ativo; falha parcial já restaura o estado anterior.
+                    window_state = stop_for_mutation()
+                except Exception as exc:
+                    window_failed = True
+                    report["errors"].append(
+                        {**identity, "error": f"janela de mutação do Rapid não estabelecida: {exc}"}
+                    )
+                    continue
             try:
-                # O provisionador genérico pode parar os serviços antes de falhar.
-                # Marque a tentativa ANTES da chamada para garantir restauração no finally.
-                provision_attempted = True
                 result = provision(str(generator["id"]), restart=False)
                 report["provisioned"].append(
                     {
@@ -154,8 +163,11 @@ def main() -> int:
             except Exception as exc:  # relatório de lote; mantém os demais itens
                 report["errors"].append({**identity, "error": f"{type(exc).__name__}: {exc}"})
     finally:
-        if provision_attempted:
-            _restart_rapid()
+        if window_state is not None:
+            try:
+                restore_after_mutation(window_state)
+            except Exception as exc:  # noqa: BLE001 - relatado e rc != 0
+                report["errors"].append({"restore": f"{type(exc).__name__}: {exc}"})
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 1 if report["errors"] or missing else 0

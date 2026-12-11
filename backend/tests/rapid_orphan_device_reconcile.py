@@ -237,3 +237,14 @@ assert files_state() == before_files
 print("Depois da reconciliação a retirada oficial do G-169 segue (sem tocar o Rapid): OK")
 
 print("RC Geradores reconciliação de Device órfão (FAB-0097 R3): OK")
+
+# FAB-0109 M6: lote DSE GenComm com janela de mutação única (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rapid_dse_batch_window.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Lote DSE com janela de mutação única (FAB-0109 M6): OK")
