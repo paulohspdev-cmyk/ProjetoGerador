@@ -294,3 +294,82 @@ _h08 = _ka_subprocess.run(
 )
 assert _h08.returncode == 0, _h08.stdout
 print("SQLite e status fora do event loop (RCG-07 Setor 4.4 / H08): OK")
+
+# RCG-07 FAB-0091(d): sd_notify READY/WATCHDOG/STOPPING (processo separado: monkeypatch do main).
+import subprocess as _sd_subprocess  # noqa: E402
+import sys as _sd_sys  # noqa: E402
+
+_sd = _sd_subprocess.run(
+    [_sd_sys.executable, str(Path(__file__).resolve().parent / "bridge_sd_notify.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=_sd_subprocess.PIPE,
+    stderr=_sd_subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert _sd.returncode == 0, _sd.stdout
+print("sd_notify da bridge (RCG-07 FAB-0091 d): OK")
+
+# RCG-07 Setor 4 (6) / L02: erro de um gerador/porta não congela o status (processo separado).
+_l02 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_status_isolation.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _l02.returncode == 0, _l02.stdout
+print("Status isolado por gerador/porta (RCG-07 Setor 4.6 / L02): OK")
+
+# RCG-07 Setor 4 (7) / I4: parada dos sockets de controle com prazo (processo separado).
+_i4 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_control_stop.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _i4.returncode == 0, _i4.stdout
+print("Parada dos sockets de controle com prazo (RCG-07 Setor 4.7 / I4): OK")
+
+# Q01 rev.40: parada com comando em curso responde explicitamente (processo separado).
+_i4c = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_control_stop_command.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _i4c.returncode == 0, _i4c.stdout
+print("Parada com comando em curso: indeterminate/notSent explícitos (Q01 rev.40): OK")
+
+# Q01 rev.41: IG4 LAB no mesmo diário de comandos (processo separado).
+_lab = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_ig4_lab_journal.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _lab.returncode == 0, _lab.stdout
+print("IG4 LAB no diário de comandos (Q01 rev.41): OK")
+
+# RCG-07 Setor 4 (8) / P4: log de conexão perdida sem repetição (processo separado).
+_p4 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_loss_log.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _p4.returncode == 0, _p4.stdout
+print("Log de conexão perdida sem repetição (RCG-07 Setor 4.8 / P4): OK")
+
+# RCG-07 Setor 4 (9) / RK05: admissão com >= 1000 portas (processo separado).
+_rk05 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_admission_scale.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _rk05.returncode == 0, _rk05.stdout
+print("Admissão com >= 1000 portas (RCG-07 Setor 4.9 / RK05): OK")
+
+# RCG-07 Setor 4 (10): métricas do contrato v1 no status (processo separado).
+_mv1 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_metrics_v1.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _mv1.returncode == 0, _mv1.stdout
+print("Métricas do contrato v1 no status (RCG-07 Setor 4.10): OK")
