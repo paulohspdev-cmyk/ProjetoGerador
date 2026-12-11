@@ -126,10 +126,10 @@ def reevaluate_admission_cap(reason: str = "") -> int:
     admission_overload.update(cap=cap, waiting=admission_waiting_total)
     return cap
 ADMISSION_READ_CYCLE = 10.0  # ciclo de "ainda em espera" (touch) do modem em admissão
-UNIT_BACKOFF_BASE = max(0.5, float(os.environ.get("RC_RAPID_UNIT_BACKOFF_BASE", "5")))
+UNIT_BACKOFF_BASE = bridge._env_float("RC_RAPID_UNIT_BACKOFF_BASE", 5.0, 0.5, 3600.0)  # FAB-0109 M16
 UNIT_BACKOFF_MAX = max(
     UNIT_BACKOFF_BASE,
-    float(os.environ.get("RC_RAPID_UNIT_BACKOFF_MAX", "30")),
+    bridge._env_float("RC_RAPID_UNIT_BACKOFF_MAX", 30.0, 0.5, 3600.0),
 )
 
 FRAMING_MODBUS_TCP = "modbus_tcp"
@@ -1293,7 +1293,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         # começa zerada, com drenagem até silêncio antes do 1º envio. Sonda sem resposta: X segue
         # bloqueado, sem reabrir (escravo mudo não faz a porta oscilar). Sem sonda distinguível:
         # falha fechada (exceção 11, nada enviado). Estado vinculado ao par reader/writer.
-        quiet_ms = float(os.environ.get("RC_RAPID_RTU_QUIET_MS", "300") or 300)
+        quiet_ms = bridge._env_float("RC_RAPID_RTU_QUIET_MS", 300.0, 50.0, 2000.0)  # FAB-0109 M16
         self.rtu_quiet = min(2.0, max(0.05, quiet_ms / 1000.0))
         self.rtu_drain_limit = max(1.0, self.rtu_timeout + 2 * self.rtu_quiet)
         self._rtu_state_reader = None
