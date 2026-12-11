@@ -262,6 +262,21 @@ cd /opt/rc-geradores
 sudo bash ops/install.sh --enable-control
 ```
 
+Esse comando vale só numa **VM limpa**, com `/opt/rc-geradores` ausente ou vazio. O `install.sh`
+recusa com código 4, sem alterar nada, nestes casos:
+- VM já instalada: marcador `/var/lib/rc-geradores/deployed-commit` ou checkout git;
+- destino com qualquer conteúdo.
+
+O instalador nunca apaga o destino. Para habilitar o controle depois da instalação:
+
+1. Defina `RC_ENABLE_IG200_CONTROL=1` em `/etc/rc-geradores.env`.
+2. Aplique com `sudo bash /opt/rc-geradores/ops/deploy_release.sh <SHA-implantado>`. O deploy é
+   transacional, com backup e rollback, e os serviços leem o env pelo `EnvironmentFile`.
+
+O procedimento operacional está em `docs/technical/BRIDGE_RUNBOOK.md`. Se algum serviço não parar,
+o deploy e o rollback abortam sem alterar runtime, código ou banco, religam só os serviços que
+estavam ativos antes do deploy e saem com erro. Um rollback incompleto sai com código 70 e lista o que falhou.
+
 Isso habilita o executor privilegiado atualmente homologado para o **InteliGen 200**. A autorização não é inferida pela tela nem pelo modelo: cada ação exige simultaneamente `capabilities.<ação>=true`, contrato `commands.<ação>` no Controller Pack v4, pack `field_validated`, binding coerente, equipamento alcançável, RBAC e confirmação explícita. A infraestrutura reconhece START, STOP, AUTO, MANUAL, TEST, MCB OPEN/CLOSE, GCB OPEN/CLOSE e paralelismo, mas qualquer ação sem contrato físico homologado permanece fail-closed.
 
 ## Provisionamento e ciclo de vida

@@ -24,6 +24,7 @@ TLS_SELF_SIGNED=0
 WEB_TLS_MODE_OVERRIDE=""
 EXTERNAL_PROXY_CIDRS_OVERRIDE=""
 PUBLIC_BASE_URL_OVERRIDE=""
+INSTALLED_MARKER="/var/lib/rc-geradores/deployed-commit"
 
 usage() {
   cat <<'EOF'
@@ -150,6 +151,31 @@ if [[ -n "$ADMIN_PASSWORD_FILE" ]]; then
   }
 fi
 
+# FAB-0106 A6 (decisão M01 após Q01 rev 59): este script é só para VM LIMPA. Numa VM já
+# instalada ele fazia git pull da main, recriava o venv, migrava e apagava o leitor Rapid com os
+# serviços ativos, sem backup nem rollback, e reescrevia nftables/Nginx. Agora recusa SEMPRE,
+# antes de qualquer alteração; código novo e reconfiguração vão pelo deploy transacional.
+existing_installation() {
+  # Instalada = marcador, checkout git OU destino existente e não vazio (qualquer conteúdo, ou um
+  # arquivo/link no lugar do diretório): nunca se instala/clona por cima nem se apaga o destino.
+  [[ -f "$INSTALLED_MARKER" || -d "$BASE/.git" ]] && return 0
+  [[ -e "$BASE" || -L "$BASE" ]] || return 1
+  [[ -d "$BASE" && ! -L "$BASE" ]] || return 0
+  [[ -n "$(ls -A "$BASE" 2>/dev/null)" ]] || [[ ! -r "$BASE" ]]
+}
+
+refuse_existing_installation() {
+  existing_installation || return 0
+  echo "ERRO: RC Geradores já instalado ou destino ocupado: $BASE (marcador $INSTALLED_MARKER," >&2
+  echo "  checkout git, ou destino existente e não vazio)." >&2
+  echo "  Nada foi alterado: install.sh é só para VM limpa (destino ausente ou vazio)." >&2
+  echo "  Atualizar código/configuração: sudo bash $BASE/ops/deploy_release.sh <ref> (transacional," >&2
+  echo "  com backup e rollback). Procedimento: docs/technical/BRIDGE_RUNBOOK.md." >&2
+  return 4
+}
+
+refuse_existing_installation || exit $?
+
 export DEBIAN_FRONTEND=noninteractive
 VM_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 
@@ -241,13 +267,13 @@ for file in \
 done
 systemctl daemon-reload
 
-echo "[3/15] Baixando/atualizando ProjetoGerador..."
-if [[ -d "$BASE/.git" ]]; then
-  git -C "$BASE" fetch origin main
-  git -C "$BASE" checkout main
-  git -C "$BASE" pull --ff-only origin main
+echo "[3/15] Baixando ProjetoGerador..."
+if existing_installation; then
+  # Inalcançável (recusado no início); defesa extra: nunca atualiza, apaga nem clona por cima.
+  echo "ERRO: instalação existente em $BASE; nada será apagado nem clonado." >&2
+  exit 4
 else
-  rm -rf "$BASE"
+  # Destino ausente ou vazio (garantido pela recusa): o clone nunca apaga nada.
   git clone --branch main --single-branch "$REPO" "$BASE"
 fi
 
