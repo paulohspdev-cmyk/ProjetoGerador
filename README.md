@@ -262,9 +262,13 @@ cd /opt/rc-geradores
 sudo bash ops/install.sh --reapply --enable-control
 ```
 
-Numa VM já instalada o instalador exige `--reapply`: faz backup do banco e do env em
-`/var/lib/rc-geradores/backups/reapply-*` antes de qualquer mudança e **não** atualiza o
-código. Código novo entra só por `ops/deploy_release.sh`, que é transacional e tem rollback.
+Numa VM já instalada o instalador exige `--reapply`. A reaplicação para os serviços RC
+(parada confirmada; se algum não parar, aborta sem alterar nada), faz backup completo em
+`/var/lib/rc-geradores/reapply-backups/reapply-*` (código, banco, env, venv/leitor/frontend,
+units, rede, web e configuração do Rapid) e, se qualquer passo falhar ou a sessão cair,
+restaura tudo e religa os serviços. Ela **não** atualiza o código: código novo entra só por
+`ops/deploy_release.sh`, que é transacional. Marcador de instalação sem checkout git é
+recusado e exige intervenção manual.
 
 Isso habilita o executor privilegiado atualmente homologado para o **InteliGen 200**. A autorização não é inferida pela tela nem pelo modelo: cada ação exige simultaneamente `capabilities.<ação>=true`, contrato `commands.<ação>` no Controller Pack v4, pack `field_validated`, binding coerente, equipamento alcançável, RBAC e confirmação explícita. A infraestrutura reconhece START, STOP, AUTO, MANUAL, TEST, MCB OPEN/CLOSE, GCB OPEN/CLOSE e paralelismo, mas qualquer ação sem contrato físico homologado permanece fail-closed.
 

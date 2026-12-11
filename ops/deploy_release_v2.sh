@@ -318,12 +318,28 @@ tar --exclude='.git' --exclude='node_modules' --exclude='.output*' --exclude='ba
 
 echo "Backup: ${BACKUP}"
 
+unit_stopped() {
+  # Parada confirmada pelo estado real (não pelo código de saída do stop): só inactive/failed.
+  local state
+  state="$(systemctl show -p ActiveState --value "$1" 2>/dev/null)" || return 1
+  [[ "${state}" == "inactive" || "${state}" == "failed" ]]
+}
+
 restore_db_snapshot() {
   # FAB-0106 A4: a bridge também grava no SQLite (traffic_store). Quando o deploy a preserva,
   # ela fica fora de SWAP_SERVICES e segue com o banco aberto: trocar o arquivo e apagar
   # -wal/-shm sob ela perde escritas e pode deixar um WAL órfão sobre o snapshot. Para a
-  # bridge ANTES de restaurar; o rollback religa todos os SERVICES no fim.
+  # bridge ANTES de restaurar e, se ela (ou qualquer serviço que grava) não parar, ABORTA sem
+  # tocar no banco (Q01 rev 56). O rollback religa todos os SERVICES no fim.
+  local unit
   systemctl stop rc-geradores-bridge 2>/dev/null || true
+  for unit in rc-geradores-bridge "${SWAP_SERVICES[@]}"; do
+    if ! unit_stopped "${unit}"; then
+      echo "ERRO: ${unit} não parou; banco NÃO restaurado (snapshot preservado em ${DB_SNAPSHOT})." >&2
+      echo "      Intervenção manual: pare o serviço e restaure o snapshot." >&2
+      return 1
+    fi
+  done
   python3 - "${DB_SNAPSHOT}" "${DB_FILE}" <<'PY'
 import os, shutil, sqlite3, sys
 src, dst = sys.argv[1:3]
@@ -344,6 +360,7 @@ for suffix in ("-wal", "-shm"):
         pass
 os.replace(tmp, dst)
 PY
+  [[ $? -eq 0 ]] || return 1
   chown rcgeradores:rcgeradores "${DB_FILE}" 2>/dev/null || true
   chmod 0640 "${DB_FILE}" 2>/dev/null || true
 }
@@ -399,7 +416,7 @@ rollback() {
   fi
 
   if [[ -n "${DB_SNAPSHOT}" && -f "${DB_SNAPSHOT}" ]]; then
-    restore_db_snapshot
+    restore_db_snapshot || echo "ERRO: rollback SEM restaurar o banco; veja a mensagem acima." >&2
   fi
 
   cp -a "${BACKUP}/rc-geradores.env" "${ENV_FILE}" 2>/dev/null || true
