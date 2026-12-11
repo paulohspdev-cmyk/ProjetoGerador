@@ -29,3 +29,6 @@ assert job["id"] == "job-daily-full-backup", job
 assert int(job["interval_seconds"]) == 3600, job
 print("Periodic backup schedule: OK")
 PY
+
+# FAB-0109 M10: set_env grava valores com aspas (lidos por source como root).
+bash "${BASE}/ops/test_set_env_quoting.sh"

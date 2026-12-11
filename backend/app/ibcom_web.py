@@ -15,23 +15,26 @@ import logging
 import json
 from pathlib import Path
 
+from .env_values import env_float
+
 LOG = logging.getLogger("rc.ibcom_web")
 _STATUS_FILE = Path(os.environ.get("RC_IBCOM_WEB_STATUS_FILE", "/var/lib/rc-geradores/ibcom-web-status.json"))
 
-_CACHE_TTL = max(3.0, float(os.environ.get("RC_IBCOM_WEB_CACHE_TTL", "5")))
-_STALE_AFTER = max(_CACHE_TTL * 3, float(os.environ.get("RC_IBCOM_WEB_STALE_SECONDS", "20")))
-_RETRY_AFTER = max(10.0, float(os.environ.get("RC_IBCOM_WEB_RETRY_SECONDS", "60")))
+# FAB-0109 M16: valores do ambiente finitos e limitados (env_float).
+_CACHE_TTL = env_float("RC_IBCOM_WEB_CACHE_TTL", 5.0, 3.0, 300.0)
+_STALE_AFTER = max(_CACHE_TTL * 3, env_float("RC_IBCOM_WEB_STALE_SECONDS", 20.0, 5.0, 3600.0))
+_RETRY_AFTER = env_float("RC_IBCOM_WEB_RETRY_SECONDS", 60.0, 10.0, 3600.0)
 # Incidente FAB-0071: falhas seguidas espaçam a nova tentativa (60 s, 120 s, 240 s, ... até
 # RC_IBCOM_WEB_RETRY_MAX_SECONDS) e cada página tem teto de bytes e de tempo total.
-_RETRY_MAX = max(_RETRY_AFTER, float(os.environ.get("RC_IBCOM_WEB_RETRY_MAX_SECONDS", "300")))
+_RETRY_MAX = max(_RETRY_AFTER, env_float("RC_IBCOM_WEB_RETRY_MAX_SECONDS", 300.0, 10.0, 86400.0))
 _PAGE_MAX_BYTES = 256 * 1024
 # Prazo TOTAL por requisição (connect + cabeçalhos + corpo), monotônico. FAB-0076 mediu
 # TTFB de até 3,61 s no G-127, acima do antigo timeout de 3,5 s por recv.
-_PAGE_DEADLINE = max(2.0, float(os.environ.get("RC_IBCOM_WEB_PAGE_DEADLINE_SECONDS", "8")))
+_PAGE_DEADLINE = env_float("RC_IBCOM_WEB_PAGE_DEADLINE_SECONDS", 8.0, 2.0, 60.0)
 _RETRY_MAX_EXPONENT = 10
 # "Too many other clients connected": IB-COM ocupado (slot de outro cliente), não falha de
 # comunicação. Nova tentativa curta, sem contar como falha nem aumentar o backoff.
-_BUSY_RETRY = max(5.0, float(os.environ.get("RC_IBCOM_WEB_BUSY_RETRY_SECONDS", "15")))
+_BUSY_RETRY = env_float("RC_IBCOM_WEB_BUSY_RETRY_SECONDS", 15.0, 5.0, 600.0)
 _host_locks: dict[str, threading.Lock] = {}
 _host_locks_guard = threading.Lock()
 

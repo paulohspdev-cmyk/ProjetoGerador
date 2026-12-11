@@ -25,6 +25,11 @@ WEB_TLS_MODE_OVERRIDE=""
 EXTERNAL_PROXY_CIDRS_OVERRIDE=""
 PUBLIC_BASE_URL_OVERRIDE=""
 INSTALLED_MARKER="/var/lib/rc-geradores/deployed-commit"
+# FAB-0109 M14: SHA-256 dos downloads executados como root (sem valor embutido: o operador
+# informa o hash publicado/conferido; a instalação recusa sem ele, antes de alterar a VM).
+RAPID_ZIP_SHA256="${RC_RAPID_ZIP_SHA256:-}"
+NODESOURCE_SETUP_SHA256="${RC_NODESOURCE_SETUP_SHA256:-}"
+MS_PROD_DEB_SHA256="${RC_MS_PROD_DEB_SHA256:-}"
 
 usage() {
   cat <<'EOF'
@@ -45,6 +50,11 @@ Opções:
   --ig200-port PORTA            porta TCP reversa externa (padrão 15001)
   --ig200-unit UNIT             Modbus Unit ID (padrão 2)
   --ig200-device DEVICE         Rapid Device (padrão 200)
+  --rapid-sha256 HEX            SHA-256 do zip do Rapid SCADA (ou RC_RAPID_ZIP_SHA256)
+  --nodesource-sha256 HEX       SHA-256 do setup_22.x da NodeSource, se o Node 22 faltar
+                                (ou RC_NODESOURCE_SETUP_SHA256)
+  --ms-deb-sha256 HEX           SHA-256 do packages-microsoft-prod.deb, se o apt não tiver o
+                                .NET 8 (ou RC_MS_PROD_DEB_SHA256)
   -h, --help                    mostra esta ajuda
 
 Instala em VM Ubuntu limpa:
@@ -77,6 +87,9 @@ while [[ $# -gt 0 ]]; do
     --external-proxy-cidrs) EXTERNAL_PROXY_CIDRS_OVERRIDE="${2:?Informe o IP/CIDR do NPM}"; shift 2 ;;
     --public-base-url) PUBLIC_BASE_URL_OVERRIDE="${2:?Informe a URL HTTPS pública}"; shift 2 ;;
     --skip-initial-generator) SKIP_INITIAL_GENERATOR=1; shift ;;
+    --rapid-sha256) RAPID_ZIP_SHA256="${2:?Informe o SHA-256}"; shift 2 ;;
+    --nodesource-sha256) NODESOURCE_SETUP_SHA256="${2:?Informe o SHA-256}"; shift 2 ;;
+    --ms-deb-sha256) MS_PROD_DEB_SHA256="${2:?Informe o SHA-256}"; shift 2 ;;
     --ig200-tag) IG200_TAG="${2:?Informe a tag}"; shift 2 ;;
     --ig200-name) IG200_NAME="${2:?Informe o nome}"; shift 2 ;;
     --ig200-site) IG200_SITE="${2:?Informe o site}"; shift 2 ;;
@@ -176,6 +189,52 @@ refuse_existing_installation() {
 
 refuse_existing_installation || exit $?
 
+# FAB-0109 M14: nada baixado é executado/instalado sem conferir o SHA-256 informado.
+valid_sha256() { [[ "${1,,}" =~ ^[0-9a-f]{64}$ ]]; }
+verify_sha256() {  # arquivo, hash esperado, opção para informar
+  local file="$1" expected="${2,,}" option="$3" actual
+  valid_sha256 "$expected" || { echo "ERRO: informe $option com o SHA-256 de $(basename "$file")." >&2; exit 5; }
+  actual="$(sha256sum "$file" | awk '{print $1}')"
+  [[ "$actual" == "$expected" ]] || {
+    echo "ERRO: SHA-256 de $(basename "$file") não confere (obtido $actual, esperado $expected); nada instalado com ele." >&2
+    exit 5
+  }
+}
+rapid_needs_install() { [[ ! -f /opt/scada/ScadaComm/Config/ScadaCommConfig.xml || ! -f /opt/scada/BaseDAT/cnl.dat ]]; }
+NODE_MAJOR=0
+if command -v node >/dev/null 2>&1; then
+  NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
+fi
+# Recusa antes de qualquer alteração quando um download obrigatório não tem hash válido.
+if rapid_needs_install && ! valid_sha256 "$RAPID_ZIP_SHA256"; then
+  echo "ERRO: o Rapid SCADA será baixado; informe --rapid-sha256 (SHA-256 do zip ${RAPID_VERSION}). Nada foi alterado." >&2
+  exit 5
+fi
+if (( NODE_MAJOR < 22 )) && ! valid_sha256 "$NODESOURCE_SETUP_SHA256"; then
+  echo "ERRO: o Node 22 será instalado pela NodeSource; informe --nodesource-sha256. Nada foi alterado." >&2
+  exit 5
+fi
+# Q01 rev 73: o caso .NET também é decidido antes do 1º apt mutável. Sem .NET 8 e sem candidato
+# dotnet-sdk-8.0 nas listas do apt (leitura, sem apt-get update), o .deb da Microsoft será
+# baixado: o hash é exigido já aqui, não depois de instalar pacotes.
+DOTNET8_SDK=0
+DOTNET8_RUNTIME=0
+if command -v dotnet >/dev/null 2>&1; then
+  dotnet --list-sdks 2>/dev/null | grep -q '^8\.' && DOTNET8_SDK=1 || true
+  dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.NETCore.App 8\.' && DOTNET8_RUNTIME=1 || true
+fi
+dotnet_apt_candidate() {
+  local candidate
+  candidate="$(apt-cache policy dotnet-sdk-8.0 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+  [[ -n "$candidate" && "$candidate" != "(none)" ]]
+}
+if (( DOTNET8_SDK == 0 || DOTNET8_RUNTIME == 0 )) && ! dotnet_apt_candidate && ! valid_sha256 "$MS_PROD_DEB_SHA256"; then
+  echo "ERRO: .NET 8 ausente e o apt não oferece dotnet-sdk-8.0; o pacote da Microsoft será baixado:" >&2
+  echo "  informe --ms-deb-sha256 (ou rode apt-get update e tente de novo). Nada foi alterado." >&2
+  exit 5
+fi
+# FIM da pré-checagem M14 (nada foi alterado até aqui).
+
 export DEBIAN_FRONTEND=noninteractive
 VM_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 
@@ -196,27 +255,24 @@ if [[ "$WEB_TLS_MODE" != "external_proxy" ]]; then
 fi
 apt-get install -y "${SYSTEM_PACKAGES[@]}"
 
-NODE_MAJOR=0
-if command -v node >/dev/null 2>&1; then
-  NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
-fi
 if (( NODE_MAJOR < 22 )); then
   curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/nodesource_setup.sh
+  verify_sha256 /tmp/nodesource_setup.sh "$NODESOURCE_SETUP_SHA256" --nodesource-sha256
   bash /tmp/nodesource_setup.sh
   apt-get install -y nodejs
 fi
 
-DOTNET8_SDK=0
-DOTNET8_RUNTIME=0
-if command -v dotnet >/dev/null 2>&1; then
-  dotnet --list-sdks 2>/dev/null | grep -q '^8\.' && DOTNET8_SDK=1 || true
-  dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.NETCore.App 8\.' && DOTNET8_RUNTIME=1 || true
-fi
 if (( DOTNET8_SDK == 0 || DOTNET8_RUNTIME == 0 )); then
   if ! apt-get install -y dotnet-sdk-8.0; then
+    valid_sha256 "$MS_PROD_DEB_SHA256" || {
+      echo "ERRO: apt-get install dotnet-sdk-8.0 falhou e o fallback (.deb da Microsoft) exige --ms-deb-sha256." >&2
+      echo "  Os pacotes do passo [1/15] já foram instalados (idempotentes); rode de novo com o hash." >&2
+      exit 5
+    }
     . /etc/os-release
     curl -fsSL "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb" \
       -o /tmp/packages-microsoft-prod.deb
+    verify_sha256 /tmp/packages-microsoft-prod.deb "$MS_PROD_DEB_SHA256" --ms-deb-sha256
     dpkg -i /tmp/packages-microsoft-prod.deb
     apt-get update
     apt-get install -y dotnet-sdk-8.0
@@ -232,10 +288,11 @@ dotnet --list-sdks | grep -q '^8\.' || { echo "ERRO: .NET SDK 8 não ficou dispo
 dotnet --list-runtimes | grep -q '^Microsoft.NETCore.App 8\.' || { echo "ERRO: .NET Runtime 8 não ficou disponível." >&2; exit 3; }
 
 echo "[2/15] Instalando/validando Rapid SCADA ${RAPID_VERSION}..."
-if [[ ! -f /opt/scada/ScadaComm/Config/ScadaCommConfig.xml || ! -f /opt/scada/BaseDAT/cnl.dat ]]; then
+if rapid_needs_install; then
   rm -rf "$TMP"
   mkdir -p "$TMP/pkg"
   curl -fL "$RAPID_URL" -o "$TMP/rapidscada.zip"
+  verify_sha256 "$TMP/rapidscada.zip" "$RAPID_ZIP_SHA256" --rapid-sha256
   unzip -tq "$TMP/rapidscada.zip"
   unzip -q "$TMP/rapidscada.zip" -d "$TMP/pkg"
   DEB="$(find "$TMP/pkg" -type f -name 'rapidscada_*_all.deb' | head -n1 || true)"
@@ -316,12 +373,26 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 set_env() {
-  local key="$1" value="$2"
-  if grep -q "^${key}=" "$ENV_FILE"; then
-    sed -i "s|^${key}=.*|${key}=${value}|" "$ENV_FILE"
-  else
-    printf '%s=%s\n' "$key" "$value" >>"$ENV_FILE"
-  fi
+  # FAB-0109 M10: o env é lido com `source` como root (deploy, preflight, status) e pelo systemd.
+  # Antes o valor ia cru: espaço abortava install/deploy, `|`/`&` quebravam o sed e `$(...)`
+  # executaria no próximo source. Agora: KEY='valor' (literal no bash e no systemd), troca
+  # feita por awk com ENVIRON (sem interpretar o valor), arquivo regravado atomicamente com o
+  # mesmo dono/modo. Aspa simples ou quebra de linha no valor: recusado.
+  local key="$1" value="$2" tmp
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "ERRO: nome de variável inválido: $key" >&2; exit 1; }
+  case "$value" in
+    *"'"*|*$'\n'*|*$'\r'*) echo "ERRO: $key contém aspa simples ou quebra de linha; não gravado" >&2; exit 1 ;;
+  esac
+  tmp="$(mktemp "${ENV_FILE}.XXXXXX")"
+  SET_ENV_KEY="$key" SET_ENV_LINE="${key}='${value}'" awk '
+    BEGIN { prefix = ENVIRON["SET_ENV_KEY"] "="; line = ENVIRON["SET_ENV_LINE"] }
+    index($0, prefix) == 1 { if (!done) print line; done = 1; next }
+    { print }
+    END { if (!done) print line }
+  ' "$ENV_FILE" >"$tmp" || { rm -f "$tmp"; exit 1; }
+  chmod --reference="$ENV_FILE" "$tmp" && chown --reference="$ENV_FILE" "$tmp" \
+    || { rm -f "$tmp"; echo "ERRO: não foi possível preservar dono/modo de $ENV_FILE" >&2; exit 1; }
+  mv -f "$tmp" "$ENV_FILE"
 }
 
 set_env RC_PROJECT_ROOT "$BASE"

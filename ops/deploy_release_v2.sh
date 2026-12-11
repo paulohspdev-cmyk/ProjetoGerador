@@ -7,7 +7,12 @@ REF="${1:-origin/main}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 STAGE="/tmp/rc-geradores-deploy-${STAMP}"
 BACKUP_ROOT="/var/lib/rc-geradores/backups"
-BACKUP="${BACKUP_ROOT}/deploy-${STAMP}"
+# FAB-0109 M13: o backup de deploy (env, units, banco, código) é lido pelo rollback COMO ROOT e
+# copiado para /etc. Ele ficava em BACKUP_ROOT, que pertence a rcgeradores: o usuário de serviço
+# podia trocar o diretório e escalar para root no próximo rollback. Agora fica fora de
+# /var/lib/rc-geradores, num diretório só do root (0700).
+DEPLOY_BACKUP_ROOT="${RC_DEPLOY_BACKUP_ROOT:-/var/backups/rc-geradores-deploy}"
+BACKUP="${DEPLOY_BACKUP_ROOT}/deploy-${STAMP}"
 NEW_OUTPUT="${BASE}/.output.new-${STAMP}"
 OLD_OUTPUT="${BASE}/.output.before-${STAMP}"
 OLD_VENV="${BASE}/backend/.venv.before-${STAMP}"
@@ -159,7 +164,7 @@ CONTROL_SOCKET="${RC_RAPID_CONTROL_SOCKET:-${CONTROL_SOCKET}}"
 DB_FILE="${RC_DB_FILE:-${RC_DATA_DIR:-/var/lib/rc-geradores}/rc-geradores.db}"
 WEB_TLS_MODE="${RC_WEB_TLS_MODE:-${WEB_TLS_MODE}}"
 
-REQUIRED_CMDS=(git tar npm node curl systemctl runuser ss python3 dotnet install cp mv hostname id find awk)
+REQUIRED_CMDS=(git tar npm node curl systemctl runuser ss python3 dotnet install cp mv hostname id find awk stat dirname)
 if [[ "${WEB_TLS_MODE}" != "external_proxy" ]]; then REQUIRED_CMDS+=(nginx openssl); fi
 for cmd in "${REQUIRED_CMDS[@]}"; do
   command -v "${cmd}" >/dev/null 2>&1 || fail "comando obrigatório não encontrado: ${cmd}"
@@ -271,7 +276,16 @@ log "BACKUP TRANSACIONAL DA PRODUÇÃO"
 # não privilegiado. Se o primeiro deploy o criar como root, os backups
 # agendados falham com EACCES.
 install -d -m 0750 -o rcgeradores -g rcgeradores "${BACKUP_ROOT}"
-install -d -m 0750 -o root -g rcgeradores "${BACKUP}"
+case "${DEPLOY_BACKUP_ROOT}/" in
+  /var/lib/rc-geradores/*) fail "RC_DEPLOY_BACKUP_ROOT não pode ficar sob /var/lib/rc-geradores (dono rcgeradores)" ;;
+esac
+[[ ! -L "${DEPLOY_BACKUP_ROOT}" ]] || fail "${DEPLOY_BACKUP_ROOT} é link simbólico"
+install -d -m 0700 -o root -g root "${DEPLOY_BACKUP_ROOT}"
+[[ "$(stat -c '%U:%G:%a' "${DEPLOY_BACKUP_ROOT}")" == "root:root:700" ]] \
+  || fail "${DEPLOY_BACKUP_ROOT} deveria ser root:root 0700"
+[[ "$(stat -c '%U' "$(dirname "${DEPLOY_BACKUP_ROOT}")")" == "root" ]] \
+  || fail "pai de ${DEPLOY_BACKUP_ROOT} deveria pertencer ao root"
+install -d -m 0700 -o root -g root "${BACKUP}"
 printf '%s\n' "${PREV_HEAD}" >"${BACKUP}/git-head-before"
 printf '%s\n' "${PREV_BRANCH}" >"${BACKUP}/git-branch-before"
 cp -a "${ENV_FILE}" "${BACKUP}/rc-geradores.env"
@@ -753,7 +767,9 @@ disarm_rollback_traps
 rm -rf "${OLD_OUTPUT:?}" "${OLD_VENV:?}" "${OLD_READER:?}" \
   || echo "AVISO: release instalada, mas sobras ${OLD_OUTPUT}/${OLD_VENV}/${OLD_READER} não foram removidas." >&2
 
-if ! bash "${BASE}/ops/prune_deploy_backups.sh" "${BACKUP_ROOT}" "${RC_DEPLOY_BACKUP_RETENTION:-30}"; then
+# Também poda os deploy-* antigos de BACKUP_ROOT (antes do M13) até a mesma retenção.
+if ! { bash "${BASE}/ops/prune_deploy_backups.sh" "${DEPLOY_BACKUP_ROOT}" "${RC_DEPLOY_BACKUP_RETENTION:-30}" \
+       && bash "${BASE}/ops/prune_deploy_backups.sh" "${BACKUP_ROOT}" "${RC_DEPLOY_BACKUP_RETENTION:-30}"; }; then
   echo "AVISO: falha ao aplicar retenção de backups de deploy; release permanece instalada." >&2
 fi
 

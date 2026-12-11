@@ -4,6 +4,8 @@ import os
 import signal
 from pathlib import Path
 
+from .env_values import env_float
+
 SOCKET = os.environ.get("RC_PROVISION_SOCKET", "/run/rc-geradores/provision.sock")
 BASE = Path(os.environ.get("RC_PROJECT_ROOT", "/opt/rc-geradores"))
 PYTHON = BASE / "backend/.venv/bin/python"
@@ -11,8 +13,9 @@ SCRIPTS = {
     "provision": (BASE / "rapid/provisioning/provision_generator.py", "PROVISION_CONFIRMED"),
     "deprovision": (BASE / "rapid/provisioning/deprovision_generator.py", "DEPROVISION_CONFIRMED"),
 }
-OPERATION_TIMEOUT = float(os.environ.get("RC_PROVISION_OPERATION_TIMEOUT", "90"))
-TERMINATE_GRACE = float(os.environ.get("RC_PROVISION_TERMINATE_GRACE", "5"))
+# FAB-0109 M16: inf/nan faziam o lock do provisionamento nunca expirar.
+OPERATION_TIMEOUT = env_float("RC_PROVISION_OPERATION_TIMEOUT", 90.0, 10.0, 3600.0)
+TERMINATE_GRACE = env_float("RC_PROVISION_TERMINATE_GRACE", 5.0, 1.0, 60.0)
 lock = asyncio.Lock()
 
 

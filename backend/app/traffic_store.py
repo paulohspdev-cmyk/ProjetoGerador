@@ -348,6 +348,20 @@ def record_bridge_traffic(sessions: list[dict] | None, now: int | None = None) -
                     "UPDATE bridge_availability_state SET last_seen_at=? WHERE remote_port=?",
                     (timestamp, remote_port),
                 )
+                if not connected and conn.execute(
+                    "SELECT 1 FROM bridge_outages WHERE remote_port=? AND ended_at IS NULL "
+                    "AND observed_reason='bridge_down'",
+                    (remote_port,),
+                ).fetchone():
+                    # FAB-0109 M3: a bridge voltou, mas o modem segue fora: troca a causa.
+                    conn.execute(
+                        "UPDATE bridge_outages SET ended_at=? WHERE remote_port=? AND ended_at IS NULL",
+                        (timestamp, remote_port),
+                    )
+                    conn.execute(
+                        "INSERT INTO bridge_outages(remote_port,started_at,observed_reason) VALUES (?,?,?)",
+                        (remote_port, timestamp, "tcp_disconnected"),
+                    )
 
             previous = conn.execute(
                 "SELECT bytes_rx,bytes_tx FROM bridge_traffic_state WHERE remote_port=?",
@@ -418,11 +432,76 @@ def traffic_summary(now: int | None = None) -> dict:
         return summary
 
 
-def sample_status_file(path: str | Path) -> dict:
+def _status_stale_seconds() -> int:
+    """FAB-0109 M3: status mais velho que 3 ciclos do worker (30 s cada) = bridge fora."""
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = int(os.environ.get("RC_TRAFFIC_STATUS_STALE_SECONDS", "90"))
+    except ValueError:
+        value = 90
+    return min(3600, max(30, value))
+
+
+_bridge_down_logged: str | None = None
+
+
+def _log_bridge_down(cause: str | None) -> None:
+    """Loga a causa só quando ela muda (o worker amostra a cada 30 s)."""
+    global _bridge_down_logged
+    kind = None if cause is None else cause.split(":", 1)[0]
+    if kind != _bridge_down_logged and cause is not None:
+        print(f"[traffic] bridge_down: {cause}", flush=True)
+    _bridge_down_logged = kind
+
+
+def record_bridge_down(now: int | None = None) -> dict:
+    """Bridge fora: toda porta conhecida e conectada vira desconectada, com indisponibilidade
+    "bridge_down" aberta. Portas já desconectadas mantêm a indisponibilidade que já têm."""
+    init_traffic_db()
+    timestamp = int(now or _now())
+    with db.connect() as conn:
+        ports = [
+            int(row["remote_port"])
+            for row in conn.execute(
+                "SELECT remote_port FROM bridge_availability_state WHERE connected=1"
+            ).fetchall()
+        ]
+        for remote_port in ports:
+            conn.execute(
+                "UPDATE bridge_availability_state SET connected=0,changed_at=? WHERE remote_port=?",
+                (timestamp, remote_port),
+            )
+            conn.execute(
+                "INSERT INTO bridge_outages(remote_port,started_at,observed_reason) VALUES (?,?,?)",
+                (remote_port, timestamp, "bridge_down"),
+            )
+    return traffic_summary(timestamp)
+
+
+def sample_status_file(path: str | Path, now: int | None = None) -> dict:
+    """Amostra o status publicado pela bridge (worker, a cada 30 s).
+
+    FAB-0109 M3: arquivo ausente (a bridge o apaga ao parar), ilegível ou com updatedAt mais
+    velho que RC_TRAFFIC_STATUS_STALE_SECONDS abre indisponibilidade "bridge_down"; antes a
+    exceção era engolida e o relatório de disponibilidade ficava errado.
+    """
+    timestamp = int(now or _now())
+    path = Path(path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("raiz do JSON não é objeto")
         sessions = payload.get("ports") if isinstance(payload.get("ports"), list) else []
-        updated_at = int(payload.get("updatedAt") or _now())
-        return record_bridge_traffic(sessions, updated_at)
-    except Exception:
-        return traffic_summary()
+        raw_updated = payload.get("updatedAt")
+        updated_at = int(raw_updated) if raw_updated is not None else int(path.stat().st_mtime)
+    except FileNotFoundError:
+        _log_bridge_down(f"ausente: {path}")
+        return record_bridge_down(timestamp)
+    except Exception as exc:
+        _log_bridge_down(f"ilegível: {path}: {type(exc).__name__}: {exc}")
+        return record_bridge_down(timestamp)
+    age = timestamp - updated_at
+    if age > _status_stale_seconds():
+        _log_bridge_down(f"velho: {path}: updatedAt há {age} s (limite {_status_stale_seconds()} s)")
+        return record_bridge_down(timestamp)
+    _log_bridge_down(None)
+    return record_bridge_traffic(sessions, updated_at)

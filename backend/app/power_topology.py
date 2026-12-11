@@ -12,6 +12,7 @@ import time
 
 from . import db
 from .controller_library import catalog_power_topology_hint
+from .env_values import env_float
 
 POWER_TOPOLOGY_AUTO = "auto"
 POWER_TOPOLOGY_MAINS = "mains_genset"
@@ -79,10 +80,8 @@ def _catalog_topology(generator: dict) -> tuple[str, str] | None:
 # reconstrói o índice se o cadastro mudou; acima de RC_ASSET_TOPOLOGY_MAX_AGE_SECONDS reconstrói
 # de qualquer forma (cobre edição no mesmo segundo que preserva contagem e tamanhos).
 def _env_seconds(name: str, default: float, minimum: float) -> float:
-    try:
-        return max(minimum, float(os.environ.get(name, str(default)) or default))
-    except ValueError:
-        return default
+    # FAB-0109 M16: inf/nan eram aceitos (cache que nunca reconstrói).
+    return env_float(name, default, minimum, 86400.0)
 
 
 ASSET_TOPOLOGY_CHECK_SECONDS = _env_seconds("RC_ASSET_TOPOLOGY_CHECK_SECONDS", 1.0, 0.0)

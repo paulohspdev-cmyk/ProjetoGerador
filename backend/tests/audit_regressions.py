@@ -1733,3 +1733,16 @@ remove_2fa = subprocess.run(
 )
 assert remove_2fa.returncode == 0, remove_2fa.stdout
 print("Remoção exige 2FA (FAB-0106 A2): OK")
+
+# FAB-0109 M16: números do ambiente do produto validados (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+from pathlib import Path as _Fab0109Path  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(_Fab0109Path(__file__).resolve().parent / "product_env_floats.py")],
+    cwd=_Fab0109Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=900, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Números do ambiente do produto validados (FAB-0109 M16): OK")

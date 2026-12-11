@@ -20,3 +20,6 @@ bash "$(dirname "$0")/prune_deploy_backups.sh" "${ROOT}" 2 >/dev/null
 [[ -f "${ROOT}/manual-important-backup/marker" ]]
 
 echo "Deploy backup retention: OK"
+
+# FAB-0109 M13: backup de deploy só do root.
+bash "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../ops/test_deploy_backup_root_only.sh"

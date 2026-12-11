@@ -52,14 +52,19 @@ def _env_seconds(name: str, default: float, minimum: float, maximum: float) -> f
             parsed = math.nan
         if math.isfinite(parsed):
             value = parsed
-        else:
+        elif (name, raw) not in _ENV_WARNED:
+            # FAB-0109 M16: também lido no caminho da telemetria; alerta uma vez por valor.
+            _ENV_WARNED.add((name, raw))
             print(f"[rapid] ALERTA: {name}={raw!r} inválido; usando {default:g}s", flush=True)
     return min(float(maximum), max(float(minimum), value))
 
 
+_ENV_WARNED: set[tuple[str, str]] = set()
+
+
 # Idade máxima de uma amostra do reader para ainda valer como leitura atual. O carimbo é o
 # instante real da amostra (fim do reader), nunca o instante em que o cache foi servido.
-RAPID_SAMPLE_MAX_AGE = max(1.0, float(os.environ.get("RC_RAPID_SAMPLE_MAX_AGE_SECONDS", "15")))
+RAPID_SAMPLE_MAX_AGE = _env_seconds("RC_RAPID_SAMPLE_MAX_AGE_SECONDS", 15.0, 1.0, 3600.0)
 READER_BUSY_ERROR = "Motor de telemetria em consulta; sem dado ainda"
 # Q01 R3 #293: 1ª verificação do coletor ainda em curso (cold start) = estado pendente, não
 # falha: não comprova frescor, mas também não pode virar stale/COMM_LOSS.
@@ -148,7 +153,7 @@ def _device_collection_at(generator):
         if fields.get("Status") != "Normal":
             return None, "Sessão do device Rapid não está Normal"
         at = int(datetime.strptime(fields["Session time"], "%d/%m/%Y %H:%M:%S").timestamp())
-        max_age = max(5.0, float(os.environ.get("RC_RAPID_DEVICE_STALE_SECONDS", "60")))
+        max_age = _env_seconds("RC_RAPID_DEVICE_STALE_SECONDS", 60.0, 5.0, 3600.0)
         if not 0 <= time.time() - at <= max_age:
             return at, "Sessão do device Rapid expirada; valores em cache"
         return at, ""
@@ -183,11 +188,8 @@ _COMAP_SENTINEL_KEYS = {
     "fuel_level",
     "maintenance_hours",
 }
-RAPID_READER_TIMEOUT = max(1.0, float(os.environ.get("RC_RAPID_READER_TIMEOUT", "4")))
-BRIDGE_STATUS_STALE_SECONDS = max(
-    5.0,
-    float(os.environ.get("RC_BRIDGE_STATUS_STALE_SECONDS", "15")),
-)
+RAPID_READER_TIMEOUT = _env_seconds("RC_RAPID_READER_TIMEOUT", 4.0, 1.0, 60.0)
+BRIDGE_STATUS_STALE_SECONDS = _env_seconds("RC_BRIDGE_STATUS_STALE_SECONDS", 15.0, 5.0, 3600.0)
 _CONTROLLER_HEALTH_KEYS = (
     "rpm",
     "battery_voltage",
@@ -205,7 +207,7 @@ _LAST_KNOWN_CARD_METRICS = {"fuel_level", "maintenance_hours", "run_hours"}
 # os.replace) ou a cada BINDINGS_RECHECK_SECONDS. Arquivo inválido continua levantando erro a
 # cada chamada (nunca fica em cache). A lista devolvida é nova; os dicts são compartilhados e
 # devem ser tratados como somente leitura (todos os chamadores atuais apenas leem).
-BINDINGS_RECHECK_SECONDS = max(1.0, float(os.environ.get("RC_RAPID_BINDINGS_RECHECK_SECONDS", "60")))
+BINDINGS_RECHECK_SECONDS = _env_seconds("RC_RAPID_BINDINGS_RECHECK_SECONDS", 60.0, 1.0, 3600.0)
 _bindings_cache: dict = {"signature": None, "items": None, "loaded_at": 0.0}
 _bindings_cache_lock = threading.Lock()
 bindings_cache_stats = {"loads": 0, "hits": 0}
@@ -483,8 +485,8 @@ def _sample_at(binding, channel_data):
 # - cada métrica carrega o próprio carimbo (metric_at): last-known herdado não rejuvenesce;
 # - o overlay pré-carrega todos os snapshots do banco numa consulta (no máximo a cada
 #   RC_TELEMETRY_SNAPSHOT_RELOAD_SECONDS), em vez de 1 SELECT por gerador sem memória.
-SNAPSHOT_MIN_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_MIN_SECONDS", "30")))
-SNAPSHOT_RELOAD_SECONDS = max(1.0, float(os.environ.get("RC_TELEMETRY_SNAPSHOT_RELOAD_SECONDS", "5")))
+SNAPSHOT_MIN_SECONDS = _env_seconds("RC_TELEMETRY_SNAPSHOT_MIN_SECONDS", 30.0, 1.0, 3600.0)
+SNAPSHOT_RELOAD_SECONDS = _env_seconds("RC_TELEMETRY_SNAPSHOT_RELOAD_SECONDS", 5.0, 1.0, 3600.0)
 _snapshot_pending: dict[str, tuple] = {}
 # FAB-0099: intervalo mínimo por gerador quando difere do geral (IB-COM: a validade do snapshot
 # no worker é RC_IBCOM_WEB_STALE_SECONDS, 20 s; o intervalo geral de 30 s o deixaria stale).
@@ -1403,10 +1405,7 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
             web_error = ""
             web_metric_at = {}
             if snapshot:
-                stale_after = max(
-                    5.0,
-                    float(os.environ.get("RC_IBCOM_WEB_STALE_SECONDS", "20")),
-                )
+                stale_after = _env_seconds("RC_IBCOM_WEB_STALE_SECONDS", 20.0, 5.0, 3600.0)
                 # FAB-0097 R2: só métricas cuja PRÓPRIA amostra é recente; um last-known
                 # herdado no snapshot não vira leitura IB-COM atual.
                 now_epoch = time.time()

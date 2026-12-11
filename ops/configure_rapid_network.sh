@@ -3,6 +3,8 @@ set -Eeuo pipefail
 
 ENV_FILE="${RC_ENV_FILE:-/etc/rc-geradores.env}"
 DROPIN_NAME="50-rc-geradores-network.conf"
+# Só para teste em diretório descartável; no padrão (/etc/systemd/system) --apply exige root.
+SYSTEMD_DIR="${RC_SYSTEMD_DIR:-/etc/systemd/system}"
 SERVICES=(scadaserver6 scadaagent6 scadaweb6)
 MODE="${1:---check}"
 
@@ -78,7 +80,7 @@ else
   ok "CIDRs administrativos adicionais: nenhum (Rapid nativo somente em loopback)"
 fi
 [[ "${MODE}" == "--check" ]] && exit 0
-[[ ${EUID} -eq 0 ]] || fail "--apply exige root"
+[[ ${EUID} -eq 0 || "${SYSTEMD_DIR}" != "/etc/systemd/system" ]] || fail "--apply exige root"
 
 TMP="$(mktemp -d /tmp/rc-rapid-network-XXXXXX)"
 cleanup() { rm -rf "${TMP}"; }
@@ -86,10 +88,12 @@ trap cleanup EXIT
 
 declare -A ACTIVE_BEFORE
 declare -A HAD_DROPIN
+declare -A CHANGED
+ANY_CHANGED=0
 for svc in "${SERVICES[@]}"; do
   ACTIVE_BEFORE["${svc}"]=0
   systemctl is-active --quiet "${svc}.service" && ACTIVE_BEFORE["${svc}"]=1 || true
-  dir="/etc/systemd/system/${svc}.service.d"
+  dir="${SYSTEMD_DIR}/${svc}.service.d"
   target="${dir}/${DROPIN_NAME}"
   HAD_DROPIN["${svc}"]=0
   if [[ -f "${target}" ]]; then
@@ -101,7 +105,7 @@ done
 rollback() {
   echo "RESTAURANDO política Rapid anterior..." >&2
   for svc in "${SERVICES[@]}"; do
-    dir="/etc/systemd/system/${svc}.service.d"
+    dir="${SYSTEMD_DIR}/${svc}.service.d"
     target="${dir}/${DROPIN_NAME}"
     if [[ "${HAD_DROPIN[$svc]}" == "1" ]]; then
       install -d -m 0755 "${dir}"
@@ -112,7 +116,7 @@ rollback() {
   done
   systemctl daemon-reload
   for svc in "${SERVICES[@]}"; do
-    if [[ "${ACTIVE_BEFORE[$svc]}" == "1" ]]; then
+    if [[ "${ACTIVE_BEFORE[$svc]}" == "1" && "${CHANGED[$svc]:-0}" == "1" ]]; then
       systemctl restart "${svc}.service" >/dev/null 2>&1 || true
     fi
   done
@@ -120,7 +124,7 @@ rollback() {
 trap 'rc=$?; if [[ $rc -ne 0 ]]; then rollback; fi; cleanup; exit $rc' EXIT
 
 for svc in "${SERVICES[@]}"; do
-  dir="/etc/systemd/system/${svc}.service.d"
+  dir="${SYSTEMD_DIR}/${svc}.service.d"
   target="${dir}/${DROPIN_NAME}"
   staged="${TMP}/${svc}.new"
   {
@@ -132,14 +136,26 @@ for svc in "${SERVICES[@]}"; do
       echo "IPAddressAllow=${cidr}"
     done
   } >"${staged}"
+  # FAB-0109 M12: drop-in idêntico não é regravado nem reinicia o serviço. Antes, todo deploy
+  # (inclusive só de UI) reiniciava scadaserver6/agent/web e derrubava o Rapid Server.
+  CHANGED["${svc}"]=0
+  if [[ -f "${target}" ]] && cmp -s "${staged}" "${target}"; then
+    continue
+  fi
+  CHANGED["${svc}"]=1
+  ANY_CHANGED=1
   install -d -m 0755 "${dir}"
   install -m 0644 "${staged}" "${target}"
 done
 
-systemctl daemon-reload
+if (( ANY_CHANGED == 0 )); then
+  ok "política de rede do Rapid já aplicada; nenhum serviço reiniciado"
+else
+  systemctl daemon-reload
+fi
 
 for svc in "${SERVICES[@]}"; do
-  if [[ "${ACTIVE_BEFORE[$svc]}" == "1" ]]; then
+  if [[ "${ACTIVE_BEFORE[$svc]}" == "1" && "${CHANGED[$svc]}" == "1" ]]; then
     systemctl restart "${svc}.service"
     systemctl is-active --quiet "${svc}.service" || fail "${svc} não voltou ativo"
   fi
