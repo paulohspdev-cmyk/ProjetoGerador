@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""Rotação atômica de SecretKey e senhas de aplicação do Rapid SCADA 6.x.
+
+Implementa estritamente os formatos oficiais de ScadaCommon.dll (RapidScada/scada-v6):
+- Hash de usuário (BaseDAT/user.dat):
+    ScadaUtils.GetPasswordHash(UserID, password) =
+      MD5(MD5(utf8(password)).HEX + MD5(int32_le(UserID)).HEX + "aEGnwn3CCSFdth7kNXc3").HEX
+- Cifra de senha nos XMLs (<Password> em ConnectionOptions / UserCredentials):
+    ScadaUtils.Encrypt(password) =
+      HEX(AES-256-CBC(PKCS7(utf8(password)), DefaultSecretKey, DefaultIV))
+- SecretKey (<ListenerOptions>/<ConnectionOptions>):
+    32 bytes CSPRNG em HEX maiúsculo (64 caracteres).
+
+Garantias de segurança:
+- 100% Python stdlib (zero dependências externas, zero subprocesso com segredo em argv).
+- NUNCA imprime SecretKey, senha em texto claro, senha cifrada ou hash em stdout/stderr/manifest.
+- Cria backup 0700 com SHA-256 de todos os arquivos antes de qualquer escrita.
+- Escrita atômica (mkstemp no diretório de destino + fchmod/fchown preservando modo/dono + fsync + os.replace).
+- Validação cruzada pós-escrita (XML <-> user.dat) com rollback automático imediato em qualquer falha.
+- Modo padrão somente verificação (--check); escrita exige --apply explícito; restauração via --rollback <dir>.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import stat
+import string
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# Permite importar rapid/provisioning/rapid_dat.py sem alterar o domínio rapid/
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_RAPID_PROV_DIR = _REPO_ROOT / "rapid" / "provisioning"
+if str(_RAPID_PROV_DIR) not in sys.path:
+    sys.path.insert(0, str(_RAPID_PROV_DIR))
+
+import rapid_dat  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Constantes oficiais de ScadaCommon/ScadaCommon/ScadaUtils.Crypto.cs (RapidScada/scada-v6)
+# ---------------------------------------------------------------------------
+
+SCADA_DEFAULT_SECRET_KEY = bytes([
+    0x0A, 0xBA, 0x06, 0xBC, 0x1A, 0x5D, 0x44, 0x3E,
+    0x5A, 0xE8, 0x46, 0x7F, 0xB8, 0x85, 0x49, 0xF6,
+    0xE9, 0xCC, 0x90, 0xF0, 0x80, 0x45, 0x33, 0xFC,
+    0x2A, 0x67, 0xD9, 0xBA, 0x00, 0xCE, 0xC7, 0x8A,
+])
+
+SCADA_DEFAULT_IV = bytes([
+    0xA5, 0x5C, 0x5A, 0x7B, 0x40, 0xD4, 0x2D, 0x33,
+    0xA4, 0x6F, 0xF7, 0x84, 0x94, 0x1C, 0x47, 0x85,
+])
+
+SCADA_PASSWORD_SALT = "aEGnwn3CCSFdth7kNXc3"
+SCADA_SECRET_KEY_SIZE = 32
+SCADA_IV_SIZE = 16
+
+_PASSWORD_ALPHABET = string.ascii_letters + string.digits + "-_"
+
+# ---------------------------------------------------------------------------
+# AES-256-CBC + PKCS#7 puro em Python stdlib (FIPS-197)
+# ---------------------------------------------------------------------------
+
+_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+
+_INV_SBOX = tuple(_SBOX.index(i) for i in range(256))
+_RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _xtime(a: int) -> int:
+    return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
+
+
+def _gmul(a: int, b: int) -> int:
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        a = _xtime(a)
+        b >>= 1
+    return p
+
+
+def _aes256_expand_key(key: bytes) -> list[list[int]]:
+    if len(key) != 32:
+        raise ValueError(f"chave AES-256 deve ter 32 bytes (recebido {len(key)})")
+    nk = 8
+    nr = 14
+    w: list[list[int]] = [list(key[i:i + 4]) for i in range(0, 32, 4)]
+    for i in range(nk, 4 * (nr + 1)):
+        temp = list(w[i - 1])
+        if i % nk == 0:
+            temp = [_SBOX[b] for b in (temp[1], temp[2], temp[3], temp[0])]
+            temp[0] ^= _RCON[i // nk]
+        elif i % nk == 4:
+            temp = [_SBOX[b] for b in temp]
+        w.append([w[i - nk][j] ^ temp[j] for j in range(4)])
+    round_keys: list[list[int]] = []
+    for r in range(nr + 1):
+        rk: list[int] = []
+        for c in range(4):
+            rk.extend(w[4 * r + c])
+        round_keys.append(rk)
+    return round_keys
+
+
+def _aes256_encrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
+    s = [block[i] ^ round_keys[0][i] for i in range(16)]
+    for r in range(1, 15):
+        s = [_SBOX[b] for b in s]
+        # ShiftRows (column-major)
+        s = [
+            s[0], s[5], s[10], s[15],
+            s[4], s[9], s[14], s[3],
+            s[8], s[13], s[2], s[7],
+            s[12], s[1], s[6], s[11],
+        ]
+        if r < 14:
+            for c in range(4):
+                i = 4 * c
+                a0, a1, a2, a3 = s[i], s[i + 1], s[i + 2], s[i + 3]
+                t = a0 ^ a1 ^ a2 ^ a3
+                s[i] = a0 ^ t ^ _xtime(a0 ^ a1)
+                s[i + 1] = a1 ^ t ^ _xtime(a1 ^ a2)
+                s[i + 2] = a2 ^ t ^ _xtime(a2 ^ a3)
+                s[i + 3] = a3 ^ t ^ _xtime(a3 ^ a0)
+        rk = round_keys[r]
+        s = [s[i] ^ rk[i] for i in range(16)]
+    return bytes(s)
+
+
+def _aes256_decrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
+    s = [block[i] ^ round_keys[14][i] for i in range(16)]
+    for r in range(13, -1, -1):
+        # InvShiftRows
+        s = [
+            s[0], s[13], s[10], s[7],
+            s[4], s[1], s[14], s[11],
+            s[8], s[5], s[2], s[15],
+            s[12], s[9], s[6], s[3],
+        ]
+        s = [_INV_SBOX[b] for b in s]
+        rk = round_keys[r]
+        s = [s[i] ^ rk[i] for i in range(16)]
+        if r > 0:
+            for c in range(4):
+                i = 4 * c
+                a0, a1, a2, a3 = s[i], s[i + 1], s[i + 2], s[i + 3]
+                s[i] = _gmul(a0, 14) ^ _gmul(a1, 11) ^ _gmul(a2, 13) ^ _gmul(a3, 9)
+                s[i + 1] = _gmul(a0, 9) ^ _gmul(a1, 14) ^ _gmul(a2, 11) ^ _gmul(a3, 13)
+                s[i + 2] = _gmul(a0, 13) ^ _gmul(a1, 9) ^ _gmul(a2, 14) ^ _gmul(a3, 11)
+                s[i + 3] = _gmul(a0, 11) ^ _gmul(a1, 13) ^ _gmul(a2, 9) ^ _gmul(a3, 14)
+    return bytes(s)
+
+
+def aes256_cbc_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+    if len(iv) != SCADA_IV_SIZE:
+        raise ValueError(f"IV deve ter 16 bytes (recebido {len(iv)})")
+    round_keys = _aes256_expand_key(key)
+    pad_len = 16 - (len(data) % 16)
+    padded = data + bytes([pad_len] * pad_len)
+    out = bytearray()
+    prev = iv
+    for offset in range(0, len(padded), 16):
+        xored = bytes(padded[offset + i] ^ prev[i] for i in range(16))
+        prev = _aes256_encrypt_block(xored, round_keys)
+        out.extend(prev)
+    return bytes(out)
+
+
+def aes256_cbc_decrypt(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    if len(iv) != SCADA_IV_SIZE:
+        raise ValueError(f"IV deve ter 16 bytes (recebido {len(iv)})")
+    if not ciphertext or len(ciphertext) % 16 != 0:
+        raise ValueError("ciphertext AES-CBC inválido (tamanho não múltiplo de 16)")
+    round_keys = _aes256_expand_key(key)
+    out = bytearray()
+    prev = iv
+    for offset in range(0, len(ciphertext), 16):
+        block = ciphertext[offset:offset + 16]
+        dec = _aes256_decrypt_block(block, round_keys)
+        out.extend(dec[i] ^ prev[i] for i in range(16))
+        prev = block
+    pad_len = out[-1]
+    if pad_len < 1 or pad_len > 16 or any(b != pad_len for b in out[-pad_len:]):
+        raise ValueError("padding PKCS#7 inválido")
+    return bytes(out[:-pad_len])
+
+
+# ---------------------------------------------------------------------------
+# Primitivas criptográficas compatíveis com ScadaCommon.dll
+# ---------------------------------------------------------------------------
+
+def scada_md5_hex(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest().upper()
+
+
+def get_password_hash(user_id: int, password: str) -> str:
+    """Compatível byte a byte com ScadaUtils.GetPasswordHash(int itemKey, string password)."""
+    if not password:
+        return ""
+    hash1 = scada_md5_hex(password.encode("utf-8"))
+    hash2 = scada_md5_hex(struct.pack("<i", int(user_id)))
+    return scada_md5_hex((hash1 + hash2 + SCADA_PASSWORD_SALT).encode("utf-8"))
+
+
+def encrypt_password(
+    password: str,
+    secret_key: bytes = SCADA_DEFAULT_SECRET_KEY,
+    iv: bytes = SCADA_DEFAULT_IV,
+) -> str:
+    """Compatível byte a byte com ScadaUtils.Encrypt(string)."""
+    raw = (password or "").encode("utf-8")
+    return aes256_cbc_encrypt(raw, secret_key, iv).hex().upper()
+
+
+def decrypt_password(
+    hex_cipher: str,
+    secret_key: bytes = SCADA_DEFAULT_SECRET_KEY,
+    iv: bytes = SCADA_DEFAULT_IV,
+) -> str:
+    """Compatível byte a byte com ScadaUtils.Decrypt(string)."""
+    cleaned = "".join((hex_cipher or "").split())
+    if not cleaned:
+        return ""
+    raw = bytes.fromhex(cleaned)
+    return aes256_cbc_decrypt(raw, secret_key, iv).decode("utf-8")
+
+
+def generate_secret_key_hex() -> str:
+    """Gera SecretKey CSPRNG de 32 bytes (64 caracteres hex maiúsculos)."""
+    return secrets.token_bytes(SCADA_SECRET_KEY_SIZE).hex().upper()
+
+
+def generate_app_password(length: int = 32) -> str:
+    """Gera senha CSPRNG segura para contas de aplicação (~192 bits para 32 chars)."""
+    if length < 16:
+        raise ValueError("comprimento mínimo da senha de aplicação é 16 caracteres")
+    return "".join(secrets.choice(_PASSWORD_ALPHABET) for _ in range(length))
+
+
+# ---------------------------------------------------------------------------
+# Manipulação de arquivos XML, backup 0700 e rollback
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RapidPaths:
+    scada_root: Path
+    server_xml: Path
+    comm_xml: Path
+    web_xml: Path
+    agent_xml: Path
+    user_dat: Path
+
+    @classmethod
+    def from_root(cls, root: Path) -> "RapidPaths":
+        return cls(
+            scada_root=root,
+            server_xml=root / "ScadaServer" / "Config" / "ScadaServerConfig.xml",
+            comm_xml=root / "ScadaComm" / "Config" / "ScadaCommConfig.xml",
+            web_xml=root / "ScadaWeb" / "Config" / "ScadaWebConfig.xml",
+            agent_xml=root / "ScadaAgent" / "Config" / "ScadaAgentConfig.xml",
+            user_dat=root / "BaseDAT" / "user.dat",
+        )
+
+    def all_files(self) -> list[tuple[str, Path]]:
+        return [
+            ("ScadaServerConfig.xml", self.server_xml),
+            ("ScadaCommConfig.xml", self.comm_xml),
+            ("ScadaWebConfig.xml", self.web_xml),
+            ("ScadaAgentConfig.xml", self.agent_xml),
+            ("user.dat", self.user_dat),
+        ]
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, new_file_mode: int | None = None) -> None:
+    """Escrita atômica (mkstemp no destino + fchmod/fchown preservando modo/dono + fsync + os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        previous = path.stat()
+    except FileNotFoundError:
+        previous = None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    fchmod = getattr(os, "fchmod", None)
+    fchown = getattr(os, "fchown", None)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            if previous is not None:
+                if fchmod is not None:
+                    fchmod(fh.fileno(), stat.S_IMODE(previous.st_mode))
+                if fchown is not None:
+                    try:
+                        fchown(fh.fileno(), previous.st_uid, previous.st_gid)
+                    except PermissionError:
+                        pass
+            elif new_file_mode is not None:
+                if fchmod is not None:
+                    fchmod(fh.fileno(), new_file_mode)
+                if fchown is not None:
+                    try:
+                        fchown(fh.fileno(), -1, path.parent.stat().st_gid)
+                    except PermissionError:
+                        pass
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+        if os.name != "nt":
+            try:
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _update_user_dat_password(user_dat: Path, user_id: int, new_hash: str) -> None:
+    """Substitui apenas o bloco da linha UserID em BaseDAT/user.dat, preservando o restante byte a byte."""
+    fields, rows = rapid_dat.read_table(str(user_dat))
+    matches = [idx for idx, row in enumerate(rows) if int(row.get("UserID") or 0) == int(user_id)]
+    if len(matches) != 1:
+        raise ValueError(f"{user_dat}: UserID={user_id} encontrado {len(matches)} vezes (esperado 1)")
+    idx = matches[0]
+    raw = user_dat.read_bytes()
+    spans = rapid_dat._row_spans(raw, len(fields))
+    start, end = spans[idx]
+    updated_row = {**rows[idx], "Password": new_hash}
+    new_block = rapid_dat._encode_row(fields, updated_row)
+    _atomic_write_bytes(user_dat, raw[:start] + new_block + raw[end:])
+    # Releitura e verificação de CRC-16 + integridade
+    _, verified_rows = rapid_dat.read_table(str(user_dat))
+    verified = [r for r in verified_rows if int(r.get("UserID") or 0) == int(user_id)]
+    if len(verified) != 1 or verified[0].get("Password") != new_hash:
+        raise RuntimeError(f"{user_dat}: validação pós-escrita falhou para UserID={user_id}")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_xml(path: Path) -> ET.ElementTree:
+    if not path.is_file():
+        raise FileNotFoundError(f"arquivo XML ausente: {path}")
+    return ET.parse(path)
+
+
+def _get_or_create_child(parent: ET.Element, tag: str) -> ET.Element:
+    child = parent.find(tag)
+    if child is None:
+        child = ET.SubElement(parent, tag)
+    return child
+
+
+def _serialize_xml(tree: ET.ElementTree) -> bytes:
+    root = tree.getroot()
+    if hasattr(ET, "indent"):
+        ET.indent(tree, space="  ")
+    body = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    if not body.endswith(b"\n"):
+        body += b"\n"
+    return body
+
+
+def _create_backup(paths: RapidPaths, backup_root: Path) -> Path:
+    backup_root.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    suffix = secrets.token_hex(3)
+    backup_dir = backup_root / f"rapid-secrets-{ts}-{suffix}"
+    backup_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+    try:
+        os.chmod(backup_dir, 0o700)
+    except OSError:
+        pass
+
+    manifest: dict[str, Any] = {
+        "createdAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "scadaRoot": str(paths.scada_root),
+        "files": [],
+    }
+    for label, src in paths.all_files():
+        if not src.is_file():
+            raise FileNotFoundError(f"arquivo obrigatório ausente para backup: {src}")
+        st = src.stat()
+        dst = backup_dir / label
+        shutil.copy2(src, dst)
+        try:
+            os.chmod(dst, 0o600)
+        except OSError:
+            pass
+        manifest["files"].append({
+            "label": label,
+            "target": str(src),
+            "mode": stat.S_IMODE(st.st_mode),
+            "uid": getattr(st, "st_uid", None),
+            "gid": getattr(st, "st_gid", None),
+            "sha256": _sha256_file(src),
+        })
+
+    manifest_path = backup_dir / "manifest.json"
+    _atomic_write_bytes(
+        manifest_path,
+        (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        new_file_mode=0o600,
+    )
+    return backup_dir
+
+
+def restore_backup(backup_dir: Path) -> dict[str, Any]:
+    """Restaura todos os 5 arquivos a partir de um backup validando SHA-256."""
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"manifest.json ausente no backup: {backup_dir}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = manifest.get("files") or []
+    if not files:
+        raise ValueError(f"manifest.json sem arquivos em {backup_dir}")
+
+    # Valida integridade de TODOS os arquivos de backup ANTES de restaurar qualquer um
+    staged: list[tuple[dict[str, Any], bytes]] = []
+    for entry in files:
+        src = backup_dir / entry["label"]
+        if not src.is_file():
+            raise FileNotFoundError(f"arquivo ausente no backup: {src}")
+        actual_sha = _sha256_file(src)
+        if actual_sha != entry["sha256"]:
+            raise ValueError(
+                f"SHA-256 divergente no backup para {entry['label']}: "
+                f"esperado {entry['sha256']}, atual {actual_sha}"
+            )
+        staged.append((entry, src.read_bytes()))
+
+    restored: list[str] = []
+    for entry, data in staged:
+        target = Path(entry["target"])
+        _atomic_write_bytes(target, data)
+        try:
+            os.chmod(target, int(entry["mode"]))
+        except OSError:
+            pass
+        chown = getattr(os, "chown", None)
+        if chown is not None and entry.get("uid") is not None and entry.get("gid") is not None:
+            try:
+                chown(target, int(entry["uid"]), int(entry["gid"]))
+            except PermissionError:
+                pass
+        restored.append(entry["label"])
+
+    return {"backupDir": str(backup_dir), "restored": restored}
+
+
+def _find_user_row(rows: list[dict[str, Any]], username: str) -> dict[str, Any]:
+    wanted = (username or "").strip().lower()
+    if not wanted:
+        raise ValueError("Username de aplicação vazio no XML")
+    matches = [r for r in rows if str(r.get("Name") or "").strip().lower() == wanted]
+    if not matches:
+        raise KeyError(f"usuário '{username}' não encontrado em BaseDAT/user.dat")
+    if len(matches) != 1:
+        raise ValueError(f"usuário '{username}' aparece {len(matches)} vezes em user.dat")
+    return matches[0]
+
+
+def inspect_rapid_config(paths: RapidPaths) -> dict[str, Any]:
+    """Lê e valida os 4 XMLs + user.dat sem exibir nenhum segredo."""
+    server_tree = _parse_xml(paths.server_xml)
+    comm_tree = _parse_xml(paths.comm_xml)
+    web_tree = _parse_xml(paths.web_xml)
+    agent_tree = _parse_xml(paths.agent_xml)
+    fields, user_rows = rapid_dat.read_table(str(paths.user_dat))
+
+    field_names = {f.name for f in fields}
+    for required in ("UserID", "Name", "Password"):
+        if required not in field_names:
+            raise ValueError(f"user.dat sem campo obrigatório {required}")
+
+    server_listener = server_tree.getroot().find("ListenerOptions")
+    comm_conn = comm_tree.getroot().find("ConnectionOptions")
+    web_conn = web_tree.getroot().find("ConnectionOptions")
+    agent_listener = agent_tree.getroot().find("ListenerOptions")
+    if server_listener is None:
+        raise ValueError("ScadaServerConfig.xml sem <ListenerOptions>")
+    if comm_conn is None:
+        raise ValueError("ScadaCommConfig.xml sem <ConnectionOptions>")
+    if web_conn is None:
+        raise ValueError("ScadaWebConfig.xml sem <ConnectionOptions>")
+    if agent_listener is None:
+        raise ValueError("ScadaAgentConfig.xml sem <ListenerOptions>")
+
+    comm_user = (comm_conn.findtext("Username") or "").strip()
+    web_user = (web_conn.findtext("Username") or "").strip()
+    comm_row = _find_user_row(user_rows, comm_user)
+    web_row = _find_user_row(user_rows, web_user)
+
+    rev_node = agent_tree.getroot().find("ReverseConnection")
+    rev_enabled = bool(rev_node is not None and (rev_node.attrib.get("enabled") or "").lower() == "true")
+
+    # Validação de consistência atual (booleanos apenas — nunca expõe valores)
+    srv_key = (server_listener.findtext("SecretKey") or "").strip().upper()
+    comm_key = (comm_conn.findtext("SecretKey") or "").strip().upper()
+    web_key = (web_conn.findtext("SecretKey") or "").strip().upper()
+    agent_key = (agent_listener.findtext("SecretKey") or "").strip().upper()
+
+    def _check_xml_pw_matches_dat(conn_node: ET.Element, row: dict[str, Any]) -> bool:
+        enc = (conn_node.findtext("Password") or "").strip()
+        if not enc:
+            return False
+        try:
+            plain = decrypt_password(enc)
+        except Exception:
+            return False
+        return str(row.get("Password") or "") == get_password_hash(int(row["UserID"]), plain)
+
+    return {
+        "scadaRoot": str(paths.scada_root),
+        "usersCount": len(user_rows),
+        "commUsername": comm_user,
+        "commUserId": int(comm_row["UserID"]),
+        "webUsername": web_user,
+        "webUserId": int(web_row["UserID"]),
+        "agentReverseConnectionEnabled": rev_enabled,
+        "secretKeyLengths": {
+            "server": len(srv_key),
+            "comm": len(comm_key),
+            "web": len(web_key),
+            "agent": len(agent_key),
+        },
+        "serverCommWebSecretKeyMatch": bool(srv_key and srv_key == comm_key == web_key),
+        "commPasswordMatchesUserDat": _check_xml_pw_matches_dat(comm_conn, comm_row),
+        "webPasswordMatchesUserDat": _check_xml_pw_matches_dat(web_conn, web_row),
+    }
+
+
+def rotate_rapid_secrets(
+    paths: RapidPaths,
+    *,
+    backup_root: Path,
+    agent_key_mode: str = "independent",
+    password_length: int = 32,
+    restart_services: bool = False,
+    _inject_failure_after_xml: bool = False,
+) -> dict[str, Any]:
+    """Gera nova SecretKey + senhas de aplicação na VM sem exibir e atualiza 4 XMLs + user.dat.
+
+    Em qualquer erro durante escrita ou validação pós-escrita, executa rollback automático.
+    """
+    if agent_key_mode not in ("independent", "shared"):
+        raise ValueError(f"agent_key_mode inválido: {agent_key_mode}")
+
+    # 1. Pré-validação antes de criar backup ou tocar em arquivos
+    pre = inspect_rapid_config(paths)
+
+    # 2. Backup 0700 com SHA-256 de todos os 5 arquivos
+    backup_dir = _create_backup(paths, backup_root)
+
+    # 3. Geração CSPRNG em memória (nunca logada nem impressa)
+    server_secret_key = generate_secret_key_hex()
+    agent_secret_key = (
+        server_secret_key if agent_key_mode == "shared" else generate_secret_key_hex()
+    )
+
+    # Senha por usuário de aplicação (independente se Comm e Web tiverem usernames distintos)
+    app_passwords: dict[str, str] = {}
+    for uname in (pre["commUsername"], pre["webUsername"]):
+        key = uname.lower()
+        if key not in app_passwords:
+            app_passwords[key] = generate_app_password(password_length)
+
+    comm_pw = app_passwords[pre["commUsername"].lower()]
+    web_pw = app_passwords[pre["webUsername"].lower()]
+
+    try:
+        # 4. Carrega e prepara os 4 XMLs
+        server_tree = _parse_xml(paths.server_xml)
+        comm_tree = _parse_xml(paths.comm_xml)
+        web_tree = _parse_xml(paths.web_xml)
+        agent_tree = _parse_xml(paths.agent_xml)
+
+        # 4.1 ScadaServerConfig.xml -> ListenerOptions/SecretKey
+        srv_listener = server_tree.getroot().find("ListenerOptions")
+        assert srv_listener is not None
+        _get_or_create_child(srv_listener, "SecretKey").text = server_secret_key
+
+        # 4.2 ScadaCommConfig.xml -> ConnectionOptions/{SecretKey, Password}
+        comm_conn = comm_tree.getroot().find("ConnectionOptions")
+        assert comm_conn is not None
+        _get_or_create_child(comm_conn, "SecretKey").text = server_secret_key
+        _get_or_create_child(comm_conn, "Password").text = encrypt_password(comm_pw)
+
+        # 4.3 ScadaWebConfig.xml -> ConnectionOptions/{SecretKey, Password}
+        web_conn = web_tree.getroot().find("ConnectionOptions")
+        assert web_conn is not None
+        _get_or_create_child(web_conn, "SecretKey").text = server_secret_key
+        _get_or_create_child(web_conn, "Password").text = encrypt_password(web_pw)
+
+        # 4.4 ScadaAgentConfig.xml -> ListenerOptions/SecretKey (+ ReverseConnection se ativo)
+        agent_listener = agent_tree.getroot().find("ListenerOptions")
+        assert agent_listener is not None
+        _get_or_create_child(agent_listener, "SecretKey").text = agent_secret_key
+
+        rev_node = agent_tree.getroot().find("ReverseConnection")
+        rev_updated = False
+        if rev_node is not None and (rev_node.attrib.get("enabled") or "").lower() == "true":
+            _get_or_create_child(rev_node, "SecretKey").text = agent_secret_key
+            rev_updated = True
+
+        # 5. Escrita atômica dos 4 XMLs (preservando modo/uid/gid)
+        _atomic_write_bytes(paths.server_xml, _serialize_xml(server_tree))
+        _atomic_write_bytes(paths.comm_xml, _serialize_xml(comm_tree))
+        _atomic_write_bytes(paths.web_xml, _serialize_xml(web_tree))
+        _atomic_write_bytes(paths.agent_xml, _serialize_xml(agent_tree))
+
+        if _inject_failure_after_xml:
+            raise RuntimeError("falha simulada após escrita dos XMLs para validação de rollback")
+
+        # 6. Atualização de BaseDAT/user.dat (preservando cabeçalho, esquema e demais usuários byte a byte)
+        updated_users: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for uname, uid in (
+            (pre["commUsername"], pre["commUserId"]),
+            (pre["webUsername"], pre["webUserId"]),
+        ):
+            if uid in seen_ids:
+                continue
+            seen_ids.add(uid)
+            new_hash = get_password_hash(uid, app_passwords[uname.lower()])
+            _update_user_dat_password(paths.user_dat, uid, new_hash)
+            updated_users.append({"username": uname, "userId": uid})
+
+        # 7. Validação cruzada pós-escrita (XML <-> user.dat + CRC-16)
+        post = inspect_rapid_config(paths)
+        if not (
+            post["serverCommWebSecretKeyMatch"]
+            and post["commPasswordMatchesUserDat"]
+            and post["webPasswordMatchesUserDat"]
+            and post["secretKeyLengths"]["server"] == 64
+            and post["secretKeyLengths"]["agent"] == 64
+        ):
+            raise RuntimeError("validação pós-escrita falhou: inconsistência entre XMLs e user.dat")
+
+        # 8. Reinício opcional de serviços systemd (somente quando explicitamente solicitado)
+        restarted: list[str] = []
+        if restart_services:
+            for svc in ("scadaserver6.service", "scadacomm6.service", "scadaweb6.service", "scadaagent6.service"):
+                active = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", svc],
+                    check=False,
+                )
+                if active.returncode == 0:
+                    subprocess.run(["systemctl", "restart", svc], check=True)
+                    restarted.append(svc)
+
+        return {
+            "status": "ok",
+            "backupDir": str(backup_dir),
+            "agentKeyMode": agent_key_mode,
+            "agentReverseConnectionUpdated": rev_updated,
+            "updatedUsers": updated_users,
+            "restartedServices": restarted,
+            "postCheck": post,
+        }
+    except Exception as exc:
+        # Rollback automático imediato de TODOS os 5 arquivos
+        rollback_info = restore_backup(backup_dir)
+        raise RuntimeError(
+            f"rotação falhou ({type(exc).__name__}: {exc}); "
+            f"rollback automático concluído a partir de {rollback_info['backupDir']}"
+        ) from exc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Rotaciona SecretKey e senhas de aplicação do Rapid SCADA 6 sem exibir segredos."
+    )
+    parser.add_argument(
+        "--scada-root",
+        type=Path,
+        default=Path("/opt/scada"),
+        help="Raiz da instalação Rapid SCADA (padrão: /opt/scada).",
+    )
+    parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=Path("/var/backups/rc-geradores-rapid-secrets"),
+        help="Diretório raiz onde o backup 0700 será gravado.",
+    )
+    parser.add_argument(
+        "--agent-key-mode",
+        choices=("independent", "shared"),
+        default="independent",
+        help="independent (padrão): Agent recebe SecretKey própria; shared: mesma do Server.",
+    )
+    parser.add_argument(
+        "--password-length",
+        type=int,
+        default=32,
+        help="Comprimento da senha gerada para contas de aplicação (mínimo 16, padrão 32).",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Somente leitura: valida XMLs e user.dat sem alterar nada (padrão).",
+    )
+    mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Executa a rotação com backup 0700, validação e rollback automático em erro.",
+    )
+    mode.add_argument(
+        "--rollback",
+        type=Path,
+        metavar="BACKUP_PATH",
+        help="Restaura um backup criado anteriormente validando SHA-256.",
+    )
+    parser.add_argument(
+        "--restart-services",
+        action="store_true",
+        help="Com --apply, reinicia serviços Rapid SCADA que já estiverem ativos.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.rollback is not None:
+        result = restore_backup(args.rollback)
+        print(json.dumps({"mode": "rollback", **result}, indent=2, ensure_ascii=False))
+        return 0
+
+    paths = RapidPaths.from_root(args.scada_root)
+    if args.apply:
+        result = rotate_rapid_secrets(
+            paths,
+            backup_root=args.backup_dir,
+            agent_key_mode=args.agent_key_mode,
+            password_length=args.password_length,
+            restart_services=args.restart_services,
+        )
+        print(json.dumps({"mode": "apply", **result}, indent=2, ensure_ascii=False))
+        return 0
+
+    info = inspect_rapid_config(paths)
+    print(json.dumps({"mode": "check", **info}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
