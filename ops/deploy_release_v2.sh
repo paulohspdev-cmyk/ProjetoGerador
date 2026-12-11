@@ -318,8 +318,52 @@ tar --exclude='.git' --exclude='node_modules' --exclude='.output*' --exclude='ba
 
 echo "Backup: ${BACKUP}"
 
+restore_db_snapshot() {
+  # FAB-0106 A4: a bridge também grava no SQLite (traffic_store). Quando o deploy a preserva,
+  # ela fica fora de SWAP_SERVICES e segue com o banco aberto: trocar o arquivo e apagar
+  # -wal/-shm sob ela perde escritas e pode deixar um WAL órfão sobre o snapshot. Para a
+  # bridge ANTES de restaurar; o rollback religa todos os SERVICES no fim.
+  systemctl stop rc-geradores-bridge 2>/dev/null || true
+  python3 - "${DB_SNAPSHOT}" "${DB_FILE}" <<'PY'
+import os, shutil, sqlite3, sys
+src, dst = sys.argv[1:3]
+tmp = dst + ".rollback.tmp"
+shutil.copy2(src, tmp)
+c = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+try:
+    rows=[r[0] for r in c.execute("PRAGMA quick_check")]
+    integrity=[r[0] for r in c.execute("PRAGMA integrity_check")]
+finally:
+    c.close()
+if rows != ["ok"] or integrity != ["ok"]:
+    raise SystemExit("snapshot de rollback SQLite inválido")
+for suffix in ("-wal", "-shm"):
+    try:
+        os.unlink(dst + suffix)
+    except FileNotFoundError:
+        pass
+os.replace(tmp, dst)
+PY
+  chown rcgeradores:rcgeradores "${DB_FILE}" 2>/dev/null || true
+  chmod 0640 "${DB_FILE}" 2>/dev/null || true
+}
+
+# FAB-0106 A5: além de ERR, Ctrl-C (INT), kill (TERM) e queda da sessão SSH (HUP) no meio da
+# troca de runtime também restauram a produção anterior, em vez de deixar serviços parados.
+arm_rollback_traps() {
+  trap 'rc=$?; rollback; exit "$rc"' ERR
+  trap 'rollback; exit 130' INT
+  trap 'rollback; exit 143' TERM
+  trap 'rollback; exit 129' HUP
+}
+
+disarm_rollback_traps() {
+  trap - ERR INT TERM HUP
+}
+
 rollback() {
   trap - ERR
+  trap '' INT TERM HUP  # um segundo sinal não interrompe o rollback já em curso
   set +e
   echo; echo "========================================="; echo " FALHA - ROLLBACK TRANSACIONAL"; echo "========================================="
   systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null || true
@@ -355,28 +399,7 @@ rollback() {
   fi
 
   if [[ -n "${DB_SNAPSHOT}" && -f "${DB_SNAPSHOT}" ]]; then
-    python3 - "${DB_SNAPSHOT}" "${DB_FILE}" <<'PY'
-import os, shutil, sqlite3, sys
-src, dst = sys.argv[1:3]
-tmp = dst + ".rollback.tmp"
-shutil.copy2(src, tmp)
-c = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
-try:
-    rows=[r[0] for r in c.execute("PRAGMA quick_check")]
-    integrity=[r[0] for r in c.execute("PRAGMA integrity_check")]
-finally:
-    c.close()
-if rows != ["ok"] or integrity != ["ok"]:
-    raise SystemExit("snapshot de rollback SQLite inválido")
-for suffix in ("-wal", "-shm"):
-    try:
-        os.unlink(dst + suffix)
-    except FileNotFoundError:
-        pass
-os.replace(tmp, dst)
-PY
-    chown rcgeradores:rcgeradores "${DB_FILE}" 2>/dev/null || true
-    chmod 0640 "${DB_FILE}" 2>/dev/null || true
+    restore_db_snapshot
   fi
 
   cp -a "${BACKUP}/rc-geradores.env" "${ENV_FILE}" 2>/dev/null || true
@@ -406,8 +429,8 @@ PY
   echo "Rollback concluído para ${PREV_HEAD}."
 }
 
-# A partir daqui qualquer erro inesperado também restaura a produção anterior.
-trap 'rc=$?; rollback; exit "$rc"' ERR
+# A partir daqui qualquer erro inesperado (ou sinal) também restaura a produção anterior.
+arm_rollback_traps
 
 log "PARANDO SERVIÇOS RC PARA TROCA DE RUNTIME"
 systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null || true
@@ -615,7 +638,7 @@ chmod 0640 /var/lib/rc-geradores/deployed-commit
 [[ "$(cat /var/lib/rc-geradores/deployed-commit)" == "${CURRENT_HEAD}" ]] || { rollback; fail "deployed-commit divergiu do HEAD"; }
 
 # A partir deste ponto a nova release foi integralmente validada.
-trap - ERR
+disarm_rollback_traps
 rm -rf "${OLD_OUTPUT}" "${OLD_VENV}" "${OLD_READER}"
 
 if ! bash "${BASE}/ops/prune_deploy_backups.sh" "${BACKUP_ROOT}" "${RC_DEPLOY_BACKUP_RETENTION:-30}"; then

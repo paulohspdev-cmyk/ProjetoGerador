@@ -259,8 +259,12 @@ Por segurança, START/STOP ficam desabilitados na primeira instalação. Depois 
 
 ```bash
 cd /opt/rc-geradores
-sudo bash ops/install.sh --enable-control
+sudo bash ops/install.sh --reapply --enable-control
 ```
+
+Numa VM já instalada o instalador exige `--reapply`: faz backup do banco e do env em
+`/var/lib/rc-geradores/backups/reapply-*` antes de qualquer mudança e **não** atualiza o
+código. Código novo entra só por `ops/deploy_release.sh`, que é transacional e tem rollback.
 
 Isso habilita o executor privilegiado atualmente homologado para o **InteliGen 200**. A autorização não é inferida pela tela nem pelo modelo: cada ação exige simultaneamente `capabilities.<ação>=true`, contrato `commands.<ação>` no Controller Pack v4, pack `field_validated`, binding coerente, equipamento alcançável, RBAC e confirmação explícita. A infraestrutura reconhece START, STOP, AUTO, MANUAL, TEST, MCB OPEN/CLOSE, GCB OPEN/CLOSE e paralelismo, mas qualquer ação sem contrato físico homologado permanece fail-closed.
 

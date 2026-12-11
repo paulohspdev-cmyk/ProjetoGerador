@@ -24,6 +24,10 @@ TLS_SELF_SIGNED=0
 WEB_TLS_MODE_OVERRIDE=""
 EXTERNAL_PROXY_CIDRS_OVERRIDE=""
 PUBLIC_BASE_URL_OVERRIDE=""
+REAPPLY=0
+INSTALLED_MARKER="/var/lib/rc-geradores/deployed-commit"
+REAPPLY_BACKUP_ROOT="/var/lib/rc-geradores/backups"
+REAPPLY_DB_FILE="/var/lib/rc-geradores/rc-geradores.db"
 
 usage() {
   cat <<'EOF'
@@ -31,6 +35,8 @@ Uso: sudo bash ops/install.sh [opções]
 
 Opções:
   --enable-control              habilita START/STOP homologado da ComAp InteliGen 200
+  --reapply                     reaplica a configuração numa VM JÁ instalada: faz backup do
+                                banco/env antes e NÃO atualiza o código (use deploy_release.sh)
   --admin-email EMAIL           e-mail do primeiro administrador
   --admin-name NOME             nome do primeiro administrador
   --admin-password-file ARQ     arquivo chmod 600 com a senha inicial (automação segura)
@@ -69,6 +75,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --enable-control) ENABLE_CONTROL=1; shift ;;
+    --reapply) REAPPLY=1; shift ;;
     --admin-email) ADMIN_EMAIL="${2:?Informe o e-mail}"; shift 2 ;;
     --admin-name) ADMIN_NAME="${2:?Informe o nome}"; shift 2 ;;
     --admin-password-file) ADMIN_PASSWORD_FILE="${2:?Informe o arquivo}"; shift 2 ;;
@@ -149,6 +156,66 @@ if [[ -n "$ADMIN_PASSWORD_FILE" ]]; then
     exit 2
   }
 fi
+
+# FAB-0106 A6: numa VM já instalada este script fazia git pull da main, recriava o venv, rodava
+# migrações e apagava o leitor Rapid com os serviços ativos e SEM backup nem rollback. Agora
+# exige --reapply, faz backup do banco/env antes e mantém o commit implantado (código novo só
+# pelo deploy_release.sh, que é transacional).
+existing_installation() {
+  [[ -f "$INSTALLED_MARKER" || -d "$BASE/.git" ]]
+}
+
+backup_before_reapply() {
+  local dest
+  dest="$REAPPLY_BACKUP_ROOT/reapply-$(date +%Y%m%d-%H%M%S)"
+  # Roda dentro de $(...): set -e não vale aqui, então cada passo falha explicitamente.
+  mkdir -p "$dest" && chmod 0750 "$dest" || return 1
+  if [[ -f "$ENV_FILE" ]]; then cp -a "$ENV_FILE" "$dest/rc-geradores.env" || return 1; fi
+  if [[ -f "$INSTALLED_MARKER" ]]; then cp -a "$INSTALLED_MARKER" "$dest/deployed-commit" || return 1; fi
+  if [[ -d "$BASE/.git" ]]; then
+    git -c safe.directory="$BASE" -C "$BASE" rev-parse HEAD >"$dest/git-head" 2>/dev/null || true
+  fi
+  if [[ -f "$REAPPLY_DB_FILE" ]]; then
+    # API de backup do SQLite: cópia consistente mesmo com os serviços gravando.
+    python3 - "$REAPPLY_DB_FILE" "$dest/product-db-before.sqlite3" <<'PY'
+import sqlite3, sys
+src, dst = sys.argv[1:3]
+a = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+b = sqlite3.connect(dst)
+try:
+    a.backup(b)
+finally:
+    b.close()
+    a.close()
+c = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+try:
+    rows = [r[0] for r in c.execute("PRAGMA quick_check")]
+finally:
+    c.close()
+if rows != ["ok"]:
+    raise SystemExit("snapshot SQLite da reaplicação inválido: " + "; ".join(rows))
+PY
+    [[ $? -eq 0 ]] || return 1
+  fi
+  echo "$dest"
+}
+
+guard_existing_installation() {
+  existing_installation || return 0
+  if [[ "$REAPPLY" -ne 1 ]]; then
+    echo "ERRO: RC Geradores já instalado em $BASE." >&2
+    echo "  Atualizar código: sudo bash $BASE/ops/deploy_release.sh <ref> (transacional, com rollback)." >&2
+    echo "  Reaplicar configuração (ex.: --enable-control): repita o comando com --reapply." >&2
+    return 4
+  fi
+  REAPPLY_BACKUP="$(backup_before_reapply)" || {
+    echo "ERRO: backup anterior à reaplicação falhou; nada foi alterado." >&2
+    return 5
+  }
+  echo "Reaplicação: backup do banco/env em $REAPPLY_BACKUP"
+}
+
+guard_existing_installation || exit $?
 
 export DEBIAN_FRONTEND=noninteractive
 VM_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -243,9 +310,9 @@ systemctl daemon-reload
 
 echo "[3/15] Baixando/atualizando ProjetoGerador..."
 if [[ -d "$BASE/.git" ]]; then
-  git -C "$BASE" fetch origin main
-  git -C "$BASE" checkout main
-  git -C "$BASE" pull --ff-only origin main
+  # Só chega aqui com --reapply (guard_existing_installation): nunca puxa código novo.
+  echo "Reaplicação: mantendo o commit implantado $(git -C "$BASE" rev-parse --short HEAD)."
+  echo "Código novo só pelo deploy_release.sh."
 else
   rm -rf "$BASE"
   git clone --branch main --single-branch "$REPO" "$BASE"

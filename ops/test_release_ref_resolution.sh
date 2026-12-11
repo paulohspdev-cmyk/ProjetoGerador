@@ -70,3 +70,6 @@ RESOLVED_HEADS="$(resolve_release_commit "refs/heads/${AUDIT_BRANCH}")"
 }
 
 echo "Release ref resolution: OK"
+
+# FAB-0106 A4/A5/A6: rollback com bridge parada, sinais e reinstalação segura.
+bash "${ROOT}/ops/test_deploy_safety.sh"
