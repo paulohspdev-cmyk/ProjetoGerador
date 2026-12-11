@@ -847,7 +847,9 @@ for (const marker of [
   'mapping.get("readOnly") is True',
   "COMMAND_CAPABILITIES",
   'provision(str(generator["id"]), restart=False)',
-  "_restart_rapid()",
+  // FAB-0109 M6: o lote abre UMA janela de mutação e a fecha no finally (religa o que estava ativo).
+  "window_state = stop_for_mutation()",
+  "restore_after_mutation(window_state)",
 ]) {
   if (!dseProvisioner.includes(marker)) {
     failures.push(`provisionador DSE perdeu guardrail: ${marker}`);
