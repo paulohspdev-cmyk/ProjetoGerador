@@ -42,7 +42,7 @@ Linha de base e pre-condicoes:
 - Guardar a lista de geradores online no painel (contagem e tags).
 - Pre-condicoes:
   - `check` sem ERRO;
-  - espaco em `/var/lib/rc-geradores/backups`;
+  - espaco em `/var/lib/rc-geradores/backups` e em `/var/backups/rc-geradores-deploy` (backups de deploy, root 0700);
   - nenhuma operacao de comando em andamento;
   - janela fora do horario do `apt-daily-upgrade` (06:0x-06:4x UTC; ver `PROPOSTA_UNATTENDED_UPGRADES.md`).
 
@@ -56,7 +56,7 @@ sudo /opt/rc-geradores/ops/deploy_release.sh <SHA-ou-ref-autorizado>
 
 Acompanhar no log:
 
-- `Backup: /var/lib/rc-geradores/backups/deploy-AAAAMMDD-HHMMSS`: anotar o caminho;
+- `Backup: /var/backups/rc-geradores-deploy/deploy-AAAAMMDD-HHMMSS`: anotar o caminho (antes do FAB-0109 ficava em `/var/lib/rc-geradores/backups`);
 - `BRIDGE PRESERVADA` ou `BRIDGE SERA REINICIADA`, com os arquivos que motivaram. Conferir se bate com o que o release muda;
 - `INSTALANDO UNIDADES SYSTEMD VERSIONADAS`: copia `infrastructure/systemd/*.service` e faz `daemon-reload`.
   - O template `rc-geradores-bridge@.service` e copiado mas nao e habilitado;

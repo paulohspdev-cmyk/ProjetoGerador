@@ -102,3 +102,15 @@ assert diagnosis["origin"] == "configuration"
 assert diagnosis["code"] == "no_rapid_device"
 
 print("RC Geradores evidência de conectividade: OK")
+
+# FAB-0109 M3: bridge fora (status ausente/ilegível/velho) abre indisponibilidade bridge_down.
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(Path(__file__).resolve().parent / "traffic_bridge_down.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Indisponibilidade com a bridge fora (FAB-0109 M3): OK")
