@@ -182,7 +182,7 @@ for tag in IBCOM:
     row = rows[tag]
     assert row["telemetrySource"] == "ibcom_web" and row["status"] == "online", (tag, row["status"], row["lastError"])
     assert row["telemetryStale"] is False and row["rpm"] == 1500, (tag, row["telemetryStale"])
-rapid.stop_ibcom_snapshot_pump()
+assert rapid.stop_ibcom_snapshot_pump() is True
 assert not rapid.ibcom_snapshot_pump_stats()["running"]
 os.environ["RC_IBCOM_WEB_MODE"] = "snapshot"
 assert rapid.ibcom_snapshot_pump_tick(db.list_generators) == 0  # processo leitor: não faz nada
@@ -190,9 +190,81 @@ os.environ.pop("RC_IBCOM_WEB_MODE")
 print(f"Sem requisição: bomba da API grava G-127/G-204 ({len(stamps)} carimbos em sequência, sem reader "
       ".NET, sem GET) e o worker os vê online e não stale: OK")
 
-# 1. API via GET (mesmo caminho): banco limpo.
+# 0b. Encerramento REAL (Q01 rev 52): a thread da bomba presa numa passada durante o stop.
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import threading  # noqa: E402
+
 rapid.overlay_generators = _overlay
 rapid.read_channels = _reader
+
+
+def blocked_pump(where):
+    """Inicia a bomba com a passada presa em ``where`` ('coleta' ou 'banco') até ``release``."""
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(30), "teste não liberou a bomba"
+
+    def provider():
+        if where == "banco":
+            hold()  # presa lendo o inventário no banco
+        return db.list_generators()
+
+    def collector(g):
+        if where == "coleta" and ibcom_web.supports(g):
+            hold()  # presa na coleta IB-COM
+        return api_collector(g)
+
+    ibcom_web.telemetry = collector
+    assert rapid.start_ibcom_snapshot_pump(provider) is True
+    assert entered.wait(10), f"bomba não entrou na passada ({where})"
+    return release
+
+
+for where in ("coleta", "banco"):
+    # (a) não termina no prazo: stop devolve False, alerta registrado, stats = estado real.
+    release = blocked_pump(where)
+    out = io.StringIO()
+    t0 = time.monotonic()
+    with contextlib.redirect_stdout(out):
+        stopped = rapid.stop_ibcom_snapshot_pump(timeout=0.5)
+    waited = time.monotonic() - t0
+    stats = rapid.ibcom_snapshot_pump_stats()
+    assert stopped is False and waited >= 0.45, (where, stopped, waited)
+    assert stats["running"] is True and stats["stopping"] is True, (where, stats)  # não mascara
+    assert "ALERTA: bomba IB-COM não terminou" in out.getvalue(), out.getvalue()
+    # Nova bomba não é iniciada por cima da que ainda encerra.
+    os.environ["RC_IBCOM_SNAPSHOT_PUMP_STOP_SECONDS"] = "0.2"
+    rapid.IBCOM_PUMP_STOP_SECONDS = 0.2
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert rapid.start_ibcom_snapshot_pump(db.list_generators) is False
+    assert "nova bomba não iniciada" in out.getvalue(), out.getvalue()
+    assert sum(t.name == "rc-ibcom-snapshot-pump" for t in threading.enumerate()) == 1
+    # Liberada a passada, a thread sai; stop seguinte confirma e stats mostra parada.
+    release.set()
+    assert rapid.stop_ibcom_snapshot_pump(timeout=10) is True
+    stats = rapid.ibcom_snapshot_pump_stats()
+    assert stats["running"] is False and stats["stopping"] is False, (where, stats)
+    assert not any(t.name == "rc-ibcom-snapshot-pump" for t in threading.enumerate())
+
+    # (b) termina dentro do prazo: stop ESPERA a passada em curso e só então devolve True.
+    release = blocked_pump(where)
+    threading.Timer(0.4, release.set).start()
+    t0 = time.monotonic()
+    assert rapid.stop_ibcom_snapshot_pump(timeout=10) is True
+    waited = time.monotonic() - t0
+    assert waited >= 0.35, (where, waited)
+    assert not rapid.ibcom_snapshot_pump_stats()["running"]
+    assert not any(t.name == "rc-ibcom-snapshot-pump" for t in threading.enumerate())
+rapid.IBCOM_PUMP_STOP_SECONDS = 5.0
+ibcom_web.telemetry = api_collector
+print("Encerramento real (passada presa na coleta e no banco): stop espera a thread; sem terminar "
+      "no prazo devolve False, alerta e stats running/stopping reais; sem 2ª bomba: OK")
+
+# 1. API via GET (mesmo caminho): banco limpo.
 flush()
 with db.connect() as conn:
     conn.execute("DELETE FROM generator_telemetry_snapshots")
