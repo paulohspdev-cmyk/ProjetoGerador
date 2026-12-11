@@ -6,9 +6,12 @@ de assets, catálogo técnico explicitamente marcado e canais realmente provisio
 """
 
 import json
+import os
+import threading
+import time
 
 from . import db
-from .controller_library import catalog_for_model
+from .controller_library import catalog_power_topology_hint
 
 POWER_TOPOLOGY_AUTO = "auto"
 POWER_TOPOLOGY_MAINS = "mains_genset"
@@ -59,10 +62,7 @@ def topology_from_configured_metrics(
 
 
 def _catalog_topology(generator: dict) -> tuple[str, str] | None:
-    item = catalog_for_model(str(generator.get("controller_model") or ""))
-    if not item:
-        return None
-    raw = item.get("powerTopology", item.get("power_topology"))
+    raw = catalog_power_topology_hint(str(generator.get("controller_model") or ""))
     if raw is None:
         return None
     try:
@@ -72,75 +72,72 @@ def _catalog_topology(generator: dict) -> tuple[str, str] | None:
     return topology, "catalog"
 
 
-def _asset_graph_topology(generator: dict) -> tuple[str, str] | None:
-    generator_id = str(generator.get("id") or "").strip()
-    if not generator_id:
-        return None
-
+# FAB-0097 R2: a topologia por grafo de assets abria uma conexão SQLite e lia TODOS os assets e
+# links a cada gerador (O(N²) por passada do overlay). Agora o resultado de todos os geradores é
+# calculado de uma vez num índice legacy_generator_id -> resultado. A cada
+# RC_ASSET_TOPOLOGY_CHECK_SECONDS uma consulta agregada compara a assinatura das tabelas e
+# reconstrói o índice se o cadastro mudou; acima de RC_ASSET_TOPOLOGY_MAX_AGE_SECONDS reconstrói
+# de qualquer forma (cobre edição no mesmo segundo que preserva contagem e tamanhos).
+def _env_seconds(name: str, default: float, minimum: float) -> float:
     try:
-        with db.connect() as conn:
-            tables = {
-                str(row[0])
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            if not {"assets", "asset_links"}.issubset(tables):
-                return None
+        return max(minimum, float(os.environ.get(name, str(default)) or default))
+    except ValueError:
+        return default
 
-            asset = conn.execute(
-                "SELECT id, metadata_json FROM assets WHERE legacy_generator_id=?",
-                (generator_id,),
-            ).fetchone()
-            if not asset:
-                return None
 
-            try:
-                metadata = json.loads(str(asset["metadata_json"] or "{}"))
-            except (TypeError, ValueError, json.JSONDecodeError):
-                metadata = {}
+ASSET_TOPOLOGY_CHECK_SECONDS = _env_seconds("RC_ASSET_TOPOLOGY_CHECK_SECONDS", 1.0, 0.0)
+ASSET_TOPOLOGY_MAX_AGE_SECONDS = _env_seconds("RC_ASSET_TOPOLOGY_MAX_AGE_SECONDS", 30.0, 1.0)
+_ASSET_SIGNATURE_SQL = """
+SELECT
+  (SELECT COUNT(*) FROM assets),
+  (SELECT COALESCE(MAX(updated_at), 0) FROM assets),
+  (SELECT TOTAL(updated_at) FROM assets),
+  (SELECT TOTAL(LENGTH(metadata_json) + LENGTH(kind) + LENGTH(COALESCE(legacy_generator_id, ''))) FROM assets),
+  (SELECT COUNT(*) FROM asset_links),
+  (SELECT COALESCE(MAX(created_at), 0) FROM asset_links),
+  (SELECT TOTAL(LENGTH(from_asset_id) + LENGTH(to_asset_id)) FROM asset_links)
+"""
+_asset_index_lock = threading.Lock()
+_asset_index: dict = {"index": None, "signature": None, "checked_at": None, "built_at": None}
+asset_topology_stats = {"builds": 0, "signatureChecks": 0, "errors": 0}
 
-            explicit = metadata.get("powerTopology", metadata.get("power_topology"))
-            if explicit is not None:
-                try:
-                    return normalize_power_topology(explicit, allow_auto=False), "asset_metadata"
-                except ValueError:
-                    pass
 
-            if isinstance(metadata.get("hasMainsSource"), bool):
-                return (
-                    POWER_TOPOLOGY_MAINS
-                    if metadata["hasMainsSource"]
-                    else POWER_TOPOLOGY_GENSET_ONLY,
-                    "asset_metadata",
-                )
+def invalidate_power_topology_cache() -> None:
+    """Força revalidação na próxima consulta (ex.: depois de alterar assets neste processo)."""
+    with _asset_index_lock:
+        _asset_index.update(index=None, signature=None, checked_at=None, built_at=None)
 
-            rows = conn.execute("SELECT id, kind FROM assets").fetchall()
-            kinds = {str(row["id"]): str(row["kind"] or "").strip().lower() for row in rows}
-            links = conn.execute(
-                "SELECT from_asset_id, to_asset_id FROM asset_links"
-            ).fetchall()
-    except Exception:
-        # A topologia de domínio é uma evidência auxiliar. Falha de leitura não pode
-        # derrubar o dashboard nem forçar uma classificação.
+
+def _topology_for_asset(asset_id: str, metadata_raw, kinds: dict, adjacency: dict):
+    try:
+        metadata = json.loads(str(metadata_raw or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        # Mesmo resultado do código anterior (AttributeError capturado -> sem evidência).
         return None
 
-    adjacency: dict[str, set[str]] = {}
-    for link in links:
-        left = str(link["from_asset_id"])
-        right = str(link["to_asset_id"])
-        adjacency.setdefault(left, set()).add(right)
-        adjacency.setdefault(right, set()).add(left)
+    explicit = metadata.get("powerTopology", metadata.get("power_topology"))
+    if explicit is not None:
+        try:
+            return normalize_power_topology(explicit, allow_auto=False), "asset_metadata"
+        except ValueError:
+            pass
 
-    start = str(asset["id"])
-    seen = {start}
-    frontier = {start}
+    if isinstance(metadata.get("hasMainsSource"), bool):
+        return (
+            POWER_TOPOLOGY_MAINS if metadata["hasMainsSource"] else POWER_TOPOLOGY_GENSET_ONLY,
+            "asset_metadata",
+        )
+
+    seen = {asset_id}
+    frontier = {asset_id}
     # Até quatro saltos cobre GEN -> BUS -> ATS -> REDE sem transformar qualquer
     # asset remoto do site em evidência indevida.
     for _ in range(4):
         next_frontier: set[str] = set()
         for node in frontier:
-            for neighbor in adjacency.get(node, set()):
+            for neighbor in adjacency.get(node, ()):
                 if neighbor in seen:
                     continue
                 seen.add(neighbor)
@@ -151,6 +148,82 @@ def _asset_graph_topology(generator: dict) -> tuple[str, str] | None:
             break
         frontier = next_frontier
     return None
+
+
+def _build_asset_index(conn) -> dict[str, tuple[str, str] | None]:
+    assets = conn.execute(
+        "SELECT id, kind, legacy_generator_id, metadata_json FROM assets"
+    ).fetchall()
+    links = conn.execute("SELECT from_asset_id, to_asset_id FROM asset_links").fetchall()
+    kinds = {str(row["id"]): str(row["kind"] or "").strip().lower() for row in assets}
+    adjacency: dict[str, set[str]] = {}
+    for link in links:
+        left = str(link["from_asset_id"])
+        right = str(link["to_asset_id"])
+        adjacency.setdefault(left, set()).add(right)
+        adjacency.setdefault(right, set()).add(left)
+    index: dict[str, tuple[str, str] | None] = {}
+    for row in assets:
+        generator_id = str(row["legacy_generator_id"] or "").strip()
+        if generator_id:
+            index[generator_id] = _topology_for_asset(
+                str(row["id"]), row["metadata_json"], kinds, adjacency
+            )
+    return index
+
+
+def _asset_topology_index() -> dict[str, tuple[str, str] | None] | None:
+    """Índice válido do cadastro de assets, ou None se as tabelas não existem/falharam."""
+    now = time.monotonic()
+    with _asset_index_lock:
+        checked_at = _asset_index["checked_at"]
+        if (
+            checked_at is not None
+            and now - checked_at < ASSET_TOPOLOGY_CHECK_SECONDS
+        ):
+            return _asset_index["index"]
+        try:
+            with db.connect() as conn:
+                tables = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if not {"assets", "asset_links"}.issubset(tables):
+                    _asset_index.update(index=None, signature=None, checked_at=now, built_at=None)
+                    return None
+                signature = tuple(conn.execute(_ASSET_SIGNATURE_SQL).fetchone())
+                asset_topology_stats["signatureChecks"] += 1
+                built_at = _asset_index["built_at"]
+                if (
+                    _asset_index["index"] is not None
+                    and signature == _asset_index["signature"]
+                    and built_at is not None
+                    and now - built_at < ASSET_TOPOLOGY_MAX_AGE_SECONDS
+                ):
+                    _asset_index["checked_at"] = now
+                    return _asset_index["index"]
+                index = _build_asset_index(conn)
+        except Exception:
+            # A topologia de domínio é uma evidência auxiliar. Falha de leitura não pode
+            # derrubar o dashboard nem forçar uma classificação; tenta de novo na próxima.
+            asset_topology_stats["errors"] += 1
+            _asset_index.update(index=None, signature=None, checked_at=None, built_at=None)
+            return None
+        asset_topology_stats["builds"] += 1
+        _asset_index.update(index=index, signature=signature, checked_at=now, built_at=now)
+        return index
+
+
+def _asset_graph_topology(generator: dict) -> tuple[str, str] | None:
+    generator_id = str(generator.get("id") or "").strip()
+    if not generator_id:
+        return None
+    index = _asset_topology_index()
+    if not index:
+        return None
+    return index.get(generator_id)
 
 
 def resolve_power_topology(
