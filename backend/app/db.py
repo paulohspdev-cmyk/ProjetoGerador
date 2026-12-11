@@ -791,12 +791,13 @@ def get_telemetry_snapshot(generator_id):
 
 
 def list_telemetry_snapshots() -> dict[str, dict]:
-    """Todos os snapshots numa única consulta (pré-carga do overlay; evita 1 SELECT por gerador)."""
-    try:
-        with connect() as conn:
-            rows = _select_snapshots(conn)
-    except sqlite3.OperationalError:
-        return {}
+    """Todos os snapshots numa única consulta (pré-carga do overlay; evita 1 SELECT por gerador).
+
+    Falha de leitura PROPAGA: o chamador distingue "nenhum snapshot" de "não consegui ler" e
+    não transforma erro em ausência de last-known.
+    """
+    with connect() as conn:
+        rows = _select_snapshots(conn)
     result: dict[str, dict] = {}
     for row in rows:
         snapshot = _snapshot_from_row(row)
