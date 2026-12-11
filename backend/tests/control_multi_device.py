@@ -160,16 +160,27 @@ async def validate_payload():
         result = await control.send_homologated_command(generator, "start")
 
     assert result["accepted"] is True
-    assert result["state"] == "failed" and result["ok"] is False
+    # RCG-07 B3: aceito pela bridge sem feedback depois do envio nunca é "failed": fica
+    # in_progress (não repita; confira o estado do gerador), commandState expired.
+    assert result["state"] == "in_progress" and result["ok"] is False, result
+    assert result["commandState"] == "expired", result
     payload = json.loads(writer.payload.decode("utf-8").strip())
     assert payload["device"] == 204
     assert payload["action"] == "start"
     assert payload["confirm"] == "REMOTE_CONTROL_CONFIRMED"
-    for accepted, confirmed, state in ((True, True, "confirmed"), (True, False, "failed"), (False, False, "rejected")):
-        with patch.object(control, "command_firmware_approval", return_value=(True, "teste")), patch.object(control, "_send_socket_command", AsyncMock(return_value={"ok": True, "accepted": accepted, "feedback_confirmed": confirmed})):
+    # B3: "rejected" só com recusa explícita da bridge; aceite=False sem estado depois do
+    # envio é indeterminado (a bridge antiga usa o mesmo formato para recusa e falha pós-escrita).
+    cases = (
+        ({"ok": True, "accepted": True, "feedback_confirmed": True}, "confirmed", "confirmed"),
+        ({"ok": True, "accepted": True, "feedback_confirmed": False}, "in_progress", "expired"),
+        ({"ok": True, "accepted": False, "feedback_confirmed": False}, "in_progress", "indeterminate"),
+        ({"ok": False, "accepted": False, "state": "rejected", "written": False}, "rejected", "rejected"),
+    )
+    for reply, state, command_state in cases:
+        with patch.object(control, "command_firmware_approval", return_value=(True, "teste")), patch.object(control, "_send_socket_command", AsyncMock(return_value=reply)):
             result = await control.send_homologated_command(generator, "start")
-        assert result["state"] == state
-        assert result["ok"] is (accepted and confirmed)
+        assert result["state"] == state and result["commandState"] == command_state, (reply, result)
+        assert result["ok"] is (command_state == "confirmed")
 
 
 async def validate_unit_backoff():

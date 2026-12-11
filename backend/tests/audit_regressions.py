@@ -1691,3 +1691,17 @@ command_gate = subprocess.run(
 )
 assert command_gate.returncode == 0, command_gate.stdout
 print("Gate de homologação de comando no pack (RCG-07 FAB-0089 B5/N21): OK")
+
+# RCG-07 FAB-0089 (Q01 B3 / E01 N08): estados explícitos do comando na API.
+command_states = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_states_api.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert command_states.returncode == 0, command_states.stdout
+print("Estados explícitos do comando na API (RCG-07 FAB-0089 B3/N08): OK")
