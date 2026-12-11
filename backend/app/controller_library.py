@@ -11,6 +11,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from .config import PROJECT_ROOT
+from .env_values import env_float
 
 CATALOG_FILE = PROJECT_ROOT / "controllers" / "catalog" / "catalog-v1.json"
 PACK_SCHEMA_FILES = {
@@ -242,10 +243,7 @@ _PACKS_CACHE_VALUE: list[dict] | None = None
 # geradores). Agora é varrido no máximo uma vez por PACK_INVENTORY_TTL s e o índice
 # modelo/alias -> pack é montado uma vez por assinatura do inventário. Mudança de manifesto em
 # disco continua detectada (pela assinatura) em até PACK_INVENTORY_TTL s.
-try:
-    PACK_INVENTORY_TTL = min(60.0, max(0.0, float(os.environ.get("RC_PACK_INVENTORY_TTL", "5") or 5)))
-except ValueError:
-    PACK_INVENTORY_TTL = 5.0
+PACK_INVENTORY_TTL = env_float("RC_PACK_INVENTORY_TTL", 5.0, 0.0, 60.0)  # FAB-0109 M16
 _PACKS_CHECKED_AT: float | None = None
 # Single-flight (Q01 rev.35): só uma thread varre o inventário; as demais esperam neste lock e,
 # na dupla checagem, usam o resultado dela (1 varredura por TTL mesmo com N threads no miss).
