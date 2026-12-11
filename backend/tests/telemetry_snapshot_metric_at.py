@@ -134,4 +134,16 @@ else:
 assert db.get_telemetry_snapshot("g1")["updated_at"] == now  # rollback do lote inteiro
 print("Lote com item inválido: rollback de todos: OK")
 
+# list_telemetry_snapshots propaga falha de leitura (erro != "sem snapshot")
+db.DB_FILE = Path(tmp.name) / "sem-tabela.db"
+try:
+    db.list_telemetry_snapshots()
+except sqlite3.OperationalError:
+    pass
+else:
+    raise AssertionError("falha de leitura virou lista vazia")
+assert db.get_telemetry_snapshot("g1") is None  # consulta unitária mantém o contrato antigo
+db.DB_FILE = Path(os.environ["RC_DB_FILE"])
+print("Pré-carga propaga falha de leitura (não vira 'sem snapshot'): OK")
+
 print("RC Geradores snapshot com carimbo por métrica (FAB-0097 R2): OK")
