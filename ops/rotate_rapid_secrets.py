@@ -40,7 +40,6 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -1055,31 +1054,25 @@ _AUTH_ERROR_MARKERS: tuple[str, ...] = (
 )
 
 
-_LOG_LINE_TS_RE = re.compile(
-    r"^(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(?:\.\d+)?"
-    r"(?:Z|[+-]\d{2}:?\d{2})?"
-    r"(?:\s+\[[^\]]+\])?\s+(?:<[^>]+>\s+)?(?P<msg>.+?)\s*$"
+_LOG_LINE_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+)?"
+    r"(?:\[[^\]]+\]\s+)?(?:<[^>]+>\s+)?(?P<msg>.+?)\s*$"
 )
 
 
-def _parse_log_timestamp(ts_raw: str) -> datetime | None:
-    try:
-        return datetime.strptime(ts_raw.replace("T", " "), "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return None
+@dataclass(frozen=True)
+class LogCursor:
+    path: Path
+    offset: int
+    inode: int | None
+    existed: bool
 
 
-def _server_log_confirms_user_login(
-    server_log_delta: str,
-    username: str,
-    *,
-    started_at_local: datetime | None = None,
-    started_at_utc: datetime | None = None,
-) -> bool:
-    """Confirma linha COMPLETA com timestamp pós-subida da mensagem EXATA de login do ScadaServer (ServerListener.cs).
+def _server_log_confirms_user_login(server_log_delta: str, username: str) -> bool:
+    """Confirma linha COMPLETA no delta pós-offset de ScadaServer.log com a mensagem EXATA de ServerListener.cs.
 
+    - Não depende de parsing de timestamp: a garantia temporal vem exclusivamente do cursor (offset + inode).
     - Recusa substrings embutidas em texto arbitrário (exige linha inteira casada).
-    - Recusa linhas sem timestamp ou com timestamp anterior ao início do restart.
     - Mensagens genéricas de TCP/sessão ('Client connected', 'Session created') NÃO são aceitas.
     """
     uname = (username or "").strip().lower()
@@ -1091,25 +1084,11 @@ def _server_log_confirms_user_login(
         f"пользователь {uname} успешно аутентифицирован",
     }
     for raw_line in server_log_delta.splitlines():
-        m = _LOG_LINE_TS_RE.match(raw_line.strip())
+        m = _LOG_LINE_RE.match(raw_line.strip())
         if not m:
             continue
         msg = m.group("msg").strip().lower()
-        if msg not in expected_messages:
-            continue
-        ts_dt = _parse_log_timestamp(m.group("ts"))
-        if ts_dt is None:
-            continue
-        # Aceita tanto relógio local quanto UTC do Rapid SCADA, com margem de 2 s para arredondamento de segundo
-        ok_time = False
-        if started_at_local is None and started_at_utc is None:
-            ok_time = True
-        else:
-            if started_at_local is not None and (ts_dt - started_at_local).total_seconds() >= -2.0:
-                ok_time = True
-            if started_at_utc is not None and (ts_dt - started_at_utc).total_seconds() >= -2.0:
-                ok_time = True
-        if ok_time:
+        if msg in expected_messages:
             return True
     return False
 
@@ -1153,27 +1132,58 @@ def _validate_log_file_origin(
             )
 
 
-def _snapshot_log_offsets(log_files: dict[str, Path]) -> dict[str, int]:
-    offsets: dict[str, int] = {}
+def _snapshot_log_cursors(
+    log_files: dict[str, Path],
+    *,
+    stat_fn: Callable[[Path], Any] | None = None,
+) -> dict[str, LogCursor]:
+    """Captura (offset em bytes, inode) de cada log ANTES de subir os serviços."""
+    st_fn = stat_fn or (lambda p: p.lstat())
+    cursors: dict[str, LogCursor] = {}
     for key, path in log_files.items():
-        try:
-            offsets[key] = path.stat().st_size if path.is_file() else 0
-        except OSError:
-            offsets[key] = 0
-    return offsets
+        if path.is_file():
+            st = st_fn(path)
+            cursors[key] = LogCursor(
+                path=path,
+                offset=int(st.st_size),
+                inode=getattr(st, "st_ino", None),
+                existed=True,
+            )
+        else:
+            cursors[key] = LogCursor(path=path, offset=0, inode=None, existed=False)
+    return cursors
 
 
-def _read_log_delta(path: Path, start_offset: int) -> str:
+def _read_log_delta_strict(
+    cursor: LogCursor,
+    *,
+    stat_fn: Callable[[Path], Any] | None = None,
+) -> str:
+    """Lê apenas bytes escritos DEPOIS de cursor.offset; falha segura se o log encolher ou trocar de inode."""
+    path = cursor.path
     if not path.is_file():
+        if cursor.existed:
+            raise RuntimeError(
+                f"rotação/remoção detectada em {path.name} durante verificação de autenticação (falha segura)"
+            )
         return ""
-    try:
-        size = path.stat().st_size
-        offset = start_offset if size >= start_offset else 0
-        with path.open("rb") as fh:
-            fh.seek(offset)
-            return fh.read().decode("utf-8", errors="replace")
-    except OSError:
-        return ""
+    st_fn = stat_fn or (lambda p: p.lstat())
+    st = st_fn(path)
+    cur_size = int(st.st_size)
+    cur_ino = getattr(st, "st_ino", None)
+    if cursor.existed:
+        if cursor.inode is not None and cur_ino is not None and cur_ino != cursor.inode:
+            raise RuntimeError(
+                f"rotação de log detectada em {path.name} (inode {cursor.inode} -> {cur_ino}); falha segura"
+            )
+        if cur_size < cursor.offset:
+            raise RuntimeError(
+                f"truncamento/rotação de log detectada em {path.name} "
+                f"(tamanho {cur_size} < offset {cursor.offset}); falha segura"
+            )
+    with path.open("rb") as fh:
+        fh.seek(cursor.offset)
+        return fh.read().decode("utf-8", errors="replace")
 
 
 def _resolve_rapid_log_files(paths: RapidPaths, log_root: Path | None) -> dict[str, Path]:
@@ -1224,21 +1234,18 @@ def verify_rapid_post_start_auth(
     comm_username: str,
     web_username: str,
     controller: SystemdServiceController,
-    log_offsets: dict[str, int],
-    log_files: dict[str, Path],
+    log_cursors: dict[str, LogCursor],
     log_root: Path,
-    started_at_local: datetime,
-    started_at_utc: datetime,
     reader_bin: Path | None = None,
     timeout_s: float = 30.0,
     poll_interval_s: float = 0.5,
     stat_fn: Callable[[Path], Any] | None = None,
     enforce_posix_checks: bool | None = None,
 ) -> dict[str, Any]:
-    """Verificador REAL pós-subida (fail-closed): valida origem dos logs e exige linha completa com timestamp pós-subida."""
-    for log_path in log_files.values():
+    """Verificador REAL pós-subida (fail-closed) baseado exclusivamente em offset+inode pós-subida."""
+    for cursor in log_cursors.values():
         _validate_log_file_origin(
-            log_path,
+            cursor.path,
             log_root,
             paths,
             stat_fn=stat_fn,
@@ -1261,10 +1268,10 @@ def verify_rapid_post_start_auth(
             if not controller.is_active(svc):
                 raise RuntimeError(f"serviço {svc} caiu durante verificação de autenticação pós-subida")
 
-        # 2. Lê apenas o delta de log escrito APÓS o restart
-        srv_delta = _read_log_delta(log_files["server"], log_offsets.get("server", 0))
-        comm_delta = _read_log_delta(log_files["comm"], log_offsets.get("comm", 0))
-        web_delta = _read_log_delta(log_files["web"], log_offsets.get("web", 0))
+        # 2. Lê exclusivamente os bytes escritos DEPOIS do offset capturado antes de subir (falha em rotação/inode)
+        srv_delta = _read_log_delta_strict(log_cursors["server"], stat_fn=stat_fn)
+        comm_delta = _read_log_delta_strict(log_cursors["comm"], stat_fn=stat_fn)
+        web_delta = _read_log_delta_strict(log_cursors["web"], stat_fn=stat_fn)
 
         # 3. Qualquer marcador de erro de credencial/chave falha imediatamente
         for name, text in (("ScadaServer.log", srv_delta), ("ScadaComm.log", comm_delta), ("ScadaWeb.log", web_delta)):
@@ -1273,28 +1280,18 @@ def verify_rapid_post_start_auth(
                 if marker in low:
                     raise RuntimeError(f"erro de autenticação detectado em {name}: {marker}")
 
-        # 4. Evidência ESPECÍFICA (linha completa + timestamp pós-subida) de login de ScadaComm no ScadaServer
+        # 4. Evidência ESPECÍFICA (linha completa pós-offset) de login de ScadaComm no ScadaServer
         if not comm_ok:
-            if _server_log_confirms_user_login(
-                srv_delta,
-                comm_username,
-                started_at_local=started_at_local,
-                started_at_utc=started_at_utc,
-            ):
+            if _server_log_confirms_user_login(srv_delta, comm_username):
                 comm_ok = True
             elif reader_bin is not None and reader_bin.is_file():
                 if _verify_reader_auth(reader_bin, paths.comm_xml):
                     comm_ok = True
                     reader_verified = True
 
-        # 5. Evidência ESPECÍFICA (linha completa + timestamp pós-subida) de login de ScadaWeb no ScadaServer
+        # 5. Evidência ESPECÍFICA (linha completa pós-offset) de login de ScadaWeb no ScadaServer
         if not web_ok:
-            if _server_log_confirms_user_login(
-                srv_delta,
-                web_username,
-                started_at_local=started_at_local,
-                started_at_utc=started_at_utc,
-            ):
+            if _server_log_confirms_user_login(srv_delta, web_username):
                 web_ok = True
 
         if comm_ok and web_ok:
@@ -1321,7 +1318,6 @@ def rollback_rapid_secrets(
     *,
     paths: RapidPaths,
     backup_root: Path,
-    restart_services: bool = False,
     service_controller: SystemdServiceController | None = None,
     expected_uid: int | None = None,
     stat_fn: Callable[[Path], Any] | None = None,
@@ -1329,12 +1325,13 @@ def rollback_rapid_secrets(
     chown_fn: Callable[[Path, int, int], None] | None = None,
     enforce_posix_checks: bool | None = None,
     _inject_write_failure: bool = False,
+    _inject_signal_during_write: int | None = None,
     _hold_lock: bool = True,
 ) -> dict[str, Any]:
-    """Valida backup ANTES de parar serviços; sob lock exclusivo + trap de sinais; nunca engole falha ao religar."""
+    """Restaura backup com ciclo obrigatório de serviços, lock exclusivo, journal de intenção e trap de sinais."""
     lock_cm = _exclusive_operation_lock(backup_root) if _hold_lock else contextlib.nullcontext()
     with lock_cm, _signal_trap():
-        # 1. Validação completa ANTES de tocar em serviços
+        # 1. Validação completa ANTES de tocar em serviços ou gravar journal
         resolved_dir, staged = _stage_verified_backup(
             backup_dir,
             paths=paths,
@@ -1344,24 +1341,52 @@ def rollback_rapid_secrets(
             enforce_posix_checks=enforce_posix_checks,
         )
 
-        controller = service_controller or SystemdServiceController()
-        previously_active: list[str] = []
-        services_stopped = False
-        if restart_services:
-            previously_active = [
-                svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
-            ]
+        pending_journal = _read_journal(backup_root)
+        if pending_journal is not None:
+            j_dir = Path(os.path.realpath(str(pending_journal.get("backupDir") or "")))
+            if j_dir != resolved_dir:
+                raise RuntimeError(
+                    f"journal pendente pertence a outro backup ({j_dir}); execute --recover primeiro"
+                )
 
+        controller = service_controller or SystemdServiceController()
+        previously_active = [
+            svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
+        ]
+        # Se havia journal pendente para este mesmo backup, preserva a lista de serviços dele caso já estivessem parados
+        if pending_journal and not previously_active:
+            previously_active = list(pending_journal.get("previouslyActive") or [])
+
+        # Grava o MESMO journal de intenção do apply ANTES de parar serviços ou escrever arquivos
+        journal_data: dict[str, Any] = {
+            "state": "in_progress",
+            "operation": "rollback",
+            "backupDir": str(resolved_dir),
+            "scadaRoot": str(Path(os.path.realpath(str(paths.scada_root)))),
+            "previouslyActive": previously_active,
+            "filesModified": False,
+            "pid": os.getpid(),
+            "startedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        _write_journal(backup_root, journal_data)
+
+        services_stopped = False
+        files_modified = False
         try:
-            if restart_services and previously_active:
+            if previously_active:
                 _stop_services_in_order(controller, previously_active)
                 services_stopped = True
 
-            if _inject_write_failure:
-                raise RuntimeError("falha simulada durante escrita no rollback")
+            files_modified = True
+            journal_data["filesModified"] = True
+            _write_journal(backup_root, journal_data)
 
             restored: list[str] = []
-            for label, target, entry, data in staged:
+            for idx, (label, target, entry, data) in enumerate(staged):
+                if idx == 2 and _inject_signal_during_write is not None:
+                    raise _RotationInterrupted(_inject_signal_during_write)
+                if idx == 2 and _inject_write_failure:
+                    raise RuntimeError("falha simulada durante escrita no rollback")
                 _atomic_write_bytes(target, data)
                 _apply_and_verify_metadata(
                     target,
@@ -1374,14 +1399,12 @@ def rollback_rapid_secrets(
                 restored.append(label)
 
             restarted: list[str] = []
-            if restart_services and previously_active:
+            if previously_active:
                 restarted = _start_and_verify_services(controller, previously_active)
                 services_stopped = False
 
-            # Se havia journal pendente apontando para este backup, limpa após restauração completa
-            journal = _read_journal(backup_root)
-            if journal and Path(os.path.realpath(str(journal.get("backupDir") or ""))) == resolved_dir:
-                _clear_journal(backup_root)
+            # Só limpa o journal depois que os 5 arquivos e todos os serviços estão restaurados e ativos
+            _clear_journal(backup_root)
 
             return {
                 "backupDir": str(resolved_dir),
@@ -1390,24 +1413,34 @@ def rollback_rapid_secrets(
             }
         except BaseException as exc:
             comp_errors: list[str] = []
-            if services_stopped and previously_active:
-                _religated, comp_errors = _compensate_restart_services(controller, previously_active)
-            if comp_errors:
-                raise RuntimeError(
-                    f"rollback falhou ({type(exc).__name__}: {exc}); "
-                    f"FALHA ao religar serviços: {'; '.join(comp_errors)}"
-                ) from exc
-            raise
+            if not files_modified:
+                if services_stopped and previously_active:
+                    _rel, comp_errors = _compensate_restart_services(controller, previously_active)
+                if not comp_errors and pending_journal is None:
+                    _clear_journal(backup_root)
+                if comp_errors:
+                    raise RuntimeError(
+                        f"rollback abortado antes de gravar ({type(exc).__name__}: {exc}); "
+                        f"FALHA ao religar serviços: {'; '.join(comp_errors)} (journal mantido para --recover)"
+                    ) from exc
+                raise
+
+            # Se interrompido no meio da gravação do rollback, mantém journal gravado para --recover
+            # e tenta religar serviços apenas se não houve erro de escrita parcial? NÃO: arquivos podem estar
+            # parcialmente restaurados; mantém journal para --recover e reporta claramente!
+            raise RuntimeError(
+                f"rollback interrompido durante gravação ({type(exc).__name__}: {exc}); "
+                f"journal mantido em {_journal_path(backup_root)} — execute --recover para concluir restauração e religar serviços"
+            ) from exc
 
 
 def recover_interrupted_rotation(
     *,
     paths: RapidPaths,
     backup_root: Path,
-    restart_services: bool = True,
     service_controller: SystemdServiceController | None = None,
 ) -> dict[str, Any]:
-    """Recupera transação interrompida (SIGKILL/queda) usando .rotation-journal.json."""
+    """Recupera transação interrompida usando .rotation-journal.json: SEMPRE restaura E religa serviços antes de limpar o journal."""
     with _exclusive_operation_lock(backup_root), _signal_trap():
         journal = _read_journal(backup_root)
         if not journal:
@@ -1422,21 +1455,22 @@ def recover_interrupted_rotation(
         controller = service_controller or SystemdServiceController()
 
         # Para qualquer serviço eventualmente ativo antes de restaurar integralmente
-        active_now = [svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)] if restart_services else []
-        if restart_services and active_now:
+        active_now = [svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)]
+        if active_now:
             _stop_services_in_order(controller, active_now)
 
         restore_info = restore_backup(backup_dir, paths=paths, backup_root=backup_root)
 
         religated: list[str] = []
-        if restart_services and previously_active:
+        if previously_active:
             religated, comp_errors = _compensate_restart_services(controller, previously_active)
             if comp_errors:
                 raise RuntimeError(
                     f"recuperação restaurou arquivos de {restore_info['backupDir']}, "
-                    f"mas FALHOU ao religar serviços: {'; '.join(comp_errors)}"
+                    f"mas FALHOU ao religar serviços: {'; '.join(comp_errors)} (journal mantido)"
                 )
 
+        # Só limpa o journal após restauração E religamento confirmados
         _clear_journal(backup_root)
         return {
             "status": "recovered",
@@ -1452,7 +1486,6 @@ def rotate_rapid_secrets(
     backup_root: Path,
     agent_key_mode: str = "independent",
     password_length: int = 32,
-    restart_services: bool = False,
     service_controller: SystemdServiceController | None = None,
     post_start_verify: Callable[[list[str]], Any] | None = None,
     log_root: Path | None = None,
@@ -1464,10 +1497,9 @@ def rotate_rapid_secrets(
     _inject_failure_after_xml: bool = False,
     _inject_signal_after_xml: int | None = None,
 ) -> dict[str, Any]:
-    """Gera nova SecretKey + senhas de aplicação sem exibir e atualiza 4 XMLs + user.dat sob lock, journal e signal trap.
+    """Rotaciona SecretKey + senhas de aplicação com ciclo OBRIGATÓRIO de serviços, prova de auth, lock, journal e signal trap.
 
-    - Sem ``restart_services=True``, retorna ``status="applied_unverified"`` (CLI sai com rc=2 != 0).
-    - Com ``restart_services=True``, só retorna ``status="ok"`` (CLI rc=0) após prova REAL de autenticação.
+    - Sempre para serviços ativos antes de gravar, sobe após gravar e exige prova REAL de autenticação pós-offset.
     - Em qualquer erro ou sinal (SIGTERM/SIGINT/SIGHUP), executa rollback integral + religamento sem engolir falhas.
     """
     if agent_key_mode not in ("independent", "shared"):
@@ -1484,6 +1516,15 @@ def rotate_rapid_secrets(
         # 1. Pré-validação (inclui recusa de symlinks em toda a cadeia ancestral)
         _validate_target_paths(paths)
         pre = inspect_rapid_config(paths)
+
+        controller = service_controller or SystemdServiceController()
+        previously_active = [
+            svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
+        ]
+        if not previously_active:
+            raise RuntimeError(
+                "nenhum serviço Rapid SCADA ativo encontrado; não é possível comprovar autenticação pós-rotação"
+            )
 
         # 2. Backup 0700 com SHA-256 de todos os 5 arquivos
         backup_dir = _create_backup(paths, backup_root)
@@ -1503,16 +1544,9 @@ def rotate_rapid_secrets(
         comm_pw = app_passwords[pre["commUsername"].lower()]
         web_pw = app_passwords[pre["webUsername"].lower()]
 
-        controller = service_controller or SystemdServiceController()
-        previously_active: list[str] = []
         files_modified = False
         effective_log_root = log_root if log_root is not None else Path("/var/log/scada")
         log_files = _resolve_rapid_log_files(paths, effective_log_root)
-        log_offsets: dict[str, int] = {}
-        if restart_services:
-            previously_active = [
-                svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
-            ]
 
         # Grava journal de intenção ANTES de parar serviços ou alterar qualquer arquivo
         journal_data: dict[str, Any] = {
@@ -1528,10 +1562,9 @@ def rotate_rapid_secrets(
         _write_journal(backup_root, journal_data)
 
         try:
-            # 4. Se restart_services, para TODOS os serviços ativos ANTES de alterar credenciais
-            if restart_services and previously_active:
-                _stop_services_in_order(controller, previously_active)
-                log_offsets = _snapshot_log_offsets(log_files)
+            # 4. Para TODOS os serviços ativos ANTES de alterar credenciais e captura cursores (offset+inode) dos logs
+            _stop_services_in_order(controller, previously_active)
+            log_cursors = _snapshot_log_cursors(log_files, stat_fn=stat_fn)
 
             # 5. Carrega e prepara os 4 XMLs
             server_tree = _parse_xml(paths.server_xml)
@@ -1603,60 +1636,50 @@ def rotate_rapid_secrets(
             ):
                 raise RuntimeError("validação pós-escrita falhou: inconsistência entre XMLs e user.dat")
 
-            # 9. Sobe serviços originalmente ativos e exige verificação REAL de autenticação
-            restarted: list[str] = []
+            # 9. Sobe serviços originalmente ativos e exige verificação REAL de autenticação pós-offset
             auth_check: dict[str, Any] | None = None
-            verified = False
-            if restart_services and previously_active:
-                started_at_local = datetime.now()
-                started_at_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-                verifier = post_start_verify
-                if verifier is None:
-                    default_reader = (
-                        reader_bin
-                        if reader_bin is not None
-                        else Path("/opt/rc-geradores/.rapid-reader/RcRapidReader")
+            verifier = post_start_verify
+            if verifier is None:
+                default_reader = (
+                    reader_bin
+                    if reader_bin is not None
+                    else Path("/opt/rc-geradores/.rapid-reader/RcRapidReader")
+                )
+
+                def _default_verifier(started: list[str]) -> dict[str, Any]:
+                    return verify_rapid_post_start_auth(
+                        paths,
+                        started,
+                        comm_username=pre["commUsername"],
+                        web_username=pre["webUsername"],
+                        controller=controller,
+                        log_cursors=log_cursors,
+                        log_root=effective_log_root,
+                        reader_bin=default_reader,
+                        timeout_s=auth_timeout_s,
+                        poll_interval_s=auth_poll_interval_s,
+                        stat_fn=stat_fn,
+                        enforce_posix_checks=enforce_posix_checks,
                     )
 
-                    def _default_verifier(started: list[str]) -> dict[str, Any]:
-                        return verify_rapid_post_start_auth(
-                            paths,
-                            started,
-                            comm_username=pre["commUsername"],
-                            web_username=pre["webUsername"],
-                            controller=controller,
-                            log_offsets=log_offsets,
-                            log_files=log_files,
-                            log_root=effective_log_root,
-                            started_at_local=started_at_local,
-                            started_at_utc=started_at_utc,
-                            reader_bin=default_reader,
-                            timeout_s=auth_timeout_s,
-                            poll_interval_s=auth_poll_interval_s,
-                            stat_fn=stat_fn,
-                            enforce_posix_checks=enforce_posix_checks,
-                        )
+                verifier = _default_verifier
 
-                    verifier = _default_verifier
+            def _capture_verify(started: list[str]) -> None:
+                nonlocal auth_check
+                res_v = verifier(started)
+                if isinstance(res_v, dict):
+                    auth_check = res_v
 
-                def _capture_verify(started: list[str]) -> None:
-                    nonlocal auth_check
-                    res_v = verifier(started)
-                    if isinstance(res_v, dict):
-                        auth_check = res_v
+            restarted = _start_and_verify_services(
+                controller, previously_active, post_start_verify=_capture_verify
+            )
 
-                restarted = _start_and_verify_services(
-                    controller, previously_active, post_start_verify=_capture_verify
-                )
-                verified = True
-
-            # Transação concluída: limpa o journal de intenção
+            # Transação concluída e autenticada: limpa o journal de intenção
             _clear_journal(backup_root)
 
-            status = "ok" if verified else "applied_unverified"
             return {
-                "status": status,
-                "verified": verified,
+                "status": "ok",
+                "verified": True,
                 "backupDir": str(backup_dir),
                 "agentKeyMode": agent_key_mode,
                 "agentReverseConnectionUpdated": rev_updated,
@@ -1668,8 +1691,7 @@ def rotate_rapid_secrets(
         except BaseException as exc:
             comp_errors: list[str] = []
             if not files_modified:
-                if restart_services and previously_active:
-                    _rel, comp_errors = _compensate_restart_services(controller, previously_active)
+                _rel, comp_errors = _compensate_restart_services(controller, previously_active)
                 if not comp_errors:
                     _clear_journal(backup_root)
                     raise RuntimeError(
@@ -1682,13 +1704,12 @@ def rotate_rapid_secrets(
                 ) from exc
 
             # Rollback integral: para serviços ativos, restaura os 5 arquivos e religa os originalmente ativos
-            if restart_services and previously_active:
-                for svc in RAPID_SERVICES_STOP_ORDER:
-                    if svc in previously_active and controller.is_active(svc):
-                        try:
-                            controller.stop(svc)
-                        except Exception as s_exc:
-                            comp_errors.append(f"stop {svc}: {type(s_exc).__name__}: {s_exc}")
+            for svc in RAPID_SERVICES_STOP_ORDER:
+                if svc in previously_active and controller.is_active(svc):
+                    try:
+                        controller.stop(svc)
+                    except Exception as s_exc:
+                        comp_errors.append(f"stop {svc}: {type(s_exc).__name__}: {s_exc}")
 
             rollback_info = restore_backup(
                 backup_dir,
@@ -1697,17 +1718,15 @@ def rotate_rapid_secrets(
                 stat_fn=stat_fn,
                 enforce_posix_checks=enforce_posix_checks,
             )
-            religated: list[str] = []
-            if restart_services and previously_active:
-                religated, start_errors = _compensate_restart_services(controller, previously_active)
-                comp_errors.extend(start_errors)
+            religated, start_errors = _compensate_restart_services(controller, previously_active)
+            comp_errors.extend(start_errors)
 
             if not comp_errors:
                 _clear_journal(backup_root)
                 raise RuntimeError(
                     f"rotação falhou ({type(exc).__name__}: {exc}); "
-                    f"rollback automático concluído a partir de {rollback_info['backupDir']}"
-                    + (f"; serviços religados: {religated}" if religated else "")
+                    f"rollback automático concluído a partir de {rollback_info['backupDir']}; "
+                    f"serviços religados: {religated}"
                 ) from exc
 
             raise RuntimeError(
@@ -1773,23 +1792,18 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--apply",
         action="store_true",
-        help="Executa a rotação com backup 0700, lock, journal e rollback automático em erro.",
+        help="Para os serviços ativos, aplica rotação com backup/journal/lock, sobe e valida autenticação real.",
     )
     mode.add_argument(
         "--rollback",
         type=Path,
         metavar="BACKUP_PATH",
-        help="Restaura um backup dentro de --backup-dir validando permissões, destinos fixos e SHA-256.",
+        help="Para serviços ativos, restaura backup autorizado sob journal/lock/SHA-256 e religa serviços.",
     )
     mode.add_argument(
         "--recover",
         action="store_true",
-        help="Recupera uma transação interrompida usando .rotation-journal.json em --backup-dir.",
-    )
-    parser.add_argument(
-        "--restart-services",
-        action="store_true",
-        help="Para os serviços Rapid ativos antes de gravar, sobe após gravar, valida auth e reverte se falhar.",
+        help="Recupera transação interrompida via .rotation-journal.json: restaura arquivos e religa serviços.",
     )
     return parser
 
@@ -1803,7 +1817,6 @@ def main(argv: list[str] | None = None) -> int:
             result = recover_interrupted_rotation(
                 paths=paths,
                 backup_root=args.backup_dir,
-                restart_services=args.restart_services,
             )
             print(json.dumps({"mode": "recover", **result}, indent=2, ensure_ascii=False))
             return 0
@@ -1813,7 +1826,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.rollback,
                 paths=paths,
                 backup_root=args.backup_dir,
-                restart_services=args.restart_services,
             )
             print(json.dumps({"mode": "rollback", **result}, indent=2, ensure_ascii=False))
             return 0
@@ -1824,14 +1836,12 @@ def main(argv: list[str] | None = None) -> int:
                 backup_root=args.backup_dir,
                 agent_key_mode=args.agent_key_mode,
                 password_length=args.password_length,
-                restart_services=args.restart_services,
                 log_root=args.log_root,
                 reader_bin=args.rapid_reader,
                 auth_timeout_s=args.auth_timeout,
             )
             print(json.dumps({"mode": "apply", **result}, indent=2, ensure_ascii=False))
-            # Sem --restart-services/auth verificada, nunca retorna 0 (estado applied_unverified -> rc=2)
-            return 0 if result.get("status") == "ok" else 2
+            return 0
 
         info = inspect_rapid_config(paths)
         print(json.dumps({"mode": "check", **info}, indent=2, ensure_ascii=False))
