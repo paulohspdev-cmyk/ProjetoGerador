@@ -1159,29 +1159,30 @@ def _read_log_delta_strict(
     *,
     stat_fn: Callable[[Path], Any] | None = None,
 ) -> str:
-    """Lê apenas bytes escritos DEPOIS de cursor.offset; falha segura se o log encolher ou trocar de inode."""
+    """Abre o arquivo UMA vez e valida (inode, tamanho) via os.fstat(fd) no mesmo descritor (sem corrida TOCTOU)."""
     path = cursor.path
-    if not path.is_file():
+    try:
+        fh = path.open("rb")
+    except FileNotFoundError:
         if cursor.existed:
             raise RuntimeError(
                 f"rotação/remoção detectada em {path.name} durante verificação de autenticação (falha segura)"
             )
         return ""
-    st_fn = stat_fn or (lambda p: p.lstat())
-    st = st_fn(path)
-    cur_size = int(st.st_size)
-    cur_ino = getattr(st, "st_ino", None)
-    if cursor.existed:
-        if cursor.inode is not None and cur_ino is not None and cur_ino != cursor.inode:
-            raise RuntimeError(
-                f"rotação de log detectada em {path.name} (inode {cursor.inode} -> {cur_ino}); falha segura"
-            )
-        if cur_size < cursor.offset:
-            raise RuntimeError(
-                f"truncamento/rotação de log detectada em {path.name} "
-                f"(tamanho {cur_size} < offset {cursor.offset}); falha segura"
-            )
-    with path.open("rb") as fh:
+    with fh:
+        st = stat_fn(path) if stat_fn is not None else os.fstat(fh.fileno())
+        cur_size = int(st.st_size)
+        cur_ino = getattr(st, "st_ino", None)
+        if cursor.existed:
+            if cursor.inode is not None and cur_ino is not None and cur_ino != cursor.inode:
+                raise RuntimeError(
+                    f"rotação de log detectada em {path.name} (inode {cursor.inode} -> {cur_ino}); falha segura"
+                )
+            if cur_size < cursor.offset:
+                raise RuntimeError(
+                    f"truncamento/rotação de log detectada em {path.name} "
+                    f"(tamanho {cur_size} < offset {cursor.offset}); falha segura"
+                )
         fh.seek(cursor.offset)
         return fh.read().decode("utf-8", errors="replace")
 
@@ -1253,10 +1254,17 @@ def verify_rapid_post_start_auth(
         )
 
     started_set = set(started_services)
-    need_comm = "scadacomm6.service" in started_set
-    need_web = "scadaweb6.service" in started_set
-    comm_ok = not need_comm
-    web_ok = not need_web
+    missing_apps = [
+        svc for svc in ("scadacomm6.service", "scadaweb6.service")
+        if svc not in started_set or not controller.is_active(svc)
+    ]
+    if missing_apps:
+        raise RuntimeError(
+            "autenticação pós-subida não confirmada: serviços de aplicação não iniciados/inativos: "
+            + ", ".join(missing_apps)
+        )
+    comm_ok = False
+    web_ok = False
     reader_verified = False
 
     deadline = time.monotonic() + max(0.2, float(timeout_s))
@@ -1350,12 +1358,17 @@ def rollback_rapid_secrets(
                 )
 
         controller = service_controller or SystemdServiceController()
-        previously_active = [
+        active_now = [
             svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
         ]
-        # Se havia journal pendente para este mesmo backup, preserva a lista de serviços dele caso já estivessem parados
-        if pending_journal and not previously_active:
-            previously_active = list(pending_journal.get("previouslyActive") or [])
+        # Se havia journal pendente para este backup, preserva SEMPRE a lista original de serviços do journal
+        if pending_journal is not None:
+            merged_set = set(pending_journal.get("previouslyActive") or []) | set(active_now)
+            previously_active = [
+                svc for svc in RAPID_SERVICES_START_ORDER if svc in merged_set
+            ]
+        else:
+            previously_active = list(active_now)
 
         # Grava o MESMO journal de intenção do apply ANTES de parar serviços ou escrever arquivos
         journal_data: dict[str, Any] = {
@@ -1373,8 +1386,8 @@ def rollback_rapid_secrets(
         services_stopped = False
         files_modified = False
         try:
-            if previously_active:
-                _stop_services_in_order(controller, previously_active)
+            if active_now:
+                _stop_services_in_order(controller, active_now)
                 services_stopped = True
 
             files_modified = True
