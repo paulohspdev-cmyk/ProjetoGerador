@@ -55,3 +55,6 @@ printf '%s\n' 'c-new.js' >"${TMP}/expected-third-manifest"
 cmp -s "${TMP}/expected-third-manifest" "${THIRD}/.rc-current-assets"
 
 echo "Frontend asset retention: OK"
+
+# FAB-0109 M12: deploy sem mudança de política não reinicia o Rapid.
+bash "${ROOT}/ops/test_rapid_network_noop.sh"
