@@ -43,6 +43,7 @@ TESTS=(
   homologation.py
   production_hardening.py
   provision_timeout.py
+  bridge_metrics_contract.py
   audit_regressions.py
   bridge_service_unit.py
 )
