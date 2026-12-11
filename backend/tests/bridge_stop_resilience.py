@@ -382,3 +382,12 @@ _mv1 = _ka_subprocess.run(
 )
 assert _mv1.returncode == 0, _mv1.stdout
 print("Métricas do contrato v1 no status (RCG-07 Setor 4.10): OK")
+
+# FAB-0106 A3: frames descartados não inundam o log nem prendem a sessão (processo separado).
+_dlf = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_discard_log_flood.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _dlf.returncode == 0, _dlf.stdout
+print("Frames descartados sem inundar o log (FAB-0106 A3): OK")
