@@ -612,3 +612,16 @@ ibcom_cpu = subprocess.run(
 )
 assert ibcom_cpu.returncode == 0, ibcom_cpu.stdout
 print("IB-COM sem busy-loop com página truncada/timeout (RCG-06 FAB-0071): OK")
+
+# FAB-0109 M9 (Q01 rev 74): reversão de gerador com compare-and-swap (processo separado).
+import subprocess as _fab0109_cas_subprocess  # noqa: E402
+import sys as _fab0109_cas_sys  # noqa: E402
+from pathlib import Path as _Fab0109CasPath  # noqa: E402
+
+_fab0109_cas = _fab0109_cas_subprocess.run(
+    [_fab0109_cas_sys.executable, str(_Fab0109CasPath(__file__).resolve().parent / "db_generator_cas.py")],
+    cwd=_Fab0109CasPath(__file__).resolve().parents[1], stdout=_fab0109_cas_subprocess.PIPE,
+    stderr=_fab0109_cas_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0109_cas.returncode == 0, _fab0109_cas.stdout
+print("Reversão de gerador com compare-and-swap (FAB-0109 M9): OK")
