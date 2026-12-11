@@ -69,4 +69,45 @@ shutil.rmtree(scada / "ScadaAgent")
 backup2 = create_full_backup("teste-sem-agent", retention=3)
 assert backup2["result"] == "OK", backup2
 print("Pasta ausente (Agent) não quebra o backup: OK")
+
+# Q01 rev 73: coerência de segredos. Sem marcador de segredo, o backup segue "sem segredos".
+import stat  # noqa: E402
+
+from app import db as _db  # noqa: E402
+
+
+def last_backup_audit() -> str:
+    with _db.connect() as conn:
+        row = conn.execute(
+            "SELECT detail FROM audit_log WHERE action='backup' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    return row[0]
+
+
+assert backup2["secretsIncluded"] is False and backup2["rapidConfigSecretFiles"] == [], backup2
+assert "secrets=excluded" in last_backup_audit(), last_backup_audit()
+if os.name != "nt":
+    assert stat.S_IMODE(os.stat(backup2["path"]).st_mode) == 0o640, oct(os.stat(backup2["path"]).st_mode)
+print("Configuração sem segredo: secretsIncluded=false, auditoria 'excluded': OK")
+
+# Arquivo confidencial sintético no Web (SecretKey) e senha no Server, com INCLUDE_SECRETS=0.
+(scada / "ScadaWeb/config/ScadaWebConfig.xml").write_text(
+    "<ScadaWebConfig><ClientConnection><SecretKey>SEGREDO-SINTETICO-123</SecretKey>"
+    "</ClientConnection></ScadaWebConfig>", encoding="utf-8")
+(scada / "ScadaServer/Config/Db.xml").write_text("<Db Password='sintetica'/>", encoding="utf-8")
+backup3 = create_full_backup("teste-segredo", retention=3)
+assert backup3["result"] == "OK", backup3
+assert backup3["productSecretsIncluded"] is False, backup3
+assert backup3["secretsIncluded"] is True, backup3
+assert backup3["rapidConfigSecretFiles"] == [
+    "rapid-scada/ScadaServerConfig/Db.xml", "rapid-scada/ScadaWebConfig/ScadaWebConfig.xml",
+], backup3["rapidConfigSecretFiles"]
+audit = last_backup_audit()
+assert "secrets=rapid-config(2)" in audit and "excluded" not in audit, audit
+if os.name != "nt":
+    assert stat.S_IMODE(os.stat(backup3["path"]).st_mode) == 0o600, oct(os.stat(backup3["path"]).st_mode)
+with tarfile.open(backup3["path"], "r:gz") as tar:
+    assert "product/rc-geradores.env" not in tar.getnames()  # segredos do produto seguem fora
+print("Configuração Rapid com segredo: secretsIncluded=true com a lista, auditoria "
+      "'rapid-config(2)', arquivo 0600; env do produto continua fora: OK")
 print("RC Geradores backup da configuração Rapid Server/Web/Agent (FAB-0109): OK")
