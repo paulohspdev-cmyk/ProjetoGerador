@@ -268,6 +268,15 @@ _ka = _ka_subprocess.run(
 assert _ka.returncode == 0, _ka.stdout
 print("Keepalive TCP nas sessões do modem (RCG-07 Setor 4.1): OK")
 
+# FAB-0102: socket morto por keepalive (ETIMEDOUT) encerra a sessão sem congelar o loop.
+_etimedout = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_etimedout_keepalive.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _etimedout.returncode == 0, _etimedout.stdout
+print("Socket morto (ETIMEDOUT) encerra a sessão sem congelar a bridge (FAB-0102): OK")
+
 # RCG-07 Setor 4 (2) / I1: prazo em drain e na fila da porta (processo separado).
 _i1 = _ka_subprocess.run(
     [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_drain_deadline.py")],

@@ -327,6 +327,51 @@ async def stop_control_listener(server, name: str, timeout: float | None = None)
     return result
 
 
+class SocketSessionLost(ConnectionError):
+    """FAB-0102: a sessão TCP morreu (ex.: keepalive -> ETIMEDOUT), não foi o prazo do wait_for.
+
+    No Python 3.11+ ``OSError(ETIMEDOUT)`` é ``TimeoutError``, a MESMA classe que
+    ``asyncio.TimeoutError``. Um ``except asyncio.TimeoutError`` engolia a morta do socket como
+    "sem resposta no prazo"; e o StreamReader guarda a exceção para sempre, então cada nova
+    leitura a relevantava na hora, sem ceder o loop, empilhando tracebacks (incidente 10:48:
+    loop congelado e ~3 GB em 30 s). Subclasse de ConnectionError: os tratadores existentes de
+    "conexão perdida" fecham a sessão.
+    """
+
+
+def socket_failure(reader, exc: BaseException | None = None) -> BaseException | None:
+    """Erro de SOCKET (exc com errno, ou exceção já guardada no reader); None = prazo comum."""
+    if exc is not None and getattr(exc, "errno", None) is not None:
+        return exc
+    exception = getattr(reader, "exception", None)
+    if callable(exception):
+        try:
+            return exception()
+        except Exception:  # noqa: BLE001 - reader fora do padrão: não decide por ele
+            return None
+    return None
+
+
+async def read_with_deadline(reader, timeout: float, method, *args):
+    """``wait_for(method(*args), timeout)`` que distingue prazo esgotado de socket morto.
+
+    - reader já com exceção: SocketSessionLost ANTES de ler (nunca relevanta a mesma exceção,
+      que não cede o loop e alonga o traceback guardado no reader);
+    - TimeoutError com errno (ETIMEDOUT do kernel) ou reader com exceção: SocketSessionLost;
+    - prazo do wait_for esgotado: TimeoutError, como antes.
+    """
+    failure = socket_failure(reader)
+    if failure is not None:
+        raise SocketSessionLost(f"sessão TCP encerrada: {type(failure).__name__}: {failure}") from None
+    try:
+        return await asyncio.wait_for(method(*args), timeout)
+    except TimeoutError as exc:
+        failure = socket_failure(reader, exc)
+        if failure is not None:
+            raise SocketSessionLost(f"sessão TCP encerrada: {type(failure).__name__}: {failure}") from None
+        raise
+
+
 async def drain_with_deadline(writer, label: str = "envio", timeout: float | None = None) -> None:
     """``writer.drain()`` com prazo (I1). Prazo esgotado: aborta o transport e levanta DrainTimeout."""
     limit = DRAIN_TIMEOUT if timeout is None else float(timeout)
@@ -1529,7 +1574,7 @@ async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int, time
         remaining = deadline - loop.time()
         if remaining <= 0:
             raise asyncio.TimeoutError()
-        header = await asyncio.wait_for(reader.readexactly(7), timeout=remaining)
+        header = await read_with_deadline(reader, remaining, reader.readexactly, 7)
         tid, proto, length, unit = struct.unpack(">HHHB", header)
         if proto != 0 or length < 2 or length > 260:
             raise ConnectionError(
@@ -1947,7 +1992,7 @@ class BridgePort:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
-            header = await asyncio.wait_for(reader.readexactly(7), remaining)
+            header = await read_with_deadline(reader, remaining, reader.readexactly, 7)
             self.bytes_rx += len(header)
             self.last_rx_at = int(time.time())
             tid, proto, length, unit = struct.unpack(">HHHB", header)
@@ -1959,7 +2004,7 @@ class BridgePort:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
-            pdu = await asyncio.wait_for(reader.readexactly(length - 1), remaining)
+            pdu = await read_with_deadline(reader, remaining, reader.readexactly, length - 1)
             self.bytes_rx += len(pdu)
             self.last_rx_at = int(time.time())
             if tid != expected_tid or unit != expected_unit:
