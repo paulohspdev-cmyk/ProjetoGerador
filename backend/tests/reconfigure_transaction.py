@@ -119,3 +119,15 @@ _r3 = _subprocess.run(
 assert _r3.returncode == 0, _r3.stdout
 print("Reconciliação de Device órfão (FAB-0097 R3): OK")
 print("RC Geradores transação de reconfiguração: OK")
+
+# FAB-0110: CLI root "generator remap" pela mesma fila/execução da API (processo separado).
+import subprocess as _fab0110_subprocess  # noqa: E402
+import sys as _fab0110_sys  # noqa: E402
+
+_fab0110 = _fab0110_subprocess.run(
+    [_fab0110_sys.executable, str(Path(__file__).resolve().parent / "cli_generator_remap.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0110_subprocess.PIPE,
+    stderr=_fab0110_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0110.returncode == 0, _fab0110.stdout
+print("CLI generator remap e --revert (FAB-0110): OK")
