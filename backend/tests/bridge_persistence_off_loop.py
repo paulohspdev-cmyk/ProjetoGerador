@@ -201,3 +201,15 @@ async def main():
 
 asyncio.run(main())
 print("RC Geradores SQLite e status fora do event loop (RCG-07 Setor 4.4 / H08): OK")
+
+# PersistenceWorker.close drena a fila no fim do processo (FAB-0109): teste encadeado (processo separado, returncode checado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(Path(__file__).resolve().parent / "bridge_persistence_close.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("PersistenceWorker.close drena a fila no fim do processo (FAB-0109): OK")

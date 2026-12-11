@@ -13,6 +13,7 @@ homologados para InteliGen 200, com intertravamento e auditoria.
 """
 
 import asyncio
+import atexit
 import contextlib
 import contextvars
 import json
@@ -79,6 +80,8 @@ class PersistenceWorker:
     - observações (peer de modem: registro/touch/rejeição): coalescidas por chave (a mais
       recente vence); cheia -> descarte contado. A prioridade sempre passa na frente.
     O event loop só enfileira (O(1)); banco travado por 3 s ou 15 s não para as portas.
+    FAB-0109: ``close(timeout)`` drena as filas e encerra a thread (chamado no atexit); depois
+    dele, prioridade nova levanta PersistenceQueueFull e observação nova é descartada e contada.
     """
 
     def __init__(self, priority_limit: int = 1024, observation_limit: int = 2048):
@@ -88,6 +91,7 @@ class PersistenceWorker:
         self._priority: deque = deque()
         self._observations: OrderedDict = OrderedDict()
         self._thread = None
+        self._closed = False
         self.stats = {
             "processed": 0, "errors": 0, "coalesced": 0, "droppedObservations": 0,
             "priorityRejected": 0, "lastError": None, "lastErrorAt": None,
@@ -101,6 +105,9 @@ class PersistenceWorker:
     def submit_priority(self, fn, *args, **kwargs) -> Future:
         future: Future = Future()
         with self._cond:
+            if self._closed:
+                self.stats["priorityRejected"] += 1
+                raise PersistenceQueueFull("fila de persistência encerrada (close)")
             if len(self._priority) >= self.priority_limit:
                 self.stats["priorityRejected"] += 1
                 raise PersistenceQueueFull(
@@ -113,6 +120,9 @@ class PersistenceWorker:
 
     def submit_observation(self, key, fn, *args, on_error=None, **kwargs) -> bool:
         with self._cond:
+            if self._closed:
+                self.stats["droppedObservations"] += 1
+                return False
             if key in self._observations:
                 self.stats["coalesced"] += 1
                 self._observations[key] = (fn, args, kwargs, on_error, self._observations[key][4])
@@ -129,6 +139,8 @@ class PersistenceWorker:
         while True:
             with self._cond:
                 while not self._priority and not self._observations:
+                    if self._closed:
+                        return  # sentinela: fila drenada depois do close
                     self._cond.wait()
                 if self._priority:
                     fn, args, kwargs, future, _at = self._priority.popleft()
@@ -156,11 +168,26 @@ class PersistenceWorker:
             if future is not None:
                 future.set_result(result)
 
+    def close(self, timeout: float = 5.0) -> bool:
+        """Recusa trabalho novo, drena o que já está na fila e aguarda a thread até ``timeout``.
+
+        Devolve True se a thread terminou (ou nunca existiu). Idempotente.
+        """
+        with self._cond:
+            self._closed = True
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is None or thread is threading.current_thread():
+            return True
+        thread.join(max(0.0, float(timeout)))
+        return not thread.is_alive()
+
     def snapshot(self) -> dict:
         with self._cond:
             oldest = [item[4] for item in self._priority] + [item[4] for item in self._observations.values()]
             return {
                 **self.stats,
+                "closed": self._closed,
                 "priorityQueued": len(self._priority),
                 "observationsQueued": len(self._observations),
                 "priorityLimit": self.priority_limit,
@@ -170,6 +197,9 @@ class PersistenceWorker:
 
 
 persistence = PersistenceWorker()
+# FAB-0109: no fim do processo (bridge parada ou teste), drena a fila antes da finalização do
+# interpretador; sem isso a thread daemon gravava durante o shutdown ("Fatal Python error").
+atexit.register(persistence.close, 10.0)
 
 
 async def persist_priority(fn, *args, **kwargs):
