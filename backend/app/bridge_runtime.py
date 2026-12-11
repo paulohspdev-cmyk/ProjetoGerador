@@ -667,7 +667,9 @@ class ModemAdmissionPort:
             )
             while True:
                 try:
-                    data = await asyncio.wait_for(reader.read(4096), timeout=ADMISSION_READ_CYCLE)
+                    # FAB-0102: socket morto (ETIMEDOUT do keepalive) vira SocketSessionLost e
+                    # encerra a admissão; só o prazo do ciclo é "modem em espera".
+                    data = await bridge.read_with_deadline(reader, ADMISSION_READ_CYCLE, reader.read, 4096)
                 except TimeoutError:
                     data = None
                 now_epoch = int(time.time())
@@ -684,7 +686,7 @@ class ModemAdmissionPort:
                     break
                 if current is not None:
                     current["bytesRx"] = int(current.get("bytesRx") or 0) + len(data)
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (OSError, asyncio.IncompleteReadError):  # ConnectionError/SocketSessionLost incluídos
             pass
         finally:
             if counted:
@@ -1343,7 +1345,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
-            data = await asyncio.wait_for(reader.readexactly(count), remaining)
+            data = await bridge.read_with_deadline(reader, remaining, reader.readexactly, count)
             self.bytes_rx += len(data)
             self.last_rx_at = int(time.time())
             return data
@@ -1399,7 +1401,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 )
             wait = min(self.rtu_quiet, limit - loop.time())
             try:
-                data = await asyncio.wait_for(reader.read(512), max(0.001, wait))
+                data = await bridge.read_with_deadline(reader, max(0.001, wait), reader.read, 512)
             except asyncio.TimeoutError:
                 if wait < self.rtu_quiet:
                     continue  # janela truncada pelo limite: não prova silêncio
@@ -1687,6 +1689,11 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                     if not is_write and expected is not None:
                         self._mark_rtu_stale(reader, unit, function, expected - 2)
                     raise
+                except bridge.SocketSessionLost:
+                    # FAB-0102: socket morto não é "sem resposta": encerra esta sessão já.
+                    self._check_rtu_pair(reader, writer, "durante a leitura")
+                    await self.clear_remote(only_writer=writer)
+                    raise
                 except asyncio.TimeoutError:
                     self._check_rtu_pair(reader, writer, "durante a leitura")
                     if function in bridge.READ_FUNCTIONS and expected is not None:
@@ -1711,7 +1718,10 @@ class HardenedRtuBridgePort(HardenedBridgePort):
                 if is_write and self._rtu_pending_write_reader is reader:
                     self._rtu_pending_write_reader = None  # eco idêntico ao pedido recebido
                 return response
-        except (RtuSessionChanged, RtuUnitBlocked, RtuCorrelationLost, asyncio.TimeoutError):
+        except (
+            RtuSessionChanged, RtuUnitBlocked, RtuCorrelationLost, asyncio.TimeoutError,
+            bridge.SocketSessionLost,  # FAB-0102: sessão já encerrada aqui; não é "troca de par"
+        ):
             raise
         except Exception as exc:
             if self.remote_reader is not reader or self.remote_writer is not writer:
