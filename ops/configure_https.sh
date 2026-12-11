@@ -74,12 +74,26 @@ rollback_web() {
 trap 'rc=$?; if [[ $rc -ne 0 ]]; then rollback_web; fi' EXIT
 
 set_env() {
-  local key="$1" value="$2"
-  if grep -q "^${key}=" "$ENV_FILE"; then
-    sed -i "s|^${key}=.*|${key}=${value}|" "$ENV_FILE"
-  else
-    printf '%s=%s\n' "$key" "$value" >>"$ENV_FILE"
-  fi
+  # FAB-0109 M10: o env é lido com `source` como root (deploy, preflight, status) e pelo systemd.
+  # Antes o valor ia cru: espaço abortava install/deploy, `|`/`&` quebravam o sed e `$(...)`
+  # executaria no próximo source. Agora: KEY='valor' (literal no bash e no systemd), troca
+  # feita por awk com ENVIRON (sem interpretar o valor), arquivo regravado atomicamente com o
+  # mesmo dono/modo. Aspa simples ou quebra de linha no valor: recusado.
+  local key="$1" value="$2" tmp
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "ERRO: nome de variável inválido: $key" >&2; exit 1; }
+  case "$value" in
+    *"'"*|*$'\n'*|*$'\r'*) echo "ERRO: $key contém aspa simples ou quebra de linha; não gravado" >&2; exit 1 ;;
+  esac
+  tmp="$(mktemp "${ENV_FILE}.XXXXXX")"
+  SET_ENV_KEY="$key" SET_ENV_LINE="${key}='${value}'" awk '
+    BEGIN { prefix = ENVIRON["SET_ENV_KEY"] "="; line = ENVIRON["SET_ENV_LINE"] }
+    index($0, prefix) == 1 { if (!done) print line; done = 1; next }
+    { print }
+    END { if (!done) print line }
+  ' "$ENV_FILE" >"$tmp" || { rm -f "$tmp"; exit 1; }
+  chmod --reference="$ENV_FILE" "$tmp" && chown --reference="$ENV_FILE" "$tmp" \
+    || { rm -f "$tmp"; echo "ERRO: não foi possível preservar dono/modo de $ENV_FILE" >&2; exit 1; }
+  mv -f "$tmp" "$ENV_FILE"
 }
 
 set -a
