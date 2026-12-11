@@ -471,6 +471,22 @@ def _require_modem_link_allowed(modem_id: str, generator: dict) -> None:
         raise ValueError("Este transporte não utiliza modem de campo")
 
 
+def _revert_generator_patch(generator_id: str, before: dict, written: dict, keys, actor_name: str) -> list:
+    """FAB-0109 M9 (Q01 rev 73): desfaz o PATCH quando o vínculo do modem é recusado DEPOIS do update.
+
+    A validação prévia fecha as recusas estáticas; esta compensação fecha a corrida (o modem muda
+    de estado entre a validação e o vínculo). Só volta campos que este PATCH mudou e que ninguém
+    alterou depois (valor atual == valor gravado). Devolve os campos que não puderam ser desfeitos.
+    """
+    changed = [key for key in keys if key in before and written.get(key) != before.get(key)]
+    now = db.get_generator(generator_id) or {}
+    restore = {key: before.get(key) for key in changed if now.get(key) == written.get(key)}
+    if restore:
+        db.update_generator(generator_id, restore, actor=f"{actor_name} (desfeito: vínculo do modem recusado)")
+    after = db.get_generator(generator_id) or {}
+    return [key for key in restore if after.get(key) != before.get(key)]
+
+
 @app.patch("/api/generators/{generator_id}")
 def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = Depends(require_edit)):
     if payload.enabled is not None:
@@ -479,6 +495,7 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
             detail="Ativação e desativação exigem o fluxo administrativo de reconfiguração industrial.",
         )
     actor_name = actor(user)
+    current = None
     if payload.modemId:
         current = db.get_generator(generator_id)
         if not current:
@@ -491,7 +508,17 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
     try:
         updated = db.update_generator(generator_id, payload.to_db(), actor=actor_name)
         if updated and payload.modemId:
-            platform_store.link_modem_to_generator(payload.modemId, updated["id"], actor_name)
+            try:
+                platform_store.link_modem_to_generator(payload.modemId, updated["id"], actor_name)
+            except ValueError as exc:
+                # Corrida: o modem mudou entre a validação e o vínculo. Nada fica gravado.
+                left = _revert_generator_patch(generator_id, current, updated, payload.to_db().keys(), actor_name)
+                if left:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Vínculo do modem recusado ({exc}) e a reversão não restaurou: {', '.join(left)}",
+                    ) from exc
+                raise
     except db.GeneratorTagConflictError as exc:  # RCG-06 B02: checada na transação do UPDATE
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except sqlite3.IntegrityError as exc:

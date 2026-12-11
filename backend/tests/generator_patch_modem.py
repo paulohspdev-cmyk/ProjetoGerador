@@ -84,4 +84,60 @@ assert current["listen_port"] == 15010 and current["name"] == "Novo", current
 assert links() == [(other_port["id"],)], links()
 assert mirror_name() == "Novo", mirror_name()
 print("Modem válido (porta nova 15010): gerador, vínculo e espelho atualizados: OK")
+
+# Q01 rev 73: corrida. O modem passa a "pending" ENTRE a validação e o vínculo (outro operador).
+# Antes: 422, mas nome e porta ficavam gravados. Agora: 422 e o PATCH é desfeito.
+racing = modem(15012, "approved_unlinked")
+real_update = db.update_generator
+calls = []
+
+
+def update_then_modem_changes(*args, **kwargs):
+    result = real_update(*args, **kwargs)
+    if not calls:
+        platform_store.update_field_device(racing["id"], {"status": "pending"}, "outro-operador")
+    calls.append(args)
+    return result
+
+
+db.update_generator = update_then_modem_changes
+try:
+    generator_update(gen["id"], GeneratorUpdate(listenPort=15012, name="Corrida", modemId=racing["id"]), user=admin)
+    raise AssertionError("vínculo aceito com o modem já pendente")
+except HTTPException as exc:
+    assert exc.status_code == 422, (exc.status_code, exc.detail)
+finally:
+    db.update_generator = real_update
+current = db.get_generator(gen["id"])
+assert current["name"] == "Novo" and current["listen_port"] == 15010, current
+assert links() == [(other_port["id"],)], links()
+assert mirror_name() == "Novo", mirror_name()
+assert len(calls) == 2, calls  # o PATCH e a reversão
+print("Corrida (modem vira pendente entre validação e vínculo): 422 e PATCH desfeito: OK")
+
+# Reversão não sobrescreve quem alterou depois: só volta o que ainda é o valor deste PATCH.
+racing2 = modem(15013, "approved_unlinked")
+calls.clear()
+
+
+def update_then_other_edits(*args, **kwargs):
+    result = real_update(*args, **kwargs)
+    if not calls:
+        calls.append("x")
+        real_update(gen["id"], {"name": "Outro Operador"}, actor="outro")
+        platform_store.update_field_device(racing2["id"], {"status": "pending"}, "outro-operador")
+    return result
+
+
+db.update_generator = update_then_other_edits
+try:
+    generator_update(gen["id"], GeneratorUpdate(listenPort=15013, name="Minha", modemId=racing2["id"]), user=admin)
+    raise AssertionError("vínculo aceito com o modem já pendente")
+except HTTPException as exc:
+    assert exc.status_code == 422, (exc.status_code, exc.detail)
+finally:
+    db.update_generator = real_update
+current = db.get_generator(gen["id"])
+assert current["listen_port"] == 15010 and current["name"] == "Outro Operador", current
+print("Reversão preserva a alteração posterior de outro operador (nome) e desfaz a porta: OK")
 print("RC Geradores PATCH de gerador com modem validado antes do update (FAB-0109 M9): OK")
