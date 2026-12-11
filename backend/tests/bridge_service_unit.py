@@ -53,7 +53,8 @@ def app_code_mentions(pattern: str) -> bool:
     return any(re.search(pattern, path.read_text(encoding="utf-8")) for path in APP.rglob("*.py"))
 
 
-code_notifies = app_code_mentions(r"WATCHDOG=1|sd_notify|NOTIFY_SOCKET")
+# O codigo precisa enviar os DOIS: READY=1 (fim da partida) e WATCHDOG=1 (pings).
+code_notifies = app_code_mentions(r"READY=1") and app_code_mentions(r"WATCHDOG=1") and app_code_mentions(r"NOTIFY_SOCKET")
 
 
 def check_bridge_unit(unit: dict[str, dict[str, list[str]]]) -> None:
@@ -98,6 +99,15 @@ def check_bridge_unit(unit: dict[str, dict[str, list[str]]]) -> None:
     if service_type == "notify":
         assert code_notifies, "Type=notify sem sd_notify no codigo: start nunca conclui"
         assert last(s, "NotifyAccess") in ("main", "exec", "all")
+    # RCG-07 FAB-0091 (d), codigo E01 1181b27: readiness e watchdog ATIVOS (H09).
+    assert code_notifies, "codigo da bridge sem READY=1/WATCHDOG=1/NOTIFY_SOCKET"
+    assert service_type == "notify", "Type=notify desligado: READY antes dos listeners nao e garantido"
+    assert last(s, "NotifyAccess") == "main", "so o processo principal pode notificar"
+    watchdog = seconds(last(s, "WatchdogSec", "0"))
+    assert 15 <= watchdog <= 30, "WatchdogSec deve reagir em <= 30 s (H09) com folga para 3 pings de 10 s"
+    start_timeout = last(s, "TimeoutStartSec")
+    assert start_timeout is not None, "TimeoutStartSec explicito com Type=notify"
+    assert watchdog < seconds(start_timeout) <= 120, "TimeoutStartSec entre WatchdogSec e 120 s"
 
     # Preservado do hardening existente (nao regredir).
     assert last(s, "User") == "rcgeradores" and last(s, "CapabilityBoundingSet") == ""
@@ -136,7 +146,7 @@ assert "RC_BRIDGE_INSTANCE=%i" in exec_start and "RC_BRIDGE_STATUS_FILE=/run/rc-
 )
 assert "DefaultInstance" not in template.get("Install", {}), "enable sem instancia explicita nao pode criar grupo"
 for key in ("Type", "User", "Group", "Restart", "RestartSec", "RestartSteps", "RestartMaxDelaySec",
-            "TimeoutStopSec", "LimitNOFILE", "WatchdogSec", "NotifyAccess", "CapabilityBoundingSet",
+            "TimeoutStopSec", "TimeoutStartSec", "LimitNOFILE", "WatchdogSec", "NotifyAccess", "CapabilityBoundingSet",
             "ReadWritePaths", "RestrictAddressFamilies", "ProtectSystem", "NoNewPrivileges", "UMask"):
     assert last(ts, key) == last(single["Service"], key), f"template diverge da unit unica em {key}"
 
