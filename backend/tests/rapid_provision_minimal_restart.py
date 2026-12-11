@@ -35,9 +35,12 @@ os.environ["RC_RAPID_SERVER_SETTLE_SECONDS"] = "0"
 os.environ.pop("RC_ENVIRONMENT", None)
 sys.path.insert(0, str(REPO / "rapid" / "provisioning"))
 
+# Root simulado: o provisionador exige root (os.geteuid() == 0) e o runner do CI não é root.
+# Injetado só neste processo de teste (isolado); a exigência em produção não muda e é
+# verificada abaixo com uid != 0. Tudo roda em diretório temporário com systemctl falso.
+EUID = {"uid": 0}
+os.geteuid = lambda: EUID["uid"]
 # Portabilidade só para rodar fora do Linux (CI é Linux): sem efeito lá.
-if not hasattr(os, "geteuid"):
-    os.geteuid = lambda: 0
 if not hasattr(os, "fchown"):
     os.fchown = lambda *_a: None
 if os.name == "nt":  # Windows não faz fsync de descritor aberto só para leitura
@@ -146,6 +149,19 @@ def recording_atomic(path, data):
 
 
 rapid_apply._atomic_replace = recording_atomic
+# A exigência de root continua valendo: sem root, recusa antes de tocar qualquer arquivo.
+EUID["uid"] = 1000
+_files_before_denied = snapshot_files()
+try:
+    pg.provision(gen_a["id"])
+except PermissionError as exc:
+    assert "exige root" in str(exc), exc
+else:
+    raise AssertionError("provision sem root deveria recusar")
+assert snapshot_files() == _files_before_denied and not calls, calls
+EUID["uid"] = 0
+print("Sem root: provisionamento recusado, nada alterado: OK")
+
 result_a = pg.provision(gen_a["id"])
 assert result_a["restart"] == {"scope": "server+comm", "restarted": ["scadaserver6.service", "scadacomm6.service"]}, result_a["restart"]
 assert calls == [("try-restart", "scadaserver6.service"), ("try-restart", "scadacomm6.service")], calls
