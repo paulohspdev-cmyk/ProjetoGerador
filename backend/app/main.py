@@ -449,6 +449,28 @@ def generator_create(payload: GeneratorCreate, user: dict = Depends(require_crea
     return overlay_generators([created])[0]
 
 
+def _require_modem_link_allowed(modem_id: str, generator: dict) -> None:
+    """FAB-0109 M9: as regras de platform_store.link_modem_to_generator, sem gravar nada.
+
+    Validado ANTES do update: antes o update comitava e o vínculo recusado só dava 422 depois.
+    """
+    transport = str(generator.get("transport") or "")
+    if transport == "reverse_tcp":
+        port = int(generator.get("listen_port") or 0)
+        try:
+            platform_store.require_approved_modem(modem_id, port)
+        except ValueError:
+            modem = platform_store.require_approved_inventory_modem(modem_id)
+            metadata = dict(modem.get("metadata") or {})
+            admission_port = int(metadata.get("admissionPort") or modem.get("listen_port") or 0)
+            if admission_port != port:
+                raise ValueError("Modem aprovado não pertence à porta reverse TCP do gerador")
+    elif transport in {"modbus_tcp_direct", "rtu_over_tcp"}:
+        platform_store.require_approved_inventory_modem(modem_id)
+    else:
+        raise ValueError("Este transporte não utiliza modem de campo")
+
+
 @app.patch("/api/generators/{generator_id}")
 def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = Depends(require_edit)):
     if payload.enabled is not None:
@@ -457,6 +479,15 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
             detail="Ativação e desativação exigem o fluxo administrativo de reconfiguração industrial.",
         )
     actor_name = actor(user)
+    if payload.modemId:
+        current = db.get_generator(generator_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="Gerador não encontrado")
+        try:
+            # Valida contra o estado APÓS o PATCH (transporte/porta podem mudar junto).
+            _require_modem_link_allowed(payload.modemId, {**current, **payload.to_db()})
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         updated = db.update_generator(generator_id, payload.to_db(), actor=actor_name)
         if updated and payload.modemId:

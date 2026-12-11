@@ -148,3 +148,15 @@ assert domain_store.LAST_SYNC_SKIPPED, "conflito deveria constar como linha pula
 print("A08 API sobe com linha conflitante no banco: OK")
 
 print("RC Geradores tag de gerador x asset nas rotas (B02/A08): OK")
+
+# FAB-0109 M9: PATCH com modemId inválido não grava o gerador (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(Path(__file__).resolve().parent / "generator_patch_modem.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("PATCH de gerador valida o modem antes do update (FAB-0109 M9): OK")
