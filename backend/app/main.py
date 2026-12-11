@@ -472,19 +472,21 @@ def _require_modem_link_allowed(modem_id: str, generator: dict) -> None:
 
 
 def _revert_generator_patch(generator_id: str, before: dict, written: dict, keys, actor_name: str) -> list:
-    """FAB-0109 M9 (Q01 rev 73): desfaz o PATCH quando o vínculo do modem é recusado DEPOIS do update.
+    """FAB-0109 M9: desfaz o PATCH quando o vínculo do modem é recusado DEPOIS do update.
 
     A validação prévia fecha as recusas estáticas; esta compensação fecha a corrida (o modem muda
-    de estado entre a validação e o vínculo). Só volta campos que este PATCH mudou e que ninguém
-    alterou depois (valor atual == valor gravado). Devolve os campos que não puderam ser desfeitos.
+    de estado entre a validação e o vínculo). Q01 rev 74: a reversão é compare-and-swap por campo
+    numa transação (db.revert_generator_fields): só volta o campo que ainda tem o valor gravado
+    por este PATCH; edição concorrente, mesmo no meio da reversão, nunca é sobrescrita.
+    Devolve os campos restaurados.
     """
     changed = [key for key in keys if key in before and written.get(key) != before.get(key)]
-    now = db.get_generator(generator_id) or {}
-    restore = {key: before.get(key) for key in changed if now.get(key) == written.get(key)}
-    if restore:
-        db.update_generator(generator_id, restore, actor=f"{actor_name} (desfeito: vínculo do modem recusado)")
-    after = db.get_generator(generator_id) or {}
-    return [key for key in restore if after.get(key) != before.get(key)]
+    return db.revert_generator_fields(
+        generator_id,
+        {key: written.get(key) for key in changed},
+        {key: before.get(key) for key in changed},
+        actor=f"{actor_name} (desfeito: vínculo do modem recusado)",
+    )
 
 
 @app.patch("/api/generators/{generator_id}")
@@ -512,11 +514,15 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
                 platform_store.link_modem_to_generator(payload.modemId, updated["id"], actor_name)
             except ValueError as exc:
                 # Corrida: o modem mudou entre a validação e o vínculo. Nada fica gravado.
-                left = _revert_generator_patch(generator_id, current, updated, payload.to_db().keys(), actor_name)
-                if left:
+                try:
+                    _revert_generator_patch(generator_id, current, updated, payload.to_db().keys(), actor_name)
+                except Exception as revert_exc:  # nunca 422 silencioso com o PATCH gravado
                     raise HTTPException(
                         status_code=500,
-                        detail=f"Vínculo do modem recusado ({exc}) e a reversão não restaurou: {', '.join(left)}",
+                        detail=(
+                            f"Vínculo do modem recusado ({exc}) e a reversão do PATCH falhou "
+                            f"({type(revert_exc).__name__}: {revert_exc}); confira o gerador"
+                        ),
                     ) from exc
                 raise
     except db.GeneratorTagConflictError as exc:  # RCG-06 B02: checada na transação do UPDATE

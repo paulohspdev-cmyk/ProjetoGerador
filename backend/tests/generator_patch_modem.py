@@ -112,7 +112,7 @@ current = db.get_generator(gen["id"])
 assert current["name"] == "Novo" and current["listen_port"] == 15010, current
 assert links() == [(other_port["id"],)], links()
 assert mirror_name() == "Novo", mirror_name()
-assert len(calls) == 2, calls  # o PATCH e a reversão
+assert len(calls) == 1, calls  # o PATCH; a reversão vai por db.revert_generator_fields (CAS)
 print("Corrida (modem vira pendente entre validação e vínculo): 422 e PATCH desfeito: OK")
 
 # Reversão não sobrescreve quem alterou depois: só volta o que ainda é o valor deste PATCH.
@@ -140,4 +140,71 @@ finally:
 current = db.get_generator(gen["id"])
 assert current["listen_port"] == 15010 and current["name"] == "Outro Operador", current
 print("Reversão preserva a alteração posterior de outro operador (nome) e desfaz a porta: OK")
+
+# Q01 rev 74: edição concorrente do MESMO campo que chega entre a decisão da reversão e a sua
+# escrita. Injeção determinística: depois que o vínculo é recusado, o 1º BEGIN IMMEDIATE (a escrita
+# da compensação) é precedido pelo commit de outra conexão que muda o nome. Antes (ler, depois
+# db.update_generator) o nome concorrente era sobrescrito pelo anterior; com o CAS no UPDATE fica.
+import contextlib  # noqa: E402
+import sqlite3  # noqa: E402
+
+racing3 = modem(15014, "approved_unlinked")
+armed = {"on": False, "fired": 0}
+real_connect = db.connect
+real_link = platform_store.link_modem_to_generator
+
+
+class _HookedConnection:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, *args):
+        if armed["on"] and str(sql).strip().upper().startswith("BEGIN IMMEDIATE"):
+            armed["on"] = False
+            armed["fired"] += 1
+            other = sqlite3.connect(os.environ["RC_DB_FILE"], timeout=15)
+            other.execute("UPDATE generators SET name='Na Janela' WHERE id=?", (gen["id"],))
+            other.commit()
+            other.close()
+        return self._conn.execute(sql, *args)
+
+
+@contextlib.contextmanager
+def hooked_connect():
+    with real_connect() as conn:
+        yield _HookedConnection(conn)
+
+
+def link_then_arm(*args, **kwargs):
+    try:
+        return real_link(*args, **kwargs)
+    except ValueError:
+        armed["on"] = True
+        raise
+
+
+def update_then_pending(*args, **kwargs):
+    result = real_update(*args, **kwargs)
+    platform_store.update_field_device(racing3["id"], {"status": "pending"}, "outro-operador")
+    return result
+
+
+db.update_generator = update_then_pending
+db.connect = hooked_connect
+platform_store.link_modem_to_generator = link_then_arm
+try:
+    generator_update(gen["id"], GeneratorUpdate(listenPort=15014, name="Minha 3", modemId=racing3["id"]), user=admin)
+    raise AssertionError("vínculo aceito com o modem já pendente")
+except HTTPException as exc:
+    assert exc.status_code == 422, (exc.status_code, exc.detail)
+finally:
+    db.update_generator, db.connect, platform_store.link_modem_to_generator = real_update, real_connect, real_link
+assert armed["fired"] == 1, armed
+current = db.get_generator(gen["id"])
+assert current["name"] == "Na Janela", current  # edição concorrente preservada
+assert current["listen_port"] == 15010, current  # porta deste PATCH desfeita
+print("Edição concorrente do mesmo campo entre decisão e escrita da reversão: preservada (CAS); porta desfeita: OK")
 print("RC Geradores PATCH de gerador com modem validado antes do update (FAB-0109 M9): OK")
