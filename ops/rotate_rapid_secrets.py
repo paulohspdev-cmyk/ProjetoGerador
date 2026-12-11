@@ -38,7 +38,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Permite importar rapid/provisioning/rapid_dat.py sem alterar o domínio rapid/
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -302,9 +302,102 @@ class RapidPaths:
             ("user.dat", self.user_dat),
         ]
 
+    def by_label(self) -> dict[str, Path]:
+        return dict(self.all_files())
+
+
+RAPID_SERVICES_START_ORDER: tuple[str, ...] = (
+    "scadaserver6.service",
+    "scadacomm6.service",
+    "scadaweb6.service",
+    "scadaagent6.service",
+)
+RAPID_SERVICES_STOP_ORDER: tuple[str, ...] = (
+    "scadaweb6.service",
+    "scadacomm6.service",
+    "scadaagent6.service",
+    "scadaserver6.service",
+)
+
+
+class SystemdServiceController:
+    """Controlador de serviços Rapid SCADA (injetável para testes sem systemd)."""
+
+    def is_active(self, service: str) -> bool:
+        proc = subprocess.run(["systemctl", "is-active", "--quiet", service], check=False)
+        return proc.returncode == 0
+
+    def stop(self, service: str) -> None:
+        subprocess.run(["systemctl", "stop", service], check=True)
+
+    def start(self, service: str) -> None:
+        subprocess.run(["systemctl", "start", service], check=True)
+
+
+def _reject_symlink(path: Path, label: str = "") -> None:
+    desc = f" ({label})" if label else ""
+    if path.is_symlink():
+        raise ValueError(f"symlink recusado por segurança{desc}: {path}")
+    # Também recusa symlink nos diretórios pais imediatos da árvore Rapid/backup
+    if path.parent != path and path.parent.is_symlink():
+        raise ValueError(f"diretório pai é symlink (recusado){desc}: {path.parent}")
+
+
+def _validate_target_paths(paths: RapidPaths) -> None:
+    _reject_symlink(paths.scada_root, "scada_root")
+    for label, target in paths.all_files():
+        _reject_symlink(target, label)
+        if not target.is_file():
+            raise FileNotFoundError(f"arquivo obrigatório ausente: {target}")
+
+
+def _validate_backup_dir_security(
+    backup_dir: Path,
+    backup_root: Path,
+    *,
+    expected_uid: int | None = None,
+    stat_fn: Callable[[Path], Any] | None = None,
+    enforce_posix_checks: bool | None = None,
+) -> Path:
+    """Valida que backup_dir está dentro de backup_root, sem symlinks, 0700 e dono root (POSIX)."""
+    _reject_symlink(backup_root, "backup_root")
+    _reject_symlink(backup_dir, "backup_dir")
+    if not backup_root.is_dir():
+        raise FileNotFoundError(f"diretório raiz de backup ausente: {backup_root}")
+    if not backup_dir.is_dir():
+        raise FileNotFoundError(f"diretório de backup ausente: {backup_dir}")
+
+    resolved_root = backup_root.resolve(strict=True)
+    resolved_dir = backup_dir.resolve(strict=True)
+    if resolved_dir == resolved_root or resolved_dir.parent != resolved_root:
+        raise ValueError(
+            f"backup fora do diretório de backup autorizado ({resolved_root}): {resolved_dir}"
+        )
+
+    check_posix = (os.name != "nt") if enforce_posix_checks is None else enforce_posix_checks
+    if check_posix:
+        st_fn = stat_fn or (lambda p: p.lstat())
+        dir_st = st_fn(resolved_dir)
+        mode = stat.S_IMODE(dir_st.st_mode)
+        if mode != 0o700:
+            raise PermissionError(
+                f"permissão insegura no diretório de backup {resolved_dir}: {oct(mode)} (exigido 0o700)"
+            )
+        if expected_uid is None:
+            geteuid = getattr(os, "geteuid", None)
+            expected_uid = 0 if (geteuid is None or geteuid() == 0) else geteuid()
+        owner_uid = getattr(dir_st, "st_uid", None)
+        if owner_uid != expected_uid:
+            raise PermissionError(
+                f"dono inválido no diretório de backup {resolved_dir}: uid={owner_uid} (exigido uid={expected_uid})"
+            )
+
+    return resolved_dir
+
 
 def _atomic_write_bytes(path: Path, data: bytes, *, new_file_mode: int | None = None) -> None:
     """Escrita atômica (mkstemp no destino + fchmod/fchown preservando modo/dono + fsync + os.replace)."""
+    _reject_symlink(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         previous = path.stat()
@@ -383,6 +476,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _parse_xml(path: Path) -> ET.ElementTree:
+    _reject_symlink(path, path.name)
     if not path.is_file():
         raise FileNotFoundError(f"arquivo XML ausente: {path}")
     return ET.parse(path)
@@ -406,7 +500,13 @@ def _serialize_xml(tree: ET.ElementTree) -> bytes:
 
 
 def _create_backup(paths: RapidPaths, backup_root: Path) -> Path:
-    backup_root.mkdir(parents=True, exist_ok=True)
+    _reject_symlink(backup_root, "backup_root")
+    _validate_target_paths(paths)
+    backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(backup_root, 0o700)
+    except OSError:
+        pass
     ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     suffix = secrets.token_hex(3)
     backup_dir = backup_root / f"rapid-secrets-{ts}-{suffix}"
@@ -418,13 +518,11 @@ def _create_backup(paths: RapidPaths, backup_root: Path) -> Path:
 
     manifest: dict[str, Any] = {
         "createdAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "scadaRoot": str(paths.scada_root),
+        "scadaRoot": str(paths.scada_root.resolve()),
         "files": [],
     }
     for label, src in paths.all_files():
-        if not src.is_file():
-            raise FileNotFoundError(f"arquivo obrigatório ausente para backup: {src}")
-        st = src.stat()
+        st = src.lstat()
         dst = backup_dir / label
         shutil.copy2(src, dst)
         try:
@@ -433,7 +531,7 @@ def _create_backup(paths: RapidPaths, backup_root: Path) -> Path:
             pass
         manifest["files"].append({
             "label": label,
-            "target": str(src),
+            "target": str(src.resolve()),
             "mode": stat.S_IMODE(st.st_mode),
             "uid": getattr(st, "st_uid", None),
             "gid": getattr(st, "st_gid", None),
@@ -449,36 +547,93 @@ def _create_backup(paths: RapidPaths, backup_root: Path) -> Path:
     return backup_dir
 
 
-def restore_backup(backup_dir: Path) -> dict[str, Any]:
-    """Restaura todos os 5 arquivos a partir de um backup validando SHA-256."""
-    manifest_path = backup_dir / "manifest.json"
+def restore_backup(
+    backup_dir: Path,
+    *,
+    paths: RapidPaths,
+    backup_root: Path,
+    expected_uid: int | None = None,
+    stat_fn: Callable[[Path], Any] | None = None,
+    enforce_posix_checks: bool | None = None,
+) -> dict[str, Any]:
+    """Restaura os 5 arquivos fixos do Rapid a partir de backup autorizado, validando SHA-256 e sem symlinks."""
+    resolved_dir = _validate_backup_dir_security(
+        backup_dir,
+        backup_root,
+        expected_uid=expected_uid,
+        stat_fn=stat_fn,
+        enforce_posix_checks=enforce_posix_checks,
+    )
+    manifest_path = resolved_dir / "manifest.json"
+    _reject_symlink(manifest_path, "manifest.json")
     if not manifest_path.is_file():
-        raise FileNotFoundError(f"manifest.json ausente no backup: {backup_dir}")
+        raise FileNotFoundError(f"manifest.json ausente no backup: {resolved_dir}")
+
+    check_posix = (os.name != "nt") if enforce_posix_checks is None else enforce_posix_checks
+    if check_posix:
+        st_fn = stat_fn or (lambda p: p.lstat())
+        mst = st_fn(manifest_path)
+        if expected_uid is None:
+            geteuid = getattr(os, "geteuid", None)
+            expected_uid = 0 if (geteuid is None or geteuid() == 0) else geteuid()
+        if getattr(mst, "st_uid", None) != expected_uid:
+            raise PermissionError(
+                f"dono inválido em manifest.json: uid={getattr(mst, 'st_uid', None)} (exigido uid={expected_uid})"
+            )
+        if (stat.S_IMODE(mst.st_mode) & 0o077) != 0:
+            raise PermissionError(
+                f"permissão insegura em manifest.json: {oct(stat.S_IMODE(mst.st_mode))}"
+            )
+
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = manifest.get("files") or []
-    if not files:
-        raise ValueError(f"manifest.json sem arquivos em {backup_dir}")
+    allowed_targets = paths.by_label()
 
-    # Valida integridade de TODOS os arquivos de backup ANTES de restaurar qualquer um
-    staged: list[tuple[dict[str, Any], bytes]] = []
+    if len(files) != len(allowed_targets):
+        raise ValueError(
+            f"manifest.json inválido: esperado {len(allowed_targets)} arquivos fixos, encontrado {len(files)}"
+        )
+
+    # Valida TODOS os arquivos do backup e recusa qualquer destino fora da lista fixa
+    staged: list[tuple[str, Path, dict[str, Any], bytes]] = []
+    seen_labels: set[str] = set()
     for entry in files:
-        src = backup_dir / entry["label"]
+        label = str(entry.get("label") or "")
+        if label not in allowed_targets:
+            raise ValueError(f"arquivo não permitido no manifesto de rollback: {label!r}")
+        if label in seen_labels:
+            raise ValueError(f"arquivo duplicado no manifesto de rollback: {label!r}")
+        seen_labels.add(label)
+
+        target = allowed_targets[label]
+        _reject_symlink(target, f"destino:{label}")
+        declared_target = entry.get("target")
+        if declared_target is not None:
+            if Path(str(declared_target)).resolve() != target.resolve():
+                raise ValueError(
+                    f"caminho de destino divergente no manifesto para {label}: "
+                    f"{declared_target!r} != {str(target.resolve())!r}"
+                )
+
+        src = resolved_dir / label
+        _reject_symlink(src, f"backup:{label}")
         if not src.is_file():
             raise FileNotFoundError(f"arquivo ausente no backup: {src}")
+        expected_sha = str(entry.get("sha256") or "")
         actual_sha = _sha256_file(src)
-        if actual_sha != entry["sha256"]:
+        if not expected_sha or actual_sha != expected_sha:
             raise ValueError(
-                f"SHA-256 divergente no backup para {entry['label']}: "
-                f"esperado {entry['sha256']}, atual {actual_sha}"
+                f"SHA-256 divergente no backup para {label}: "
+                f"esperado {expected_sha}, atual {actual_sha}"
             )
-        staged.append((entry, src.read_bytes()))
+        staged.append((label, target, entry, src.read_bytes()))
 
     restored: list[str] = []
-    for entry, data in staged:
-        target = Path(entry["target"])
+    for label, target, entry, data in staged:
         _atomic_write_bytes(target, data)
         try:
-            os.chmod(target, int(entry["mode"]))
+            if entry.get("mode") is not None:
+                os.chmod(target, int(entry["mode"]))
         except OSError:
             pass
         chown = getattr(os, "chown", None)
@@ -487,9 +642,9 @@ def restore_backup(backup_dir: Path) -> dict[str, Any]:
                 chown(target, int(entry["uid"]), int(entry["gid"]))
             except PermissionError:
                 pass
-        restored.append(entry["label"])
+        restored.append(label)
 
-    return {"backupDir": str(backup_dir), "restored": restored}
+    return {"backupDir": str(resolved_dir), "restored": restored}
 
 
 def _find_user_row(rows: list[dict[str, Any]], username: str) -> dict[str, Any]:
@@ -574,6 +729,37 @@ def inspect_rapid_config(paths: RapidPaths) -> dict[str, Any]:
     }
 
 
+def _stop_services_in_order(
+    controller: SystemdServiceController, services: list[str]
+) -> list[str]:
+    stopped: list[str] = []
+    wanted = set(services)
+    for svc in RAPID_SERVICES_STOP_ORDER:
+        if svc in wanted:
+            controller.stop(svc)
+            stopped.append(svc)
+    return stopped
+
+
+def _start_and_verify_services(
+    controller: SystemdServiceController,
+    services: list[str],
+    post_start_verify: Callable[[list[str]], None] | None = None,
+) -> list[str]:
+    started: list[str] = []
+    wanted = set(services)
+    for svc in RAPID_SERVICES_START_ORDER:
+        if svc not in wanted:
+            continue
+        controller.start(svc)
+        if not controller.is_active(svc):
+            raise RuntimeError(f"serviço {svc} não permaneceu ativo após start")
+        started.append(svc)
+    if post_start_verify is not None:
+        post_start_verify(started)
+    return started
+
+
 def rotate_rapid_secrets(
     paths: RapidPaths,
     *,
@@ -581,16 +767,25 @@ def rotate_rapid_secrets(
     agent_key_mode: str = "independent",
     password_length: int = 32,
     restart_services: bool = False,
+    service_controller: SystemdServiceController | None = None,
+    post_start_verify: Callable[[list[str]], None] | None = None,
     _inject_failure_after_xml: bool = False,
 ) -> dict[str, Any]:
     """Gera nova SecretKey + senhas de aplicação na VM sem exibir e atualiza 4 XMLs + user.dat.
 
-    Em qualquer erro durante escrita ou validação pós-escrita, executa rollback automático.
+    Quando ``restart_services=True``:
+    1) identifica serviços ativos e para TODOS antes de alterar qualquer arquivo;
+    2) aplica os 4 XMLs + user.dat e valida consistência cruzada;
+    3) sobe os serviços originalmente ativos (Server -> Comm -> Web -> Agent) e valida saúde/auth;
+    4) se qualquer etapa falhar (escrita, validação, start ou autenticação), para os serviços
+       eventualmente subidos, executa rollback integral dos 5 arquivos e religa os serviços
+       originalmente ativos.
     """
     if agent_key_mode not in ("independent", "shared"):
         raise ValueError(f"agent_key_mode inválido: {agent_key_mode}")
 
-    # 1. Pré-validação antes de criar backup ou tocar em arquivos
+    # 1. Pré-validação (inclui recusa de symlinks) antes de criar backup ou tocar em arquivos
+    _validate_target_paths(paths)
     pre = inspect_rapid_config(paths)
 
     # 2. Backup 0700 com SHA-256 de todos os 5 arquivos
@@ -612,31 +807,42 @@ def rotate_rapid_secrets(
     comm_pw = app_passwords[pre["commUsername"].lower()]
     web_pw = app_passwords[pre["webUsername"].lower()]
 
+    controller = service_controller or SystemdServiceController()
+    previously_active: list[str] = []
+    if restart_services:
+        previously_active = [
+            svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
+        ]
+
     try:
-        # 4. Carrega e prepara os 4 XMLs
+        # 4. Se restart_services, para TODOS os serviços ativos ANTES de alterar credenciais
+        if restart_services and previously_active:
+            _stop_services_in_order(controller, previously_active)
+
+        # 5. Carrega e prepara os 4 XMLs
         server_tree = _parse_xml(paths.server_xml)
         comm_tree = _parse_xml(paths.comm_xml)
         web_tree = _parse_xml(paths.web_xml)
         agent_tree = _parse_xml(paths.agent_xml)
 
-        # 4.1 ScadaServerConfig.xml -> ListenerOptions/SecretKey
+        # 5.1 ScadaServerConfig.xml -> ListenerOptions/SecretKey
         srv_listener = server_tree.getroot().find("ListenerOptions")
         assert srv_listener is not None
         _get_or_create_child(srv_listener, "SecretKey").text = server_secret_key
 
-        # 4.2 ScadaCommConfig.xml -> ConnectionOptions/{SecretKey, Password}
+        # 5.2 ScadaCommConfig.xml -> ConnectionOptions/{SecretKey, Password}
         comm_conn = comm_tree.getroot().find("ConnectionOptions")
         assert comm_conn is not None
         _get_or_create_child(comm_conn, "SecretKey").text = server_secret_key
         _get_or_create_child(comm_conn, "Password").text = encrypt_password(comm_pw)
 
-        # 4.3 ScadaWebConfig.xml -> ConnectionOptions/{SecretKey, Password}
+        # 5.3 ScadaWebConfig.xml -> ConnectionOptions/{SecretKey, Password}
         web_conn = web_tree.getroot().find("ConnectionOptions")
         assert web_conn is not None
         _get_or_create_child(web_conn, "SecretKey").text = server_secret_key
         _get_or_create_child(web_conn, "Password").text = encrypt_password(web_pw)
 
-        # 4.4 ScadaAgentConfig.xml -> ListenerOptions/SecretKey (+ ReverseConnection se ativo)
+        # 5.4 ScadaAgentConfig.xml -> ListenerOptions/SecretKey (+ ReverseConnection se ativo)
         agent_listener = agent_tree.getroot().find("ListenerOptions")
         assert agent_listener is not None
         _get_or_create_child(agent_listener, "SecretKey").text = agent_secret_key
@@ -647,7 +853,7 @@ def rotate_rapid_secrets(
             _get_or_create_child(rev_node, "SecretKey").text = agent_secret_key
             rev_updated = True
 
-        # 5. Escrita atômica dos 4 XMLs (preservando modo/uid/gid)
+        # 6. Escrita atômica dos 4 XMLs (preservando modo/uid/gid)
         _atomic_write_bytes(paths.server_xml, _serialize_xml(server_tree))
         _atomic_write_bytes(paths.comm_xml, _serialize_xml(comm_tree))
         _atomic_write_bytes(paths.web_xml, _serialize_xml(web_tree))
@@ -656,7 +862,7 @@ def rotate_rapid_secrets(
         if _inject_failure_after_xml:
             raise RuntimeError("falha simulada após escrita dos XMLs para validação de rollback")
 
-        # 6. Atualização de BaseDAT/user.dat (preservando cabeçalho, esquema e demais usuários byte a byte)
+        # 7. Atualização de BaseDAT/user.dat (preservando cabeçalho, esquema e demais usuários byte a byte)
         updated_users: list[dict[str, Any]] = []
         seen_ids: set[int] = set()
         for uname, uid in (
@@ -670,7 +876,7 @@ def rotate_rapid_secrets(
             _update_user_dat_password(paths.user_dat, uid, new_hash)
             updated_users.append({"username": uname, "userId": uid})
 
-        # 7. Validação cruzada pós-escrita (XML <-> user.dat + CRC-16)
+        # 8. Validação cruzada pós-escrita (XML <-> user.dat + CRC-16)
         post = inspect_rapid_config(paths)
         if not (
             post["serverCommWebSecretKeyMatch"]
@@ -681,17 +887,12 @@ def rotate_rapid_secrets(
         ):
             raise RuntimeError("validação pós-escrita falhou: inconsistência entre XMLs e user.dat")
 
-        # 8. Reinício opcional de serviços systemd (somente quando explicitamente solicitado)
+        # 9. Sobe serviços originalmente ativos (Server -> Comm -> Web -> Agent) e valida saúde/auth
         restarted: list[str] = []
-        if restart_services:
-            for svc in ("scadaserver6.service", "scadacomm6.service", "scadaweb6.service", "scadaagent6.service"):
-                active = subprocess.run(
-                    ["systemctl", "is-active", "--quiet", svc],
-                    check=False,
-                )
-                if active.returncode == 0:
-                    subprocess.run(["systemctl", "restart", svc], check=True)
-                    restarted.append(svc)
+        if restart_services and previously_active:
+            restarted = _start_and_verify_services(
+                controller, previously_active, post_start_verify=post_start_verify
+            )
 
         return {
             "status": "ok",
@@ -703,11 +904,24 @@ def rotate_rapid_secrets(
             "postCheck": post,
         }
     except Exception as exc:
-        # Rollback automático imediato de TODOS os 5 arquivos
-        rollback_info = restore_backup(backup_dir)
+        # Rollback integral: para eventuais serviços subidos, restaura os 5 arquivos e religa os ativos
+        if restart_services and previously_active:
+            for svc in RAPID_SERVICES_STOP_ORDER:
+                if svc in previously_active:
+                    try:
+                        controller.stop(svc)
+                    except Exception:
+                        pass
+        rollback_info = restore_backup(
+            backup_dir, paths=paths, backup_root=backup_root
+        )
+        religated: list[str] = []
+        if restart_services and previously_active:
+            religated = _start_and_verify_services(controller, previously_active)
         raise RuntimeError(
             f"rotação falhou ({type(exc).__name__}: {exc}); "
             f"rollback automático concluído a partir de {rollback_info['backupDir']}"
+            + (f"; serviços religados: {religated}" if religated else "")
         ) from exc
 
 
@@ -725,7 +939,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--backup-dir",
         type=Path,
         default=Path("/var/backups/rc-geradores-rapid-secrets"),
-        help="Diretório raiz onde o backup 0700 será gravado.",
+        help="Diretório raiz onde o backup 0700 será gravado e validado no rollback.",
     )
     parser.add_argument(
         "--agent-key-mode",
@@ -754,24 +968,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--rollback",
         type=Path,
         metavar="BACKUP_PATH",
-        help="Restaura um backup criado anteriormente validando SHA-256.",
+        help="Restaura um backup dentro de --backup-dir validando permissões, destinos fixos e SHA-256.",
     )
     parser.add_argument(
         "--restart-services",
         action="store_true",
-        help="Com --apply, reinicia serviços Rapid SCADA que já estiverem ativos.",
+        help="Para os serviços Rapid ativos antes de gravar, sobe após gravar e reverte se falhar.",
     )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    paths = RapidPaths.from_root(args.scada_root)
+
     if args.rollback is not None:
-        result = restore_backup(args.rollback)
-        print(json.dumps({"mode": "rollback", **result}, indent=2, ensure_ascii=False))
+        controller = SystemdServiceController()
+        previously_active: list[str] = []
+        if args.restart_services:
+            previously_active = [
+                svc for svc in RAPID_SERVICES_START_ORDER if controller.is_active(svc)
+            ]
+            if previously_active:
+                _stop_services_in_order(controller, previously_active)
+        result = restore_backup(args.rollback, paths=paths, backup_root=args.backup_dir)
+        restarted: list[str] = []
+        if args.restart_services and previously_active:
+            restarted = _start_and_verify_services(controller, previously_active)
+        print(json.dumps({"mode": "rollback", **result, "restartedServices": restarted}, indent=2, ensure_ascii=False))
         return 0
 
-    paths = RapidPaths.from_root(args.scada_root)
     if args.apply:
         result = rotate_rapid_secrets(
             paths,

@@ -271,7 +271,11 @@ class RotateRapidSecretsTest(unittest.TestCase):
             # 3. --rollback restaura todos os 5 arquivos byte a byte
             buf_out = io.StringIO()
             with redirect_stdout(buf_out):
-                rc = rot.main(["--rollback", str(backup_dir)])
+                rc = rot.main([
+                    "--scada-root", str(scada_root),
+                    "--backup-dir", str(backup_root),
+                    "--rollback", str(backup_dir),
+                ])
             self.assertEqual(rc, 0)
             for label, p in paths.all_files():
                 self.assertEqual(p.read_bytes(), before_bytes[label], f"{label} divergiu após rollback")
@@ -312,7 +316,7 @@ class RotateRapidSecretsTest(unittest.TestCase):
             # Adultera 1 byte no arquivo de backup
             (backup_dir / "ScadaServerConfig.xml").write_bytes(b"corrupted")
             with self.assertRaises(ValueError):
-                rot.restore_backup(backup_dir)
+                rot.restore_backup(backup_dir, paths=paths, backup_root=backup_root)
 
             # Nenhum arquivo de destino foi tocado
             for label, p in paths.all_files():
@@ -331,6 +335,185 @@ class RotateRapidSecretsTest(unittest.TestCase):
             comm_enc = ET.parse(paths.comm_xml).getroot().findtext("ConnectionOptions/Password")
             web_enc = ET.parse(paths.web_xml).getroot().findtext("ConnectionOptions/Password")
             self.assertEqual(comm_enc, web_enc)
+
+    def test_rollback_rejects_outside_backup_root_and_arbitrary_target(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_sec_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            outside_dir = base / "outside"
+            evil_target = base / "evil_overwritten.txt"
+            paths = _create_local_rapid_copy(scada_root)
+
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            valid_backup = Path(res["backupDir"])
+
+            # 1) Backup fora do backup_root é recusado
+            outside_copy = outside_dir / valid_backup.name
+            outside_copy.mkdir(parents=True, exist_ok=True)
+            for item in valid_backup.iterdir():
+                (outside_copy / item.name).write_bytes(item.read_bytes())
+            with self.assertRaises(ValueError):
+                rot.restore_backup(outside_copy, paths=paths, backup_root=backup_root)
+
+            # 2) Manifesto adulterado apontando para target arbitrário é recusado sem criar/alterar evil_target
+            manifest_path = valid_backup / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["files"][0]["target"] = str(evil_target)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rot.restore_backup(valid_backup, paths=paths, backup_root=backup_root)
+            self.assertFalse(evil_target.exists())
+
+            # 3) Manifesto com label desconhecido é recusado
+            manifest["files"][0]["label"] = "etc_passwd"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rot.restore_backup(valid_backup, paths=paths, backup_root=backup_root)
+
+    def test_rollback_enforces_0700_root_owner_and_rejects_symlinks(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_perm_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            backup_dir = Path(res["backupDir"])
+
+            # Permissão 0755 recusada (exigido 0700)
+            with self.assertRaises(PermissionError):
+                rot.restore_backup(
+                    backup_dir,
+                    paths=paths,
+                    backup_root=backup_root,
+                    expected_uid=0,
+                    enforce_posix_checks=True,
+                    stat_fn=lambda _p: SimpleNamespace(st_mode=0o040755, st_uid=0),
+                )
+
+            # Dono não-root (uid=1000) recusado
+            with self.assertRaises(PermissionError):
+                rot.restore_backup(
+                    backup_dir,
+                    paths=paths,
+                    backup_root=backup_root,
+                    expected_uid=0,
+                    enforce_posix_checks=True,
+                    stat_fn=lambda _p: SimpleNamespace(st_mode=0o040700, st_uid=1000),
+                )
+
+            # Symlink em qualquer caminho recusado
+            orig_is_symlink = Path.is_symlink
+
+            def fake_symlink(self_path: Path) -> bool:
+                if self_path.name == "ScadaServerConfig.xml":
+                    return True
+                return orig_is_symlink(self_path)
+
+            with patch.object(Path, "is_symlink", fake_symlink):
+                with self.assertRaises(ValueError):
+                    rot.restore_backup(backup_dir, paths=paths, backup_root=backup_root)
+
+    def test_services_stop_before_apply_and_full_rollback_on_start_or_auth_failure(self) -> None:
+        class FakeServiceController:
+            def __init__(self, initially_active: set[str], fail_start_once: str | None = None) -> None:
+                self.active: set[str] = set(initially_active)
+                self.fail_start_once = fail_start_once
+                self.events: list[tuple[str, str]] = []
+
+            def is_active(self, service: str) -> bool:
+                return service in self.active
+
+            def stop(self, service: str) -> None:
+                self.events.append(("stop", service))
+                self.active.discard(service)
+
+            def start(self, service: str) -> None:
+                self.events.append(("start", service))
+                if self.fail_start_once == service:
+                    self.fail_start_once = None
+                    raise RuntimeError(f"falha simulada ao subir {service}")
+                self.active.add(service)
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_svc_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            before_sha = {label: hashlib.sha256(p.read_bytes()).hexdigest() for label, p in paths.all_files()}
+
+            # 1) Falha ao subir scadacomm6 -> para tudo, restaura os 5 arquivos e religa os 3 originalmente ativos
+            initial = {"scadaserver6.service", "scadacomm6.service", "scadaweb6.service"}
+            ctrl = FakeServiceController(initial, fail_start_once="scadacomm6.service")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                rot.rotate_rapid_secrets(
+                    paths,
+                    backup_root=backup_root,
+                    restart_services=True,
+                    service_controller=ctrl,
+                )
+            self.assertIn("rollback automático concluído", str(ctx.exception))
+            self.assertIn("serviços religados", str(ctx.exception))
+
+            # Todos os 5 arquivos voltaram byte a byte ao original
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+            # Serviços originalmente ativos voltaram ativos; o inativo (agent) não foi iniciado
+            self.assertEqual(ctrl.active, initial)
+            # Primeiros 3 eventos foram paradas (clientes antes do Server)
+            self.assertEqual(
+                ctrl.events[:3],
+                [
+                    ("stop", "scadaweb6.service"),
+                    ("stop", "scadacomm6.service"),
+                    ("stop", "scadaserver6.service"),
+                ],
+            )
+
+            # 2) Falha na verificação de autenticação pós-subida -> rollback integral e religamento
+            ctrl2 = FakeServiceController(initial)
+            auth_calls = 0
+
+            def fail_auth(_started: list[str]) -> None:
+                nonlocal auth_calls
+                auth_calls += 1
+                raise RuntimeError("autenticação ScadaComm -> ScadaServer falhou")
+
+            with self.assertRaises(RuntimeError) as ctx2:
+                rot.rotate_rapid_secrets(
+                    paths,
+                    backup_root=backup_root,
+                    restart_services=True,
+                    service_controller=ctrl2,
+                    post_start_verify=fail_auth,
+                )
+            self.assertEqual(auth_calls, 1)
+            self.assertIn("autenticação ScadaComm", str(ctx2.exception))
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+            self.assertEqual(ctrl2.active, initial)
+
+            # 3) Caminho feliz com --restart-services: para tudo, grava, sobe na ordem e verifica auth
+            ctrl3 = FakeServiceController(initial)
+            verified_started: list[str] = []
+            res = rot.rotate_rapid_secrets(
+                paths,
+                backup_root=backup_root,
+                restart_services=True,
+                service_controller=ctrl3,
+                post_start_verify=lambda svcs: verified_started.extend(svcs),
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(
+                verified_started,
+                ["scadaserver6.service", "scadacomm6.service", "scadaweb6.service"],
+            )
+            self.assertEqual(ctrl3.active, initial)
 
 
 if __name__ == "__main__":
