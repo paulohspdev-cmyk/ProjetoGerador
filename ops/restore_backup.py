@@ -104,22 +104,24 @@ def main():
 
     active_before = {svc: was_active(svc) for svc in SERVICES}
 
-    for svc in SERVICES:
-        if active_before[svc]:
-            systemctl("stop", svc, check=True)
-
-    restore_error: Exception | None = None
+    # FAB-0109 M11: a parada fica DENTRO do try. Antes, uma falha no 3º stop (check=True fora do
+    # try/finally) deixava os dois primeiros serviços parados. Agora o finally religa todo
+    # serviço em que um stop foi tentado (inclusive o que falhou ao parar), em ordem inversa.
+    touched: list[str] = []
+    restore_error: BaseException | None = None
     try:
+        for svc in SERVICES:
+            if active_before[svc]:
+                touched.append(svc)
+                systemctl("stop", svc, check=True)
         result = restore_archive(archive, restore_rapid=not args.no_rapid)
         print(result)
-    except Exception as exc:
+    except BaseException as exc:
         restore_error = exc
         raise
     finally:
         restart_errors: list[str] = []
-        for svc in reversed(SERVICES):
-            if not active_before[svc]:
-                continue
+        for svc in reversed(touched):
             try:
                 systemctl("start", svc, check=True)
             except subprocess.CalledProcessError:
