@@ -85,5 +85,18 @@ with TestClient(app) as client:
     for key in ("clients", "sites", "workOrders", "agenda", "rules", "reports", "webhooks"):
         assert key in bootstrap, key
 
+# FAB-0106 (auditoria FAB-0105): contrato de admissão de modem estava fora do CI.
+import subprocess as _subprocess  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_admission = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "modem_admission_contract.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={k: v for k, v in os.environ.items() if not k.startswith("RC_")},
+    stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _admission.returncode == 0, _admission.stdout
+print("Contrato de admissão de modem (FAB-0106): OK")
+
 print("RC Geradores sessão + inventário: OK")
 tmp.cleanup()
