@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 
@@ -17,6 +18,68 @@ DEFAULT_POLL_DELAY_MS = max(
     100,
     int(os.environ.get("RC_MODBUS_POLL_DELAY_MS", "100")),
 )
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    """Mesma leitura de bridge._env_int (inválido -> padrão; limitado à faixa)."""
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        value = default
+    return min(high, max(low, value))
+
+
+def _remote_framing(generator: dict) -> str:
+    from .controller_library import pack_for_model  # import tardio: evita ciclo no boot
+
+    pack = pack_for_model(str(generator.get("controller_model") or "")) or {}
+    return str(pack.get("reverseTcpFraming") or "modbus_tcp").strip().lower()
+
+
+def bridge_worst_case_ms(generator: dict | None) -> int | None:
+    """FAB-0109 M4: pior caso de resposta da bridge a uma leitura local do Rapid.
+
+    Só ``reverse_tcp`` passa pela bridge (os demais transportes: None). Mesmas fórmulas e envs
+    da bridge (bridge.py / bridge_runtime.py):
+    - MBAP: espera na fila da porta (RC_BRIDGE_QUEUE_TIMEOUT) + timeout da requisição;
+    - RTU (pack com reverseTcpFraming=modbus_rtu): fila + drenagem até silêncio
+      (max(1, timeout + 2 x silêncio)) + timeout, com RC_RAPID_BRIDGE_TIMEOUT_<porta>.
+    O drain de envio (RC_BRIDGE_DRAIN_TIMEOUT) não entra: vencido, a sessão é encerrada e o
+    Rapid recebe falha, não uma resposta atrasada.
+    """
+    generator = generator or {}
+    if str(generator.get("transport") or "reverse_tcp") != "reverse_tcp":
+        return None
+    timeout_s = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+    queue_s = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, timeout_s)), 1, 60))
+    if _remote_framing(generator) == "modbus_rtu":
+        port = int(generator.get("listen_port") or 0)
+        raw = str(os.environ.get(f"RC_RAPID_BRIDGE_TIMEOUT_{port}", "")).strip()
+        rtu_timeout = float(raw) if raw else timeout_s
+        quiet = min(2.0, max(0.05, float(os.environ.get("RC_RAPID_RTU_QUIET_MS", "300") or 300) / 1000.0))
+        worst = queue_s + max(1.0, rtu_timeout + 2 * quiet) + rtu_timeout
+    else:
+        worst = queue_s + timeout_s
+    return int(math.ceil(round(worst * 1000, 3)))
+
+
+def _generator_row(generator_id: str) -> dict | None:
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT id,transport,listen_port,controller_model FROM generators WHERE id=?",
+            (generator_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _with_worst_case(config: dict, generator: dict | None) -> dict:
+    worst = bridge_worst_case_ms(generator) if generator else None
+    effective = int(config.get("timeoutMs") or DEFAULT_DEVICE_TIMEOUT_MS)
+    return {
+        **config,
+        "bridgeWorstCaseMs": worst,
+        "rapidTimeoutBelowBridgeWorstCase": bool(worst is not None and effective <= worst),
+    }
 
 
 def init_transport_db():
@@ -46,15 +109,16 @@ def get_transport_config(generator_id: str):
             "SELECT * FROM generator_transport_config WHERE generator_id=?",
             (generator_id,),
         ).fetchone()
+    generator = _generator_row(generator_id)
     if not row:
-        return _defaults()
+        return _with_worst_case(_defaults(), generator)
     try:
         stored = json.loads(row["config_json"] or "{}")
         if not isinstance(stored, dict):
             stored = {}
     except Exception:
         stored = {}
-    return {**_defaults(), **stored}
+    return _with_worst_case({**_defaults(), **stored}, generator)
 
 
 def _assert_not_actively_bound(generator_id: str) -> None:
@@ -94,6 +158,12 @@ def set_transport_config(generator_id: str, config: dict, actor: str):
         if timeout_ms <= BRIDGE_TIMEOUT_MS:
             raise ValueError(
                 f"timeoutMs deve ser maior que o timeout da bridge ({BRIDGE_TIMEOUT_MS} ms)"
+            )
+        worst = bridge_worst_case_ms(_generator_row(generator_id))
+        if worst is not None and timeout_ms <= worst:
+            raise ValueError(
+                f"timeoutMs deve ser maior que o pior caso da bridge para este gerador "
+                f"({worst} ms: espera na fila + timeout, mais a drenagem no RTU)"
             )
         clean["timeoutMs"] = timeout_ms
     if "pollDelayMs" in clean:
