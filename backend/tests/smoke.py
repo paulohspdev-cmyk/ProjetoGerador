@@ -55,6 +55,10 @@ def _request_id_boom():
 
 
 with TestClient(app) as client:
+    # FAB-0099: a API inicia a bomba de snapshot IB-COM junto com o coletor (independe de GET).
+    from app import rapid as _rapid_pump
+
+    assert _rapid_pump.ibcom_snapshot_pump_stats()["running"], _rapid_pump.ibcom_snapshot_pump_stats()
     health = expect(client.get("/api/health"), 200)
     assert health.headers.get("x-request-id")
 
@@ -391,5 +395,8 @@ with TestClient(app) as viewer_client:
         403,
     )
 
+from app import rapid as _rapid_pump_end  # noqa: E402
+
+assert not _rapid_pump_end.ibcom_snapshot_pump_stats()["running"], "bomba IB-COM deve parar com a API"
 print("RC Geradores backend smoke: OK")
 tmp.cleanup()
