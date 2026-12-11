@@ -173,3 +173,16 @@ _pc = _pc_subprocess.run(
 )
 assert _pc.returncode == 0, _pc.stdout
 print("pack_for_model em cache (RCG-07 Setor 4.5 / N02): OK")
+
+# FAB-0109 M16: prazos float do ambiente em rapid.py validados (processo separado).
+import subprocess as _fab0109_subprocess  # noqa: E402
+import sys as _fab0109_sys  # noqa: E402
+from pathlib import Path as _Fab0109Path  # noqa: E402
+
+_fab0109 = _fab0109_subprocess.run(
+    [_fab0109_sys.executable, str(_Fab0109Path(__file__).resolve().parent / "rapid_env_floats.py")],
+    cwd=_Fab0109Path(__file__).resolve().parents[1], stdout=_fab0109_subprocess.PIPE,
+    stderr=_fab0109_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _fab0109.returncode == 0, _fab0109.stdout
+print("Prazos float de rapid.py validados (FAB-0109 M16): OK")
