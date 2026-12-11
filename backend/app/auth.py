@@ -188,21 +188,30 @@ def current_user(request: Request) -> dict:
     return user
 
 
+def _require_two_factor(user: dict, permission: str) -> None:
+    """2FA obrigatório em produção para perfis privilegiados em qualquer ação além de "view".
+
+    Única checagem usada por ``require`` e por ``require_remove_permission`` (FAB-0106 A2: a
+    remoção, a ação mais destrutiva, passava sem 2FA).
+    """
+    if (
+        TWO_FACTOR_ENFORCED
+        and production_mode()
+        and user.get("role") in PRIVILEGED_ROLES
+        and permission != "view"
+        and not two_factor_enabled(user)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+            detail="2FA obrigatório para executar ações privilegiadas. Configure TOTP em Configurações.",
+        )
+
+
 def require(permission: str) -> Callable:
     def dependency(user: dict = Depends(current_user)) -> dict:
         if not can(user, permission):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permissão insuficiente")
-        if (
-            TWO_FACTOR_ENFORCED
-            and production_mode()
-            and user.get("role") in PRIVILEGED_ROLES
-            and permission != "view"
-            and not two_factor_enabled(user)
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_428_PRECONDITION_REQUIRED,
-                detail="2FA obrigatório para executar ações privilegiadas. Configure TOTP em Configurações.",
-            )
+        _require_two_factor(user, permission)
         return user
 
     return dependency
@@ -211,6 +220,7 @@ def require(permission: str) -> Callable:
 def require_remove_permission(request: Request, user: dict = Depends(current_user)) -> dict:
     if not can(user, "remove"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permissão insuficiente")
+    _require_two_factor(user, "remove")
 
     # O endpoint legado DELETE /api/generators/{id} não executa o ciclo de vida
     # industrial. A retirada válida é POST /api/generators/{id}/retire, que

@@ -1719,3 +1719,17 @@ command_routes = subprocess.run(
 )
 assert command_routes.returncode == 0, command_routes.stdout
 print("Rotas de comando sem 'falhou' pós-envio (RCG-07 FAB-0089 B3/N08): OK")
+
+# FAB-0106 A2 (auditoria FAB-0105): remoção exige 2FA como as demais ações privilegiadas.
+remove_2fa = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "remove_requires_2fa.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert remove_2fa.returncode == 0, remove_2fa.stdout
+print("Remoção exige 2FA (FAB-0106 A2): OK")
