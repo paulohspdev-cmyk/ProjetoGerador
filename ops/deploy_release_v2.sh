@@ -398,15 +398,27 @@ restore_aside() {  # restore_aside <VAR> <atual> <antigo> -> 0 só se o original
 
 # FAB-0106 (decisão M01 após Q01 rev 59): se QUALQUER serviço que precisa parar não parar, o
 # deploy/rollback ABORTA sem alterar runtime, código nem banco, religa o que parou e sai != 0.
+ACTIVE_BEFORE_SERVICES=()
+record_active_services() {  # Q01 rev 60: estado anterior, para o abort religar SÓ o que estava ativo
+  local unit
+  ACTIVE_BEFORE_SERVICES=()
+  for unit in "${SERVICES[@]}"; do
+    if systemctl is-active --quiet "${unit}" 2>/dev/null; then ACTIVE_BEFORE_SERVICES+=("${unit}"); fi
+  done
+}
+
 abort_services_not_stopped() {  # abort_services_not_stopped <exit> <units não paradas...>
-  local rc="$1"; shift
+  local rc="$1" unit
+  shift
   trap - ERR
   trap '' INT TERM HUP
   set +e
   echo "ERRO: não pararam: $*. ABORTADO sem alterar runtime, código nem banco." >&2
-  if ! systemctl start "${SERVICES[@]}" 2>/dev/null; then
-    echo "ERRO: falha ao religar os serviços RC; intervenção manual necessária." >&2
-  fi
+  for unit in "${ACTIVE_BEFORE_SERVICES[@]}"; do
+    if ! systemctl start "${unit}" 2>/dev/null; then
+      echo "ERRO: falha ao religar ${unit}; intervenção manual necessária." >&2
+    fi
+  done
   exit "${rc}"
 }
 
@@ -529,6 +541,7 @@ rollback() {
 }
 
 # A partir daqui qualquer erro inesperado (ou sinal) também restaura a produção anterior.
+record_active_services  # antes de armar e de parar qualquer coisa
 arm_rollback_traps
 
 log "PARANDO SERVIÇOS RC PARA TROCA DE RUNTIME"

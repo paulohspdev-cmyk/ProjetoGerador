@@ -212,18 +212,22 @@ line_of() { grep -n -- "$1" "${DEPLOY}" | head -n1 | cut -d: -f1; }
 
 # ------------- Q01 rev 59 / M01: deploy com serviço que não para aborta sem trocar nada (!= 0)
 QUIESCE_FUNCS="$(extract "${DEPLOY}" unit_stopped)
+$(extract "${DEPLOY}" record_active_services)
 $(extract "${DEPLOY}" abort_services_not_stopped)
 $(extract "${DEPLOY}" quiesce_swap_services)
 $(extract "${DEPLOY}" arm_rollback_traps)"
 d="${TMP}/quiesce"; mkdir -p "${d}/units"
 for unit in rc-geradores-api rc-geradores-worker rc-geradores-bridge; do echo active >"${d}/units/${unit}"; done
+echo inactive >"${d}/units/rc-geradores-provision"  # parado antes do deploy: não pode ser religado
 set +e
 CALLS="${d}/calls" UNITS_DIR="${d}/units" STUCK=rc-geradores-api bash -c "
 set -Eeuo pipefail
 source '${TMP}/fake_systemctl.sh'
 ${QUIESCE_FUNCS}
 rollback() { echo ROLLBACK-CHAMADO; }
-SERVICES=(rc-geradores-api rc-geradores-worker rc-geradores-bridge); SWAP_SERVICES=(rc-geradores-api rc-geradores-worker)
+SERVICES=(rc-geradores-provision rc-geradores-api rc-geradores-worker rc-geradores-bridge)
+SWAP_SERVICES=(rc-geradores-provision rc-geradores-api rc-geradores-worker)
+record_active_services
 arm_rollback_traps
 quiesce_swap_services
 echo TROCOU-RUNTIME" >"${d}/out" 2>&1
@@ -233,10 +237,13 @@ set -e
 ! grep -Eq "TROCOU-RUNTIME|ROLLBACK-CHAMADO" "${d}/out" || fail "deploy com serviço preso seguiu/alterou: $(cat "${d}/out")"
 grep -q "não pararam: rc-geradores-api" "${d}/out" || fail "abort sem identificar o serviço"
 [[ "$(cat "${d}/units/rc-geradores-worker")" == active ]] || fail "abort não religou o serviço que parou"
+[[ "$(cat "${d}/units/rc-geradores-provision")" == inactive ]] && ! grep -q "start rc-geradores-provision" "${d}/calls" \
+  || fail "abort religou serviço que estava parado antes do deploy"
 ! grep -q '^python3' "${d}/calls" || fail "abort tocou no banco"
 
 # ----------------------------- Q01 rev 57/58 (deploy): rollback conferido, nunca sucesso falso
 DEPLOY_RB_FUNCS="$(extract "${DEPLOY}" unit_stopped)
+$(extract "${DEPLOY}" record_active_services)
 $(extract "${DEPLOY}" abort_services_not_stopped)
 $(extract "${DEPLOY}" restore_db_snapshot)
 $(extract "${DEPLOY}" restore_aside)
@@ -253,13 +260,15 @@ run_deploy_rollback() {  # run_deploy_rollback <nome> <script antes do rollback>
   printf 'v2\n' >"${d}/base/app.txt"  # código da release nova (o rollback restauraria v1)
   mkdir -p "${d}/v.old" "${d}/base/backend/.venv"; echo venv-v1 >"${d}/v.old/marker"; echo venv-v2 >"${d}/base/backend/.venv/marker"
   for unit in rc-geradores-api rc-geradores-worker rc-geradores-bridge; do echo active >"${d}/units/${unit}"; done
+  echo inactive >"${d}/units/rc-geradores-provision"
   set +e
   CALLS="${d}/calls" UNITS_DIR="${d}/units" bash -c "
 source '${TMP}/fake_systemctl.sh'
 ${DEPLOY_RB_FUNCS}
 BASE='${d}/base'; BACKUP='${d}/backup'; STAGE='${d}/stage'; ENV_FILE='${d}/etc/rc.env'
 PREV_BRANCH=''; PREV_HEAD=\$(git -C '${d}/base' rev-parse HEAD)
-SERVICES=(rc-geradores-api rc-geradores-worker rc-geradores-bridge); SWAP_SERVICES=(rc-geradores-api rc-geradores-worker)
+SERVICES=(rc-geradores-provision rc-geradores-api rc-geradores-worker rc-geradores-bridge); SWAP_SERVICES=(rc-geradores-api rc-geradores-worker)
+record_active_services
 OLD_OUTPUT='${d}/o.old'; OLD_VENV='${d}/v.old'; OLD_READER='${d}/r.old'
 OUTPUT_SWAPPED=0; VENV_SWAPPED=1; READER_SWAPPED=0; OUTPUT_EXISTED=0; VENV_EXISTED=1; READER_EXISTED=0
 RAPID_NETWORK_APPLIED=0; RAPID_NETWORK_SERVICES=(); MARKER_EXISTED=0; WEB_TLS_MODE=external_proxy
@@ -306,18 +315,25 @@ for stuck in rc-geradores-api rc-geradores-bridge; do
   [[ "$(cat "${d}/etc/rc.env")" == env-v2 ]] || fail "rollback com ${stuck} preso alterou o env"
   ! grep -q "Rollback concluído" "${d}/out" || fail "rollback abortado anunciou sucesso"
   [[ "$(cat "${d}/units/rc-geradores-worker")" == active ]] || fail "rollback abortado não religou o que parou"
+  ! grep -q "start rc-geradores-provision" "${d}/calls" || fail "rollback abortado religou serviço parado antes do deploy"
 done
 echo "Deploy: serviço que não para aborta sem alterar nada (deploy e rollback); intenção antes do mv; snapshot só completo; rollback conferido (70): OK"
 
 # ------------------------- A6 (decisão M01): install.sh numa VM já instalada recusa SEMPRE
 A6_FUNCS="$(extract "${INSTALL}" existing_installation)
 $(extract "${INSTALL}" refuse_existing_installation)"
-run_install_guard() {  # run_install_guard <nome> <marcador 0|1> <git 0|1> -> código
-  local vm="${TMP}/inst-$1"
-  mkdir -p "${vm}/state" "${vm}/base"
+run_install_guard() {  # run_install_guard <nome> <marcador 0|1> <git 0|1> [destino] -> código
+  # destino: content (padrão: dir com arquivo do usuário) | empty | absent | file
+  local vm="${TMP}/inst-$1" mode="${4:-content}"
+  mkdir -p "${vm}/state"
+  case "${mode}" in
+    content) mkdir -p "${vm}/base"; echo v1 >"${vm}/base/app.txt" ;;
+    empty) mkdir -p "${vm}/base" ;;
+    file) echo v1 >"${vm}/base" ;;
+    absent) : ;;
+  esac
   [[ "$2" == 1 ]] && echo commit-v1 >"${vm}/state/deployed-commit"
   [[ "$3" == 1 ]] && mkdir -p "${vm}/base/.git"
-  echo v1 >"${vm}/base/app.txt"
   set +e
   bash -c "
 set -euo pipefail
@@ -329,9 +345,15 @@ echo SEGUIU" >"${vm}/out" 2>&1
   set -e
   echo "${rc}"
 }
-rc="$(run_install_guard clean 0 0)"
-[[ "${rc}" == 0 ]] && grep -q SEGUIU "${TMP}/inst-clean/out" || fail "VM limpa: instalação não seguiu (rc=${rc})"
-for c in "marker 1 0" "git 0 1" "both 1 1"; do
+for mode in absent empty; do
+  rc="$(run_install_guard "clean-${mode}" 0 0 "${mode}")"
+  [[ "${rc}" == 0 ]] && grep -q SEGUIU "${TMP}/inst-clean-${mode}/out" \
+    || fail "VM limpa (destino ${mode}): instalação não seguiu (rc=${rc})"
+done
+# Q01 rev 60: destino ocupado sem marcador nem .git também recusa (nunca instala por cima/apaga).
+rc="$(run_install_guard userfile 0 0 file)"
+[[ "${rc}" == 4 && "$(cat "${TMP}/inst-userfile/base")" == v1 ]] || fail "arquivo no lugar do destino deveria recusar (rc=${rc})"
+for c in "marker 1 0" "git 0 1" "both 1 1" "userdir 0 0"; do
   read -r name marker gitdir <<<"${c}"
   rc="$(run_install_guard "${name}" "${marker}" "${gitdir}")"
   out="${TMP}/inst-${name}/out"
@@ -342,19 +364,19 @@ for c in "marker 1 0" "git 0 1" "both 1 1"; do
   [[ "$(cat "${TMP}/inst-${name}/base/app.txt")" == v1 ]] || fail "recusa (${name}) alterou a instalação"
 done
 ! grep -qi reapply "${INSTALL}" || fail "install.sh ainda tem --reapply"
+! grep -Eq 'rm -rf "?\$\{?BASE' "${INSTALL}" || fail "install.sh ainda apaga o diretório de destino"
 [[ -f "${ROOT}/docs/technical/BRIDGE_RUNBOOK.md" ]] || fail "runbook citado na recusa não existe"
 first_line() { grep -n -- "$1" "${INSTALL}" | head -n1 | cut -d: -f1; }
 guard_line="$(first_line '^refuse_existing_installation || exit')"
 [[ -n "${guard_line}" ]] || fail "install.sh não chama a recusa"
-for mutating in 'apt-get' 'systemctl ' 'useradd' 'rm -rf' 'git clone' 'set_env '; do
+for mutating in 'apt-get' 'systemctl ' 'useradd' 'rm -rf' 'git clone' 'set_env ' 'mkdir '; do
   l="$(first_line "^[^#]*${mutating}")"
   [[ -z "${l}" || "${guard_line}" -lt "${l}" ]] || fail "install.sh executa '${mutating}' (linha ${l}) antes da recusa"
 done
 STEP3="$(awk '/\[3\/15\]/,/^fi$/' "${INSTALL}")"
 [[ -n "${STEP3}" ]] || fail "passo 3 do install.sh não encontrado"
 ! grep -Eq 'git .*(pull|fetch|checkout)' <<<"${STEP3}" || fail "install.sh ainda atualiza código num checkout existente"
-awk '/existing_installation/{g=1} /rm -rf/{if(!g) bad=1} END{exit bad}' <<<"${STEP3}" \
-  || fail "passo 3 pode apagar/clonar uma instalação existente"
-echo "A6 install.sh em VM instalada recusa sempre (4), antes de qualquer alteração: OK"
+! grep -q 'rm -rf' <<<"${STEP3}" || fail "passo 3 ainda apaga algo antes de clonar"
+echo "A6 install.sh recusa (4) VM instalada ou destino ocupado, antes de qualquer alteração; nunca apaga o destino: OK"
 
 echo "FAB-0106 deploy/instalação seguros: OK"

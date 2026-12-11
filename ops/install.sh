@@ -156,13 +156,19 @@ fi
 # serviços ativos, sem backup nem rollback, e reescrevia nftables/Nginx. Agora recusa SEMPRE,
 # antes de qualquer alteração; código novo e reconfiguração vão pelo deploy transacional.
 existing_installation() {
-  [[ -f "$INSTALLED_MARKER" || -d "$BASE/.git" ]]
+  # Instalada = marcador, checkout git OU destino existente e não vazio (qualquer conteúdo, ou um
+  # arquivo/link no lugar do diretório): nunca se instala/clona por cima nem se apaga o destino.
+  [[ -f "$INSTALLED_MARKER" || -d "$BASE/.git" ]] && return 0
+  [[ -e "$BASE" || -L "$BASE" ]] || return 1
+  [[ -d "$BASE" && ! -L "$BASE" ]] || return 0
+  [[ -n "$(ls -A "$BASE" 2>/dev/null)" ]] || [[ ! -r "$BASE" ]]
 }
 
 refuse_existing_installation() {
   existing_installation || return 0
-  echo "ERRO: RC Geradores já instalado em $BASE (marcador $INSTALLED_MARKER ou checkout git)." >&2
-  echo "  Nada foi alterado: install.sh é só para VM limpa." >&2
+  echo "ERRO: RC Geradores já instalado ou destino ocupado: $BASE (marcador $INSTALLED_MARKER," >&2
+  echo "  checkout git, ou destino existente e não vazio)." >&2
+  echo "  Nada foi alterado: install.sh é só para VM limpa (destino ausente ou vazio)." >&2
   echo "  Atualizar código/configuração: sudo bash $BASE/ops/deploy_release.sh <ref> (transacional," >&2
   echo "  com backup e rollback). Procedimento: docs/technical/BRIDGE_RUNBOOK.md." >&2
   return 4
@@ -267,7 +273,7 @@ if existing_installation; then
   echo "ERRO: instalação existente em $BASE; nada será apagado nem clonado." >&2
   exit 4
 else
-  rm -rf "$BASE"
+  # Destino ausente ou vazio (garantido pela recusa): o clone nunca apaga nada.
   git clone --branch main --single-branch "$REPO" "$BASE"
 fi
 
