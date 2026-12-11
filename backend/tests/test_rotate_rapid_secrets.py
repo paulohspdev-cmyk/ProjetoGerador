@@ -636,13 +636,45 @@ class RotateRapidSecretsTest(unittest.TestCase):
             for label, p in paths.all_files():
                 self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
 
-            # 3) Evidência real pós-subida nos logs de Comm e Web -> CLI retorna rc=0 com authCheck confirmado
-            def write_auth_ok(svc: str) -> None:
-                if svc == "scadacomm6.service":
+            # 3) Mensagens genéricas de sessão/conexão (sem login específico no ScadaServer.log) DEVEM FALHAR
+            def write_generic_session_only(svc: str) -> None:
+                if svc == "scadaserver6.service":
+                    with srv_log.open("a", encoding="utf-8") as fh:
+                        fh.write("2026-12-11 Client 127.0.0.1 connected\n")
+                        fh.write("2026-12-11 Session with ID 999 created\n")
+                elif svc == "scadacomm6.service":
                     with comm_log.open("a", encoding="utf-8") as fh:
-                        fh.write("2026-12-11 ScadaComm connected to server and logged in\n")
+                        fh.write("2026-12-11 Connected to server\n")
                 elif svc == "scadaweb6.service":
                     with web_log.open("a", encoding="utf-8") as fh:
+                        fh.write("2026-12-11 Connection established\n")
+
+            ctrl_generic = FakeCtrl(initial, on_start=write_generic_session_only)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl_generic):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--log-root", str(log_root),
+                        "--rapid-reader", str(base / "nonexistent-reader"),
+                        "--auth-timeout", "0.2",
+                        "--apply",
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertIn("autenticação pós-subida não confirmada", buf_err.getvalue())
+            self.assertEqual(ctrl_generic.active, initial)
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+            # 4) Mensagens EXATAS de login do ScadaServer (ServerListener.cs) para Comm e Web -> rc=0
+            def write_auth_ok(svc: str) -> None:
+                if svc == "scadacomm6.service":
+                    with srv_log.open("a", encoding="utf-8") as fh:
+                        fh.write("2026-12-11 User ScadaComm is successfully authenticated\n")
+                elif svc == "scadaweb6.service":
+                    with srv_log.open("a", encoding="utf-8") as fh:
                         fh.write("2026-12-11 User ScadaWeb is successfully authenticated\n")
 
             ctrl_ok = FakeCtrl(initial, on_start=write_auth_ok)
@@ -722,6 +754,70 @@ class RotateRapidSecretsTest(unittest.TestCase):
                     _inject_write_failure=True,
                 )
             self.assertEqual(ctrl2.active, initial)  # todos religados!
+
+    def test_partial_stop_failure_restarts_already_stopped_services_and_exits_nonzero(self) -> None:
+        from unittest.mock import patch
+
+        class PartialStopFailCtrl:
+            def __init__(self, initially_active: set[str], fail_stop_on: str) -> None:
+                self.active = set(initially_active)
+                self.fail_stop_on = fail_stop_on
+                self.events: list[tuple[str, str]] = []
+
+            def is_active(self, service: str) -> bool:
+                return service in self.active
+
+            def stop(self, service: str) -> None:
+                self.events.append(("stop", service))
+                if service == self.fail_stop_on:
+                    raise RuntimeError(f"falha simulada ao parar {service}")
+                self.active.discard(service)
+
+            def start(self, service: str) -> None:
+                self.events.append(("start", service))
+                self.active.add(service)
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_pstop_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            before_sha = {label: hashlib.sha256(p.read_bytes()).hexdigest() for label, p in paths.all_files()}
+            initial = {"scadaserver6.service", "scadacomm6.service", "scadaweb6.service"}
+
+            # 1) --apply --restart-services: scadaweb6 para, scadacomm6 falha ao parar -> religa scadaweb6 e sai rc=1
+            ctrl_apply = PartialStopFailCtrl(initial, fail_stop_on="scadacomm6.service")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl_apply):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--apply",
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(ctrl_apply.active, initial)  # scadaweb6 religado!
+            self.assertIn(("start", "scadaweb6.service"), ctrl_apply.events)
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+            # 2) --rollback --restart-services: mesmo cenário de stop parcial -> religa scadaweb6 e sai rc=1
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            backup_dir = Path(res["backupDir"])
+            ctrl_rb = PartialStopFailCtrl(initial, fail_stop_on="scadacomm6.service")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl_rb):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--rollback", str(backup_dir),
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(ctrl_rb.active, initial)
+            self.assertIn(("start", "scadaweb6.service"), ctrl_rb.events)
 
 
 if __name__ == "__main__":

@@ -803,12 +803,24 @@ def inspect_rapid_config(paths: RapidPaths) -> dict[str, Any]:
 def _stop_services_in_order(
     controller: SystemdServiceController, services: list[str]
 ) -> list[str]:
+    """Para serviços na STOP_ORDER; se falhar no meio, religa os já parados antes de propagar erro."""
     stopped: list[str] = []
     wanted = set(services)
-    for svc in RAPID_SERVICES_STOP_ORDER:
-        if svc in wanted:
-            controller.stop(svc)
-            stopped.append(svc)
+    try:
+        for svc in RAPID_SERVICES_STOP_ORDER:
+            if svc in wanted:
+                controller.stop(svc)
+                stopped.append(svc)
+    except Exception:
+        # Religa apenas os serviços que já foram parados neste ciclo (na ordem START_ORDER)
+        stopped_set = set(stopped)
+        for svc in RAPID_SERVICES_START_ORDER:
+            if svc in stopped_set:
+                try:
+                    controller.start(svc)
+                except Exception:
+                    pass
+        raise
     return stopped
 
 
@@ -843,14 +855,22 @@ _AUTH_ERROR_MARKERS: tuple[str, ...] = (
     "wrong password",
 )
 
-_AUTH_OK_MARKERS: tuple[str, ...] = (
-    "logged in",
-    "successfully authenticated",
-    "user validation succeeded",
-    "connected to server",
-    "connection established",
-    "session created",
-)
+
+def _server_log_confirms_user_login(server_log_delta: str, username: str) -> bool:
+    """Confirma mensagem EXATA de login bem-sucedido do ScadaServer (ServerListener.cs) para ``username``.
+
+    Mensagens genéricas de TCP/sessão (ex.: 'Client connected', 'Session with ID ... created',
+    'Connected to server') NÃO são aceitas pois ocorrem antes da validação de credenciais.
+    """
+    uname = (username or "").strip().lower()
+    if not uname or not server_log_delta:
+        return False
+    expected_phrases = (
+        f"user {uname} is successfully authenticated",
+        f"checking username and password for user {uname} is successful",
+        f"пользователь {uname} успешно аутентифицирован",
+    )
+    return any(phrase in server_log_delta for phrase in expected_phrases)
 
 
 def _snapshot_log_offsets(log_files: dict[str, Path]) -> dict[str, int]:
@@ -958,26 +978,18 @@ def verify_rapid_post_start_auth(
                 if marker in text:
                     raise RuntimeError(f"erro de autenticação detectado em {name}: {marker}")
 
-        # 4. Evidência positiva de ScadaComm -> ScadaServer
+        # 4. Evidência ESPECÍFICA de login de ScadaComm no ScadaServer (ou leitura real via RcRapidReader)
         if not comm_ok:
-            comm_user_l = comm_username.strip().lower()
-            if (
-                any(m in comm_delta for m in _AUTH_OK_MARKERS)
-                or (comm_user_l and comm_user_l in srv_delta and any(m in srv_delta for m in _AUTH_OK_MARKERS))
-            ):
+            if _server_log_confirms_user_login(srv_delta, comm_username):
                 comm_ok = True
             elif reader_bin is not None and reader_bin.is_file():
                 if _verify_reader_auth(reader_bin, paths.comm_xml):
                     comm_ok = True
                     reader_verified = True
 
-        # 5. Evidência positiva de ScadaWeb -> ScadaServer
+        # 5. Evidência ESPECÍFICA de login de ScadaWeb no ScadaServer
         if not web_ok:
-            web_user_l = web_username.strip().lower()
-            if (
-                any(m in web_delta for m in _AUTH_OK_MARKERS)
-                or (web_user_l and web_user_l in srv_delta and any(m in srv_delta for m in _AUTH_OK_MARKERS))
-            ):
+            if _server_log_confirms_user_login(srv_delta, web_username):
                 web_ok = True
 
         if comm_ok and web_ok:
@@ -1129,6 +1141,7 @@ def rotate_rapid_secrets(
 
     controller = service_controller or SystemdServiceController()
     previously_active: list[str] = []
+    files_modified = False
     log_files = _resolve_rapid_log_files(paths, log_root)
     log_offsets: dict[str, int] = {}
     if restart_services:
@@ -1177,6 +1190,7 @@ def rotate_rapid_secrets(
             rev_updated = True
 
         # 6. Escrita atômica dos 4 XMLs (preservando modo/uid/gid)
+        files_modified = True
         _atomic_write_bytes(paths.server_xml, _serialize_xml(server_tree))
         _atomic_write_bytes(paths.comm_xml, _serialize_xml(comm_tree))
         _atomic_write_bytes(paths.web_xml, _serialize_xml(web_tree))
@@ -1259,10 +1273,24 @@ def rotate_rapid_secrets(
             "postCheck": post,
         }
     except Exception as exc:
-        # Rollback integral: para eventuais serviços subidos, restaura os 5 arquivos e religa os ativos
+        if not files_modified:
+            # Falha antes de tocar nos arquivos (ex.: stop parcial): garante todos os ativos religados
+            if restart_services and previously_active:
+                for svc in RAPID_SERVICES_START_ORDER:
+                    if svc in previously_active and not controller.is_active(svc):
+                        try:
+                            controller.start(svc)
+                        except Exception:
+                            pass
+            raise RuntimeError(
+                f"rotação abortada antes de alterar arquivos ({type(exc).__name__}: {exc}); "
+                "serviços originalmente ativos preservados"
+            ) from exc
+
+        # Rollback integral: para serviços ativos, restaura os 5 arquivos e religa os originalmente ativos
         if restart_services and previously_active:
             for svc in RAPID_SERVICES_STOP_ORDER:
-                if svc in previously_active:
+                if svc in previously_active and controller.is_active(svc):
                     try:
                         controller.stop(svc)
                     except Exception:
