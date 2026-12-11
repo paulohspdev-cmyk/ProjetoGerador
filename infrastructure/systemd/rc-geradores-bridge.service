@@ -2,6 +2,14 @@
 Description=RC Geradores Reverse TCP Bridge
 After=network-online.target
 Wants=network-online.target
+# RCG-07 FAB-0091 (b): a bridge sobe ANTES do Rapid Communicator. Ela e o servidor
+# das portas locais 250xx; o scadacomm6 e cliente TCP (ReconnectAfter=2 s) e so
+# depende de encontrar as portas abertas. Before= so ordena: sem Wants/Requires,
+# a bridge nunca liga nem derruba o Rapid. No desligamento a ordem se inverte
+# (Rapid para primeiro). Nao ha After= na outra ponta: sem dependencia circular.
+Before=scadacomm6.service
+# (c) Nunca desistir de vez: sem limite de partidas (o backoff fica no RestartSteps).
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -14,8 +22,29 @@ RuntimeDirectory=rc-geradores
 RuntimeDirectoryMode=0770
 RuntimeDirectoryPreserve=yes
 ExecStart=/opt/rc-geradores/backend/.venv/bin/python -m app.bridge_runtime_port_override
-Restart=on-failure
-RestartSec=3
+# (c) Reinicia em qualquer saida (inclusive codigo 0 inesperado e sinal), com
+# backoff progressivo de 2 s ate 60 s em 6 passos (systemd >= 254; a VM roda 255).
+# `systemctl stop` continua parando de verdade. Alerta: cada reinicio fica no
+# journal e em NRestarts (`systemctl show -p NRestarts rc-geradores-bridge`).
+Restart=always
+RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=60
+# Parada: a bridge tem RC_RAPID_BRIDGE_STOP_TIMEOUT=5 s por porta; 30 s evita
+# esperar os 90 s padrao antes do proximo inicio se o encerramento travar.
+TimeoutStopSec=30
+# (a) Descritores: por porta reverse = 1 listener publico + 1 listener local
+# 250xx + 1 socket do modem + 1..2 do Rapid (+1 transitorio na troca de peer),
+# ate ~5. Meta 500 modems: 500 x 5 = 2.500, mais as portas de admissao, SQLite,
+# journal e sockets de controle. Medido em producao (FAB-0086): 55 fds para 8
+# portas ativas + 24 de admissao, coerente com a conta. 16384 da ~6x de margem
+# sobre 500 modems e fica muito abaixo de fs.nr_open (1048576). O padrao do
+# systemd (soft 1024) estoura perto de 200-250 portas ativas.
+LimitNOFILE=16384
+# (d) Watchdog/readiness: ativar SO quando o codigo enviar sd_notify (E01):
+#   Type=notify
+#   NotifyAccess=main
+#   WatchdogSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
