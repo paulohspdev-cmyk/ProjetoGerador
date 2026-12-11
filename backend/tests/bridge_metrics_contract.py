@@ -262,3 +262,12 @@ _fab0109 = subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Prazos float da bridge validados (FAB-0109 M16): OK")
+
+# FAB-0114: sessão meio-morta de outro IP não bloqueia a reconexão do modem (processo separado).
+_fab0114 = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "bridge_stale_session_takeover.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    text=True, timeout=180, check=False,
+)
+assert _fab0114.returncode == 0, _fab0114.stdout
+print("Sessão meio-morta não bloqueia reconexão do modem (FAB-0114): OK")

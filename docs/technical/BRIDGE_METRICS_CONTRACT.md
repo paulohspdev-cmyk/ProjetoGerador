@@ -70,6 +70,7 @@ Limites no smoke:
 | `sessions.accepted` | Sessoes de modem aceitas |
 | `sessions.rejected.allowlist` / `.rateLimit` / `.activeProtected` / `.identity` / `.other` | Recusas por motivo (H04, H07) |
 | `sessions.replaced` | Substituicoes autorizadas da sessao ativa |
+| `sessions.staleTakeover.probed` / `.replacedDead` / `.keptAlive` / `.inconclusive` | FAB-0114: conexao nova de outro IP com sessao protegida. A antiga e sondada de forma passiva (sem frame extra ao gerador, janela `RC_BRIDGE_TAKEOVER_PROBE`, padrao 8 s): pedidos do Rapid sem resposta alem do prazo da requisicao = morta, substituida; RX = viva, recusa mantida; sem trafego = inconclusiva, recusa mantida |
 | `sessions.closedFin` / `.closedRst` / `.closedIdle` | Encerramentos por FIN, RST/erro e ociosidade/half-open (H09; FAB-0086 P3) |
 | `requests.total` | Pedidos do Rapid recebidos na porta |
 | `requests.ok` | Respostas validas entregues ao Rapid |
