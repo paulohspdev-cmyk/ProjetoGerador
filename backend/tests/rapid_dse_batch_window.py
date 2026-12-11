@@ -28,8 +28,10 @@ tmp = tempfile.TemporaryDirectory(prefix="rc-m6-", ignore_cleanup_errors=True)
 os.environ["RC_DATA_DIR"] = tmp.name
 os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "m6.db")
 os.environ["RC_PROJECT_ROOT"] = str(ROOT)
-if not hasattr(os, "geteuid"):
-    os.geteuid = lambda: 0  # Windows: o script exige root
+# O script exige root (os.geteuid() == 0). O teste injeta o euid (runner do CI não é root e o
+# Windows não tem geteuid); a exigência de produção não muda e o caso uid 1000 é conferido.
+FAKE_EUID = {"value": 0}
+os.geteuid = lambda: FAKE_EUID["value"]
 sys.path.insert(0, str(ROOT / "rapid/provisioning"))
 
 import service_guard  # noqa: E402
@@ -135,4 +137,20 @@ assert code == 1 and provisioned == [] and report["errors"], report
 assert "janela de mutação" in report["errors"][0]["error"], report["errors"]
 assert state == {S: True, C: True}, state
 print("Falha ao parar: nada provisionado, serviços restaurados, erro no relatório: OK")
+
+# 5) Sem root (uid 1000): recusa antes de tocar em serviço ou provisionar; dry-run continua.
+log.clear(); provisioned.clear()
+fail_stop["service"] = None
+state.update({S: True, C: True})
+FAKE_EUID["value"] = 1000
+try:
+    run()
+    raise AssertionError("lote aceito com uid 1000")
+except PermissionError as exc:
+    assert "exige root" in str(exc), exc
+assert actions() == [] and provisioned == [] and state == {S: True, C: True}, (actions(), provisioned)
+code, report = run("--dry-run")
+assert code == 0 and len(report["candidates"]) == 2 and actions() == [], report
+FAKE_EUID["value"] = 0
+print("uid 1000: recusado (exige root) sem parar serviço nem provisionar; dry-run segue: OK")
 print("RC Geradores lote DSE com janela de mutação única (FAB-0109 M6): OK")
