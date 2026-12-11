@@ -39,4 +39,18 @@ async def main() -> None:
 
 
 asyncio.run(main())
+
+# FAB-0097 R1: provisionar/reconciliar com parada mínima (processo e Rapid simulado isolados).
+import subprocess as _subprocess  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+_env = {k: v for k, v in os.environ.items() if not k.startswith("RC_")}
+_env["PYTHONPATH"] = str(_Path(__file__).resolve().parents[1])
+_r1 = _subprocess.run(
+    [sys.executable, str(_Path(__file__).resolve().parent / "rapid_provision_minimal_restart.py")],
+    cwd=_Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _r1.returncode == 0, _r1.stdout
+print("Provisionamento com parada mínima (FAB-0097 R1): OK")
 print("RC Geradores provision timeout smoke: OK")

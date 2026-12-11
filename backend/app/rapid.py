@@ -71,6 +71,36 @@ def _collector_error():
     return error
 
 
+# FAB-0097 R1: janela de mutação anunciada pelo provisionador (rapid/provisioning/rapid_apply.py)
+# enquanto reinicia o mínimo necessário. Dentro dela, Server/Comm reiniciando por plano não viram
+# falha do parque: o reader indisponível é substituído pelas amostras já coletadas (cada uma com o
+# próprio carimbo) e o coletor parado não vira erro. A frescura continua valendo: amostra mais
+# velha que RAPID_SAMPLE_MAX_AGE e sessão de device expirada seguem stale. Janela vencida, maior
+# que o teto ou ilegível é ignorada (regras normais).
+RAPID_MUTATION_FILE = Path(
+    os.environ.get("RC_RAPID_MUTATION_FILE", "/run/rc-geradores/rapid-mutation.json")
+)
+RAPID_MUTATION_MAX_SECONDS = 120
+
+
+def _mutation_window():
+    try:
+        payload = json.loads(RAPID_MUTATION_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        started = float(payload.get("startedAt"))
+        deadline = float(payload.get("deadline"))
+    except (TypeError, ValueError):
+        return None
+    now = time.time()
+    if not (started <= now + 5 and now <= deadline and 0 < deadline - started <= RAPID_MUTATION_MAX_SECONDS):
+        return None
+    return payload
+
+
 def _device_collection_at(generator):
     """Use the Communicator session time, never HTTP query time, in production."""
     if not production_mode():
@@ -1203,6 +1233,15 @@ def _overlay_generators_body(generators):
     collector_pending = collection_error == COLLECTOR_PENDING_ERROR
     if collector_pending:
         collection_error = ""  # sem verificação concluída ainda: pendente em todo gerador
+    mutation = _mutation_window()
+    mutation_note = ""
+    if mutation:
+        mutation_note = f"{mutation.get('operation') or 'mutation'}:{mutation.get('generatorId') or '?'}"
+        if read_error:
+            with _cache_lock:
+                channel_data = _cached_channels(sorted(set(all_channels)))
+            read_error = ""
+        collection_error = ""
     result = []
 
     for generator, binding in zip(generators, matched):
@@ -1586,6 +1625,9 @@ def _overlay_generators_body(generators):
                 )
             )
 
+    if mutation_note:  # FAB-0097 R1: identifica a janela de mutação em curso em cada linha
+        for row in result:
+            row["health"]["rapidMutation"] = mutation_note
     return result
 
 

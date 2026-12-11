@@ -50,12 +50,17 @@ from app.binding_store import (  # noqa: E402
 )
 from app.controller_library import pack_for_model  # noqa: E402
 from app.transport_store import get_transport_config, validate_for_transport  # noqa: E402
-from rapid_dat import append_row, read_table, update_row  # noqa: E402
-from service_guard import (  # noqa: E402
-    ensure_stopped_for_mutation,
-    restore_after_mutation,
-    stop_for_mutation,
+from rapid_apply import (  # noqa: E402
+    SCOPE_NONE,
+    apply_with_minimal_restart,
+    copy_if_changed,
+    mutation_window,
+    restart_services,
+    restore_file,
+    write_xml_if_changed,
 )
+from rapid_dat import append_row, read_table, update_row  # noqa: E402
+from service_guard import ensure_stopped_for_mutation  # noqa: E402
 
 
 LINE_OPTION_DEFAULTS = {
@@ -267,7 +272,8 @@ def _restore_backup(
         source = backup / name
         if source.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            # FAB-0097 R1: restauração atômica (o Rapid segue rodando durante a mutação).
+            restore_file(source, target)
     if not runtime_existed:
         RUNTIME_BINDINGS.unlink(missing_ok=True)
     if not template_existed:
@@ -653,17 +659,18 @@ def _channel_row(generator: dict, pack: dict, device_num: int, spec: dict, cnl: 
     }
 
 
-def _restore_services(service_state: dict[str, bool] | None, mutation_failed: bool) -> None:
-    if service_state is None:
+def _reload_after_rollback(applied: dict | None, generator_id: str) -> None:
+    """Se a configuração nova já tinha sido carregada (reinício feito) e um passo posterior
+    falhou, os arquivos voltaram do backup: recarrega o mesmo escopo com a anterior."""
+    if not applied or applied.get("scope") in {None, SCOPE_NONE}:
         return
     try:
-        restore_after_mutation(service_state)
-    except Exception as exc:
-        if not mutation_failed:
-            raise
+        with mutation_window(generator_id, "rollback", applied["scope"]):
+            restart_services(applied["scope"])
+    except Exception as exc:  # noqa: BLE001 - a falha original é a que importa
         print(
             json.dumps(
-                {"warning": "falha ao restaurar serviços após rollback", "error": str(exc)},
+                {"warning": "falha ao recarregar a configuração anterior após rollback", "error": str(exc)},
                 ensure_ascii=False,
             ),
             file=sys.stderr,
@@ -687,18 +694,27 @@ def _reconcile_existing(
     backup = _backup(
         [DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat", CFG, RUNTIME_BINDINGS, template_dst]
     )
-    service_state: dict[str, bool] | None = None
-    mutation_failed = False
     changes: list[str] = []
+    applied: dict | None = None
+    restore_targets = [
+        ("commline.dat", DAT / "commline.dat"),
+        ("device.dat", DAT / "device.dat"),
+        ("cnl.dat", DAT / "cnl.dat"),
+        ("ScadaCommConfig.xml", CFG),
+        (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
+        (template_dst.name, template_dst),
+    ]
+
+    def restore():
+        _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
 
     try:
-        if restart:
-            service_state = stop_for_mutation()
-        else:
+        # FAB-0097 R1: sem --no-restart, os serviços NÃO param para a escrita (arquivos
+        # atômicos); só o escopo que mudou reinicia, depois, dentro da janela anunciada.
+        if not restart:
             ensure_stopped_for_mutation()
 
-        if not template_dst.exists() or template_dst.read_bytes() != template_src.read_bytes():
-            shutil.copy2(template_src, template_dst)
+        if copy_if_changed(template_src, template_dst):
             changes.append(f"template:{template_src.name}")
 
         tree = ET.parse(CFG)
@@ -782,13 +798,23 @@ def _reconcile_existing(
                 for key, value in sorted(orphaned.items())
             )
 
-        ET.indent(tree, space="  ")
-        tree.write(CFG, encoding="utf-8", xml_declaration=True)
+        if write_xml_if_changed(tree, CFG):
+            changes.append("xml:ScadaCommConfig.xml")
         ET.parse(CFG)
         ET.parse(template_dst)
         read_table(str(DAT / "commline.dat"))
         read_table(str(DAT / "device.dat"))
         read_table(str(DAT / "cnl.dat"))
+
+        if restart:
+            applied = apply_with_minimal_restart(
+                generator_id=generator["id"],
+                operation="reconcile",
+                backup=backup,
+                dat_files=[DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat"],
+                comm_files=[CFG, template_dst],
+                restore=restore,
+            )
 
         binding.update(
             {
@@ -819,28 +845,13 @@ def _reconcile_existing(
             "reconcile",
             "generator",
             generator["id"],
-            f"line={line_num};device={device_num};changes={len(changes)};backup={backup}",
+            f"line={line_num};device={device_num};changes={len(changes)};"
+            f"restart={(applied or {}).get('scope', 'manual')};backup={backup}",
         )
     except Exception:
-        mutation_failed = True
-        _restore_backup(
-            backup,
-            [
-                ("commline.dat", DAT / "commline.dat"),
-                ("device.dat", DAT / "device.dat"),
-                ("cnl.dat", DAT / "cnl.dat"),
-                ("ScadaCommConfig.xml", CFG),
-                (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
-                (template_dst.name, template_dst),
-            ],
-            runtime_existed,
-            template_existed,
-            template_dst,
-        )
+        restore()
+        _reload_after_rollback(applied, generator["id"])
         raise
-    finally:
-        if restart:
-            _restore_services(service_state, mutation_failed)
 
     return {
         "ok": True,
@@ -849,6 +860,7 @@ def _reconcile_existing(
         "changes": changes,
         "binding": binding,
         "backup": str(backup),
+        "restart": applied or {"scope": "manual", "restarted": []},
     }
 
 
@@ -973,15 +985,25 @@ def provision(generator_id: str, restart: bool = True):
         [DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat", CFG, RUNTIME_BINDINGS, template_dst]
     )
 
-    service_state: dict[str, bool] | None = None
-    mutation_failed = False
     binding = None
+    applied: dict | None = None
+    restore_targets = [
+        ("commline.dat", DAT / "commline.dat"),
+        ("device.dat", DAT / "device.dat"),
+        ("cnl.dat", DAT / "cnl.dat"),
+        ("ScadaCommConfig.xml", CFG),
+        (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
+        (template_dst.name, template_dst),
+    ]
+
+    def restore():
+        _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
+
     try:
-        if restart:
-            service_state = stop_for_mutation()
-        else:
+        # FAB-0097 R1: escrita atômica com o Rapid rodando; reinício mínimo depois.
+        if not restart:
             ensure_stopped_for_mutation()
-        shutil.copy2(template_src, template_dst)
+        copy_if_changed(template_src, template_dst)
 
         tree = ET.parse(CFG)
         root = tree.getroot()
@@ -1035,13 +1057,22 @@ def provision(generator_id: str, restart: bool = True):
             channels[key] = {"cnl": cnl, "scale": float(spec.get("scale", 1.0))}
 
         _add_device_to_line(line, device_num, generator, template_src.name, config)
-        ET.indent(tree, space="  ")
-        tree.write(CFG, encoding="utf-8", xml_declaration=True)
+        write_xml_if_changed(tree, CFG)
         ET.parse(CFG)
         ET.parse(template_dst)
         read_table(str(DAT / "commline.dat"))
         read_table(str(DAT / "device.dat"))
         read_table(str(DAT / "cnl.dat"))
+
+        if restart:
+            applied = apply_with_minimal_restart(
+                generator_id=generator["id"],
+                operation="provision",
+                backup=backup,
+                dat_files=[DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat"],
+                comm_files=[CFG, template_dst],
+                restore=restore,
+            )
 
         binding = {
             "generator_id": generator["id"],
@@ -1071,28 +1102,13 @@ def provision(generator_id: str, restart: bool = True):
             "provision",
             "generator",
             generator["id"],
-            f"line={line_num};device={device_num};transport={generator['transport']}",
+            f"line={line_num};device={device_num};transport={generator['transport']};"
+            f"restart={(applied or {}).get('scope', 'manual')}",
         )
     except Exception:
-        mutation_failed = True
-        _restore_backup(
-            backup,
-            [
-                ("commline.dat", DAT / "commline.dat"),
-                ("device.dat", DAT / "device.dat"),
-                ("cnl.dat", DAT / "cnl.dat"),
-                ("ScadaCommConfig.xml", CFG),
-                (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
-                (template_dst.name, template_dst),
-            ],
-            runtime_existed,
-            template_existed,
-            template_dst,
-        )
+        restore()
+        _reload_after_rollback(applied, generator["id"])
         raise
-    finally:
-        if restart:
-            _restore_services(service_state, mutation_failed)
 
     return {
         "ok": True,
@@ -1101,6 +1117,7 @@ def provision(generator_id: str, restart: bool = True):
         "changes": ["initial-provision"],
         "binding": binding,
         "backup": str(backup),
+        "restart": applied or {"scope": "manual", "restarted": []},
     }
 
 
