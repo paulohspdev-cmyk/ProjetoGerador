@@ -65,4 +65,24 @@ with db.connect() as conn:
 cfg = transport_store.get_transport_config("gen-mbap")  # padrão 5500 < 8000
 assert cfg["timeoutMs"] == 5500 and cfg["rapidTimeoutBelowBridgeWorstCase"] is True, cfg
 print("Configuração publica bridgeWorstCaseMs e avisa quando o timeout efetivo não o cobre: OK")
+
+# FAB-0109 M16: ambiente inválido não derruba o import nem gera prazo infinito.
+import json as _json  # noqa: E402
+import subprocess as _subprocess  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_child = (
+    "import json; from app import transport_store as t; "
+    "print(json.dumps([t.BRIDGE_TIMEOUT_MS, t.bridge_worst_case_ms({'transport': 'reverse_tcp', "
+    "'listen_port': 15003, 'controller_model': 'InteliGen4 200'})]))"
+)
+for bad in ("inf", "nan", "abc", "1e400"):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RC_RAPID_BRIDGE_TIMEOUT")}
+    env.update({"RC_RAPID_BRIDGE_TIMEOUT": bad, "RC_RAPID_BRIDGE_TIMEOUT_15003": bad,
+                "RC_RAPID_RTU_QUIET_MS": bad, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+    proc = _subprocess.run([_sys.executable, "-c", _child], cwd=Path(__file__).resolve().parents[1], env=env,
+                           stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT, text=True, timeout=120)
+    assert proc.returncode == 0, (bad, proc.stdout[-1500:])
+    assert _json.loads(proc.stdout.strip().splitlines()[-1]) == [4000, 12600], (bad, proc.stdout)
+print("RC_RAPID_BRIDGE_TIMEOUT/_<porta>/RTU_QUIET inválidos (inf, nan, abc, 1e400): padrão, sem quebrar: OK")
 print("RC Geradores timeout do Rapid contra o pior caso da bridge (FAB-0109 M4): OK")

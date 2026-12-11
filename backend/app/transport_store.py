@@ -6,10 +6,24 @@ import time
 from . import db
 from .binding_store import BindingStoreError, load_runtime_bindings
 
-BRIDGE_TIMEOUT_MS = max(
-    500,
-    int(float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4")) * 1000),
-)
+
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    """Mesma leitura de bridge._env_float (FAB-0109 M16): inválido/não finito -> padrão."""
+    raw = str(os.environ.get(name, "") or "").strip()
+    try:
+        value = float(raw) if raw else float(default)
+    except ValueError:
+        value = float(default)
+    if not math.isfinite(value):
+        value = float(default)
+    return min(high, max(low, value))
+
+
+def _bridge_timeout_s() -> float:
+    return _env_float("RC_RAPID_BRIDGE_TIMEOUT", 4.0, 0.5, 30.0)
+
+
+BRIDGE_TIMEOUT_MS = max(500, int(_bridge_timeout_s() * 1000))
 DEFAULT_DEVICE_TIMEOUT_MS = max(
     BRIDGE_TIMEOUT_MS + 1000,
     int(os.environ.get("RC_MODBUS_DEVICE_TIMEOUT_MS", "5500")),
@@ -50,13 +64,18 @@ def bridge_worst_case_ms(generator: dict | None) -> int | None:
     generator = generator or {}
     if str(generator.get("transport") or "reverse_tcp") != "reverse_tcp":
         return None
-    timeout_s = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+    timeout_s = _bridge_timeout_s()
     queue_s = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, timeout_s)), 1, 60))
     if _remote_framing(generator) == "modbus_rtu":
         port = int(generator.get("listen_port") or 0)
         raw = str(os.environ.get(f"RC_RAPID_BRIDGE_TIMEOUT_{port}", "")).strip()
-        rtu_timeout = float(raw) if raw else timeout_s
-        quiet = min(2.0, max(0.05, float(os.environ.get("RC_RAPID_RTU_QUIET_MS", "300") or 300) / 1000.0))
+        try:
+            rtu_timeout = float(raw) if raw else timeout_s
+        except ValueError:
+            rtu_timeout = timeout_s
+        if not (math.isfinite(rtu_timeout) and 0.5 <= rtu_timeout <= 30.0):
+            rtu_timeout = timeout_s  # a bridge recusa abrir a porta com esse valor
+        quiet = _env_float("RC_RAPID_RTU_QUIET_MS", 300.0, 50.0, 2000.0) / 1000.0
         worst = queue_s + max(1.0, rtu_timeout + 2 * quiet) + rtu_timeout
     else:
         worst = queue_s + timeout_s
