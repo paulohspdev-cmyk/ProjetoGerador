@@ -1,0 +1,291 @@
+"""FAB-0097 R1: provisionar/reconciliar 1 gerador não para o Rapid do parque inteiro.
+
+Rapid simulado em diretório temporário (BaseDAT real no formato v4, ScadaCommConfig.xml e
+templates do repositório) e systemctl falso que registra cada ação. Prova:
+
+1. provisionamento novo: NENHUM "stop"; os arquivos são escritos atomicamente com o Rapid
+   rodando e só depois Server+Comm recebem try-restart, dentro da janela anunciada;
+2. reconciliação sem mudança: nenhum serviço é tocado;
+3. reconciliação que só muda o XML do Comm: só o Comm reinicia (o Server segue servindo);
+4. falha no reinício: arquivos voltam do backup byte a byte e a configuração anterior é
+   recarregada; bindings ficam como estavam;
+5. overlay: durante a janela, os OUTROS geradores seguem online pelas amostras já coletadas
+   (sem a janela, o mesmo cenário deixa o parque inteiro em falha); amostra mais velha que o
+   limite continua stale; janela vencida volta às regras normais.
+"""
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+tmp = tempfile.TemporaryDirectory(prefix="rc-provision-minimal-")
+root = Path(tmp.name)
+os.environ["RC_DATA_DIR"] = str(root / "data")
+os.environ["RC_DB_FILE"] = str(root / "data" / "prov.db")
+os.environ["RC_PROJECT_ROOT"] = str(REPO)
+os.environ["RC_RAPID_BINDINGS"] = str(root / "data" / "rapid-bindings.json")
+os.environ["RC_RAPID_MUTATION_FILE"] = str(root / "run" / "rapid-mutation.json")
+os.environ["RC_RAPID_SERVER_SETTLE_SECONDS"] = "0"
+os.environ.pop("RC_ENVIRONMENT", None)
+sys.path.insert(0, str(REPO / "rapid" / "provisioning"))
+
+# Portabilidade só para rodar fora do Linux (CI é Linux): sem efeito lá.
+if not hasattr(os, "geteuid"):
+    os.geteuid = lambda: 0
+if not hasattr(os, "fchown"):
+    os.fchown = lambda *_a: None
+if os.name == "nt":  # Windows não faz fsync de descritor aberto só para leitura
+    _fsync = os.fsync
+
+    def _tolerant_fsync(fd):
+        try:
+            _fsync(fd)
+        except OSError:
+            pass
+
+    os.fsync = _tolerant_fsync
+
+import provision_generator as pg  # noqa: E402
+import rapid_apply  # noqa: E402
+import rapid_dat  # noqa: E402
+from app import db, rapid  # noqa: E402
+
+# ---------------------------------------------------------------- BaseDAT v4 de teste
+INT, BOOL, STR = rapid_dat.TYPE_INTEGER, rapid_dat.TYPE_BOOLEAN, rapid_dat.TYPE_STRING
+
+
+def field_def(name, data_type, allow_null):
+    block = bytearray(60)
+    block[0] = len(name)
+    block[1:1 + len(name)] = name.encode("ascii")
+    block[51] = data_type
+    block[52] = 1 if allow_null else 0
+    block[58:60] = struct.pack("<H", rapid_dat.crc16(bytes(block[:58])))
+    return bytes(block)
+
+
+def empty_table(path, fields):
+    header = struct.pack("<HHHH", 1, 4, 0, len(fields)) + bytes(12)
+    path.write_bytes(header + b"".join(field_def(*f) for f in fields))
+
+
+SCADA = root / "scada"
+DAT = SCADA / "BaseDAT"
+DAT.mkdir(parents=True)
+(SCADA / "ScadaComm" / "Config").mkdir(parents=True)
+empty_table(DAT / "commline.dat", [("CommLineNum", INT, False), ("Name", STR, False), ("Descr", STR, True)])
+empty_table(DAT / "device.dat", [
+    ("DeviceNum", INT, False), ("Name", STR, False), ("Code", STR, True), ("DevTypeID", INT, True),
+    ("NumAddress", INT, True), ("StrAddress", STR, True), ("CommLineNum", INT, True), ("Descr", STR, True)])
+empty_table(DAT / "cnl.dat", [
+    ("CnlNum", INT, False), ("Active", BOOL, False), ("Name", STR, False), ("Code", STR, True),
+    ("DataTypeID", INT, True), ("DataLen", INT, True), ("CnlTypeID", INT, False), ("ObjNum", INT, True),
+    ("DeviceNum", INT, True), ("TagNum", INT, True), ("TagCode", STR, True), ("FormulaEnabled", BOOL, False),
+    ("InFormula", STR, True), ("OutFormula", STR, True), ("FormatID", INT, True), ("OutFormatID", INT, True),
+    ("QuantityID", INT, True), ("UnitID", INT, True), ("LimID", INT, True), ("ArchiveMask", INT, True),
+    ("EventMask", INT, True)])
+CFG = SCADA / "ScadaComm" / "Config" / "ScadaCommConfig.xml"
+CFG.write_text("<?xml version='1.0' encoding='utf-8'?>\n<ScadaCommConfig><Lines /></ScadaCommConfig>", encoding="utf-8")
+
+pg.SCADA, pg.DAT, pg.CFG = SCADA, DAT, CFG
+pg.STATE = root / "state"
+pg.RUNTIME_BINDINGS = Path(os.environ["RC_RAPID_BINDINGS"])
+pg._verify_controller_identity = lambda generator, pack: None  # sem rede no teste
+
+# ---------------------------------------------------------------- systemctl falso
+calls = []
+marker_seen = []
+FAIL = {"restart": 0}
+
+
+def fake_run(cmd, *args, **kwargs):
+    if cmd[:1] == ["systemctl"]:
+        calls.append(tuple(cmd[1:3]))
+        if cmd[1] == "try-restart":
+            marker_seen.append(json.loads(rapid_apply.MUTATION_FILE.read_text(encoding="utf-8")))
+            if FAIL["restart"] > 0:
+                FAIL["restart"] -= 1
+                raise subprocess.CalledProcessError(1, cmd, "", "Job failed (sintético)")
+        return subprocess.CompletedProcess(cmd, 0, "active\n", "")
+    raise AssertionError(f"comando inesperado: {cmd}")
+
+
+rapid_apply.subprocess.run = fake_run
+pg.ensure_stopped_for_mutation = lambda: (_ for _ in ()).throw(AssertionError("não deveria exigir parada"))
+
+db.init_db()
+
+
+def make_generator(tag, port):
+    return db.create_generator({
+        "tag": tag, "site": "Teste", "controller_type": "COMAP", "controller_model": "InteliGen 200",
+        "transport": "reverse_tcp", "listen_port": port, "modbus_unit": 1, "enabled": True,
+    })
+
+
+def snapshot_files():
+    return {p.name: p.read_bytes() for p in [DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat", CFG]}
+
+
+# 1. provisionamento novo
+gen_a = make_generator("GENA", 15001)
+gen_b = make_generator("GENB", 15002)
+replaced = []
+original_atomic = rapid_apply._atomic_replace
+
+
+def recording_atomic(path, data):
+    replaced.append(Path(path).name)
+    return original_atomic(path, data)
+
+
+rapid_apply._atomic_replace = recording_atomic
+result_a = pg.provision(gen_a["id"])
+assert result_a["restart"] == {"scope": "server+comm", "restarted": ["scadaserver6.service", "scadacomm6.service"]}, result_a["restart"]
+assert calls == [("try-restart", "scadaserver6.service"), ("try-restart", "scadacomm6.service")], calls
+assert not any(action == "stop" for action, _ in calls)
+assert "ScadaCommConfig.xml" in replaced, replaced  # XML do Comm gravado de forma atômica
+assert marker_seen and all(m["generatorId"] == gen_a["id"] and m["scope"] == "server+comm" for m in marker_seen)
+assert not rapid_apply.MUTATION_FILE.exists(), "janela não foi encerrada"
+assert not list(CFG.parent.glob(".*.tmp")), "temporário sobrou"
+ET.parse(CFG)
+result_b = pg.provision(gen_b["id"])
+assert result_b["restart"]["scope"] == "server+comm"
+print("Provisionamento: escrita atômica com o Rapid rodando, sem stop, try-restart só na janela: OK")
+
+# 2. reconciliação sem mudança: nada reinicia
+calls.clear()
+before = snapshot_files()
+result = pg.provision(gen_a["id"])
+assert result["existing"] is True and result["restart"] == {"scope": "none", "restarted": []}, result["restart"]
+assert calls == [], calls
+assert snapshot_files() == before, "reconciliação sem mudança reescreveu arquivo do Rapid"
+print("Reconciliação sem mudança: nenhum serviço tocado, nenhum arquivo do Rapid reescrito: OK")
+
+# 3. só o XML do Comm divergente: só o Comm reinicia
+tree = ET.parse(CFG)
+device = next(d for d in tree.getroot().iter("Device") if d.get("number") == str(result_a["binding"]["rapid_device_num"]))
+device.set("delay", "9999")
+tree.write(CFG, encoding="utf-8", xml_declaration=True)
+calls.clear()
+result = pg.provision(gen_a["id"])
+assert result["restart"] == {"scope": "comm", "restarted": ["scadacomm6.service"]}, result["restart"]
+assert calls == [("try-restart", "scadacomm6.service")], calls
+assert any(c.startswith("xml.device.delay") for c in result["changes"]), result["changes"]
+print("Só o XML do Comm mudou: só o Comm reinicia, Server intacto: OK")
+
+# 4. falha no reinício: rollback dos arquivos e recarga da configuração anterior
+tree = ET.parse(CFG)
+device = next(d for d in tree.getroot().iter("Device") if d.get("number") == str(result_a["binding"]["rapid_device_num"]))
+device.set("delay", "7777")
+tree.write(CFG, encoding="utf-8", xml_declaration=True)
+before = snapshot_files()
+bindings_before = pg.RUNTIME_BINDINGS.read_bytes()
+calls.clear()
+FAIL["restart"] = 1
+try:
+    pg.provision(gen_a["id"])
+except RuntimeError as exc:
+    assert "restaurados do backup" in str(exc), exc
+else:
+    raise AssertionError("falha de reinício não propagou")
+assert snapshot_files() == before, "arquivos não voltaram do backup"
+assert pg.RUNTIME_BINDINGS.read_bytes() == bindings_before
+assert calls == [("try-restart", "scadacomm6.service"), ("try-restart", "scadacomm6.service")], calls
+assert not rapid_apply.MUTATION_FILE.exists()
+print("Falha no reinício: arquivos restaurados do backup e configuração anterior recarregada: OK")
+
+# ---------------------------------------------------------------- 5. overlay com a janela
+os.environ["RC_ENVIRONMENT"] = "production"
+logs = root / "commlog"
+logs.mkdir()
+os.environ["RC_RAPID_COMM_LOG_DIR"] = str(logs)
+bindings = json.loads(pg.RUNTIME_BINDINGS.read_text(encoding="utf-8"))
+rapid.load_bindings = lambda: bindings
+generators = [db.get_generator(gen_a["id"]), db.get_generator(gen_b["id"])]
+gen_c = make_generator("GENC", 15003)
+generators.append(db.get_generator(gen_c["id"]))
+rapid._load_bridge_status = lambda: {"updatedAt": 9999999999, "ports": [
+    {"remotePort": port, "connected": True} for port in (15001, 15002, 15003)]}
+
+
+def write_device_logs():
+    stamp = time.strftime("%d/%m/%Y %H:%M:%S", time.localtime())
+    for b in bindings:
+        (logs / f"device{int(b['rapid_device_num']):03d}.txt").write_text(
+            f"Status : Normal\nSession time : {stamp}\n", encoding="utf-8")
+
+
+SYSTEMCTL = {"active": True}
+
+
+def overlay_run(cmd, *args, **kwargs):
+    if cmd[:2] == ["systemctl", "is-active"]:
+        ok = SYSTEMCTL["active"]
+        return subprocess.CompletedProcess(cmd, 0 if ok else 3, "active\n" if ok else "inactive\n", "")
+    raise AssertionError(cmd)
+
+
+rapid.subprocess.run = overlay_run
+READER = {"error": ""}
+
+
+def reader(nums):
+    with rapid._cache_lock:
+        if READER["error"]:
+            return {}, READER["error"]
+        at = time.time()
+        channels = {n: {"val": 1, "stat": 1, "defined": True, "at": at} for n in nums}
+        for n, item in channels.items():
+            rapid._channel_store[n] = dict(item)
+        return channels, ""
+
+
+rapid.read_channels = reader
+
+
+def statuses():
+    rapid._collector_cache.update(at=0.0, error="")
+    return {row["tag"]: (row["status"], row["telemetryStale"], row["lastError"], row["health"].get("rapidMutation"))
+            for row in rapid.overlay_generators(generators)}
+
+
+write_device_logs()
+normal = statuses()
+# GENC é o gerador "sendo provisionado" (sem binding ainda); GENA/GENB são o resto do parque.
+assert all(normal[t][0] == "online" and not normal[t][1] and normal[t][2] == "" for t in ("GENA", "GENB")), normal
+# Reinício planejado: Server fora (reader falha) e Comm parado (coletor inativo).
+READER["error"] = "Motor de telemetria: Connection refused (Server reiniciando)"
+SYSTEMCTL["active"] = False
+without_window = statuses()
+assert all(without_window[t][0] != "online" and without_window[t][1] for t in ("GENA", "GENB")), without_window  # o problema
+with rapid_apply.mutation_window(gen_c["id"], "provision", "server+comm"):
+    during = statuses()
+others = {tag: v for tag, v in during.items() if tag != "GENC"}
+assert all(v[0] == "online" and not v[1] and v[2] == "" for v in others.values()), during
+assert all(v[3] == f"provision:{gen_c['id']}" for v in during.values()), during
+print(f"Janela anunciada: outros geradores seguem online durante o reinício ({others}); sem a janela: "
+      f"{sorted({v[0] for v in without_window.values()})}: OK")
+
+# Amostra velha dentro da janela continua stale (nada velho aparece como atual).
+with rapid._cache_lock:
+    for n in list(rapid._channel_store):
+        rapid._channel_store[n]["at"] -= rapid.RAPID_SAMPLE_MAX_AGE + 5
+with rapid_apply.mutation_window(gen_c["id"], "provision", "server+comm"):
+    aged = statuses()
+assert all(aged[t][0] != "online" and aged[t][1] and "expirada" in aged[t][2] for t in ("GENA", "GENB")), aged
+# Janela vencida/abusiva: ignorada.
+rapid_apply.MUTATION_FILE.write_text(json.dumps({"startedAt": time.time() - 500, "deadline": time.time() + 500}), encoding="utf-8")
+assert rapid._mutation_window() is None
+rapid_apply.MUTATION_FILE.write_text(json.dumps({"startedAt": time.time() - 90, "deadline": time.time() - 1}), encoding="utf-8")
+assert rapid._mutation_window() is None
+rapid_apply.MUTATION_FILE.unlink()
+print("Dentro da janela amostra velha segue stale; janela vencida ou acima do teto é ignorada: OK")
+
+print("RC Geradores provisionamento com parada mínima (FAB-0097 R1): OK")
