@@ -1296,6 +1296,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
         self._rtu_dirty = False
         self._rtu_stale: dict[int, set[tuple[int, int]]] = {}
         self.rtu_discarded_frames = 0
+        self._rtu_discard_log = bridge.DiscardLog()  # FAB-0106 A3: log agregado
         self.rtu_stale_frames = 0
         self.rtu_drained_bytes = 0
         self.rtu_liveness_probes = 0
@@ -1375,7 +1376,7 @@ class HardenedRtuBridgePort(HardenedBridgePort):
 
     def _log_discarded_rtu(self, unit: int, function: int, byte_count, why: str) -> None:
         self.rtu_discarded_frames += 1
-        bridge.log(
+        self._rtu_discard_log.record(
             f"porta {self.remote_port}: descartando frame RTU ({why}) Unit {unit} FC{function:02X}"
             + (f" byte_count={byte_count}" if byte_count is not None else "")
         )

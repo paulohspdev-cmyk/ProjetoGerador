@@ -414,11 +414,18 @@ async def send_homologated_command(generator: dict, action: str) -> dict:
         payload["generator_id"] = str(generator.get("id") or "")
 
     if executor == "ignt_basebox_privileged":
-        ibcom_web.suspend_for_control(
-            str(generator.get("id") or ""), seconds=max(50, int(wait_seconds) + 5)
+        # FAB-0106 A1: suspend_for_control faz logout do IB-COM e espera o lock da sessão, que
+        # fica preso enquanto uma leitura de fundo percorre as páginas (até ~8 s cada). Síncrono
+        # aqui, congelava o event loop da API inteira. Roda numa thread; o prazo do pedido só é
+        # calculado depois, para a bridge não receber um pedido já vencido pela espera.
+        await asyncio.to_thread(
+            ibcom_web.suspend_for_control,
+            str(generator.get("id") or ""),
+            seconds=max(50, int(wait_seconds) + 5),
         )
         try:
             await asyncio.sleep(0.75)
+            payload["deadline"] = time.time() + COMMAND_REQUEST_TTL_SECONDS
             result = await _send_or_pending(payload, wait_seconds)
         finally:
             try:

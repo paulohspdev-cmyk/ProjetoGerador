@@ -157,3 +157,17 @@ command_timeout = subprocess.run(
 )
 assert command_timeout.returncode == 0, command_timeout.stdout
 print("Prazo de comando API x bridge (RCG-06 A04): OK")
+
+# FAB-0106 A1 (auditoria FAB-0105): comando BaseBox não congela o event loop da API.
+basebox_suspend = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "basebox_suspend_nonblocking.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert basebox_suspend.returncode == 0, basebox_suspend.stdout
+print("Comando BaseBox sem bloquear o loop (FAB-0106 A1): OK")

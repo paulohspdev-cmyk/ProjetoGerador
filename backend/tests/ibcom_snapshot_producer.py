@@ -326,4 +326,16 @@ for tag in IBCOM:
                 and rows[tag]["telemetryStale"] is False), (tag, rows[tag]["status"])
 print("Sem gravação nova da API: worker expira o IB-COM (nada velho como atual): OK")
 
+# FAB-0106 (Q01 rev 53): prazos da bomba finitos e limitados (processos separados).
+import subprocess as _subprocess  # noqa: E402
+import sys as _sys  # noqa: E402
+
+_limits = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "ibcom_pump_env_limits.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _limits.returncode == 0, _limits.stdout
+print("Prazos da bomba IB-COM finitos e limitados (FAB-0106 rev 53): OK")
+
 print("RC Geradores produtor de snapshot inclui IB-COM (FAB-0099): OK")

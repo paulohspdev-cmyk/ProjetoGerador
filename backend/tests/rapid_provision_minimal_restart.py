@@ -143,9 +143,9 @@ replaced = []
 original_atomic = rapid_apply._atomic_replace
 
 
-def recording_atomic(path, data):
+def recording_atomic(path, data, **kwargs):
     replaced.append(Path(path).name)
-    return original_atomic(path, data)
+    return original_atomic(path, data, **kwargs)
 
 
 rapid_apply._atomic_replace = recording_atomic
