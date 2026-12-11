@@ -141,6 +141,34 @@ class GeneratorReconfigureRequest(BaseModel):
     modbusUnit: int = Field(ge=1, le=247)
     enabled: bool | None = None
     confirmation: str = Field(min_length=1, max_length=160)
+    # FAB-0110 (Q01 rev 63): compare-and-swap. Quando presente, o worker só aplica se a
+    # identidade atual do gerador ainda for esta (transport, host, listen_port, modbus_unit).
+    expectedIdentity: dict | None = None
+
+
+def _identity_mismatch(generator: dict, expected: dict) -> str | None:
+    """Diferença entre a identidade atual e a esperada; None se iguais."""
+    current = {
+        "transport": str(generator.get("transport") or "reverse_tcp"),
+        "host": str(generator.get("host") or ""),
+        "listen_port": int(generator.get("listen_port") or 0),
+        "modbus_unit": int(generator.get("modbus_unit") or 1),
+    }
+    try:
+        wanted = {
+            "transport": str(expected["transport"]),
+            "host": str(expected.get("host") or ""),
+            "listen_port": int(expected["listen_port"]),
+            "modbus_unit": int(expected["modbus_unit"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return "identidade esperada malformada"
+    if current == wanted:
+        return None
+    return (
+        f"atual {current['transport']}:{current['listen_port']}/Unit {current['modbus_unit']}, "
+        f"esperada {wanted['transport']}:{wanted['listen_port']}/Unit {wanted['modbus_unit']}"
+    )
 
 
 class NetworkDiscoveryRequest(BaseModel):
@@ -370,6 +398,16 @@ async def _execute_generator_reconfigure(
     expected = f"RECONFIGURAR {generator['tag']}"
     if payload.confirmation.strip().upper() != expected.upper():
         raise HTTPException(status_code=422, detail=f"Confirmação deve ser {expected}")
+    if payload.expectedIdentity is not None:
+        # Conferido aqui, no worker, antes de qualquer retirada ou gravação: o worker é serial e
+        # a fila admite uma operação ativa por gerador, então nenhuma outra reconfiguração
+        # intercala entre esta checagem e a aplicação.
+        mismatch = _identity_mismatch(generator, payload.expectedIdentity)
+        if mismatch:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Identidade do gerador mudou desde o pedido ({mismatch}); nada foi feito",
+            )
 
     transport = payload.transport.strip()
     supported = {"reverse_tcp", "modbus_tcp_direct", "rtu_over_tcp", "modbus_rtu_serial"}

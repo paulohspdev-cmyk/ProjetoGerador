@@ -260,6 +260,9 @@ def remap(args, requester: str, out) -> int:
         "operationId": operation_id, "transport": target["transport"], "ip": target["host"],
         "listenPort": target["listen_port"], "modbusUnit": target["modbus_unit"], "enabled": None,
         "confirmation": f"RECONFIGURAR {generator['tag']}",
+        # Q01 rev 63: compare-and-swap no worker (remap: estado validado; revert: estado
+        # deixado pela auditoria). Mudou no meio do caminho = operação recusada, nada feito.
+        "expectedIdentity": current,
     }
     audit_id = db.add_audit(
         actor, "cli_remap", "generator", generator["id"],

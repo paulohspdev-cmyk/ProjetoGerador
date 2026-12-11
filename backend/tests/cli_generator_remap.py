@@ -193,6 +193,49 @@ code, _out, err = run("generator", "remap", "--revert", "1")
 assert code == cli.EXIT_REVERT, (code, err)
 print("--revert: volta a 15014/1 pelo mesmo caminho; reverter de novo / auditoria errada: recusado: OK")
 
+# 5b) Q01 rev 63: remapeamento concorrente entre a checagem da CLI e a execução no worker.
+code, out, err = run("generator", "remap", "--id", "G-114", "--port", "15032", "--unit", "11",
+                     "--confirm", "--reason", "teste concorrente", "--poll", "0.05")
+assert code == 0 and where() == (15032, 11), (code, out, err)
+race_audit = json.loads(out)["auditId"]
+real_enqueue = platform_store.enqueue_lifecycle_operation
+
+
+def enqueue_after_concurrent_remap(*args, **kwargs):
+    # Outro operador remapeia G-114 depois de a CLI conferir a auditoria e antes do worker.
+    db.update_generator(g114["id"], {"listen_port": 15050, "modbus_unit": 12}, actor="outro",
+                        allow_industrial_identity=True)
+    return real_enqueue(*args, **kwargs)
+
+
+platform_store.enqueue_lifecycle_operation = enqueue_after_concurrent_remap
+calls.clear()
+try:
+    code, out, err = run("generator", "remap", "--revert", str(race_audit), "--confirm",
+                         "--reason", "revert em corrida", "--poll", "0.05")
+finally:
+    platform_store.enqueue_lifecycle_operation = real_enqueue
+operation = json.loads(out)["operation"]
+assert code == cli.EXIT_FAILED and operation["status"] == "failed", (code, out, err)
+assert "mudou" in operation["error"] and "nada foi feito" in operation["error"], operation
+assert where() == (15050, 12) and calls == [], (where(), calls)  # nada sobrescrito, nada retirado
+print("Revert com remapeamento concorrente: worker confere a identidade (CAS) e recusa; o "
+      "remapeamento do outro operador fica intacto: OK")
+
+# O worker confere mesmo sem a CLI: operação na fila com identidade esperada vencida.
+platform_store.enqueue_lifecycle_operation(
+    "cas-direto-0001", g114["id"], "reconfigure",
+    {"operationId": "cas-direto-0001", "transport": "reverse_tcp", "ip": "", "listenPort": 15014,
+     "modbusUnit": 1, "enabled": None, "confirmation": "RECONFIGURAR G-114",
+     "expectedIdentity": {"transport": "reverse_tcp", "host": "", "listen_port": 15032, "modbus_unit": 11}},
+    "teste", "administrador",
+)
+direct = cli._wait("cas-direto-0001", 10, 0.05)
+assert direct["status"] == "failed" and "mudou" in direct["error"] and where() == (15050, 12), direct
+db.update_generator(g114["id"], {"listen_port": 15014, "modbus_unit": 1}, actor="teste",
+                    allow_industrial_identity=True)
+print("Worker recusa operação com identidade esperada vencida (sem a CLI no meio): OK")
+
 # 6) Provisionamento falha no alvo: rollback da API, operação failed.
 calls.clear()
 fail_provision_at["port"] = 15033
