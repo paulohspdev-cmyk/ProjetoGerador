@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import threading
@@ -693,15 +694,71 @@ def pack_for_model(model: str) -> dict | None:
     return index.get(wanted)
 
 
+# FAB-0097 R2: catalog_for_model reconstruía o catálogo inteiro (arquivo + packs) a cada
+# chamada; o overlay chamava 1x por gerador (~6 ms cada: 6 s com 1000 geradores). O índice
+# nome/alias -> linha é montado uma vez por (lista de packs em cache, assinatura do arquivo
+# do catálogo). Mudança de manifesto ou do catálogo em disco invalida o índice.
+_CATALOG_INDEX_LOCK = threading.Lock()
+_CATALOG_INDEX_KEY: tuple | None = None
+_CATALOG_INDEX: dict[str, dict] = {}
+catalog_index_stats = {"rebuilds": 0}
+
+
+def _catalog_file_signature() -> tuple[int, int] | None:
+    try:
+        stat = CATALOG_FILE.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _catalog_index() -> dict[str, dict]:
+    global _CATALOG_INDEX_KEY, _CATALOG_INDEX
+    packs = list_controller_packs()
+    file_signature = _catalog_file_signature()
+    with _CATALOG_INDEX_LOCK:
+        key = _CATALOG_INDEX_KEY
+        if key is not None and key[0] is packs and key[1] == file_signature:
+            return _CATALOG_INDEX
+        index: dict[str, dict] = {}
+        # Mesma ordem e mesma regra de antes: a 1ª linha (ordem do catálogo) cujo modelo ou
+        # alias coincide vence.
+        for row in controller_catalog_with_state(packs):
+            for name in (row.get("model"), *(row.get("aliases") or [])):
+                normalized = _norm(name)
+                if normalized and normalized not in index:
+                    index[normalized] = row
+        # A chave guarda a própria lista de packs: o objeto não é reciclado enquanto em cache.
+        _CATALOG_INDEX_KEY = (packs, file_signature)
+        _CATALOG_INDEX = index
+        catalog_index_stats["rebuilds"] += 1
+        return index
+
+
+def invalidate_catalog_index() -> None:
+    global _CATALOG_INDEX_KEY
+    with _CATALOG_INDEX_LOCK:
+        _CATALOG_INDEX_KEY = None
+
+
 def catalog_for_model(model: str) -> dict | None:
     wanted = _norm(model)
     if not wanted:
         return None
-    for row in controller_catalog_with_state():
-        names = [row.get("model"), *(row.get("aliases") or [])]
-        if any(_norm(name) == wanted for name in names):
-            return row
-    return None
+    row = _catalog_index().get(wanted)
+    # Cópia: o chamador pode alterar o dicionário sem contaminar o índice compartilhado.
+    return copy.deepcopy(row) if row is not None else None
+
+
+def catalog_power_topology_hint(model: str):
+    """Valor bruto de powerTopology do catálogo para o modelo, sem copiar a linha."""
+    wanted = _norm(model)
+    if not wanted:
+        return None
+    row = _catalog_index().get(wanted)
+    if row is None:
+        return None
+    return row.get("powerTopology", row.get("power_topology"))
 
 
 def channel_catalog(bindings: list[dict]) -> list[dict]:

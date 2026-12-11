@@ -25,4 +25,20 @@ assert topology_from_configured_metrics(
     mains_bus_ambiguous=True,
 ) is None
 
+# FAB-0097 R2: topologia/catálogo em cache (processo e banco isolados).
+import os as _os
+import subprocess as _subprocess
+import sys as _sys
+from pathlib import Path as _Path
+
+_env = {k: v for k, v in _os.environ.items() if not k.startswith("RC_")}
+_env["PYTHONPATH"] = str(_Path(__file__).resolve().parents[1])
+_cache = _subprocess.run(
+    [_sys.executable, str(_Path(__file__).resolve().parent / "overlay_topology_cache.py")],
+    cwd=_Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cache.returncode == 0, _cache.stdout
+print("Topologia/catálogo em cache (FAB-0097 R2): OK")
+
 print("power topology: ok")
