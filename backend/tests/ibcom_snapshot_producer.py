@@ -4,8 +4,11 @@ Cenário de produção (drop-in 70-ibcom-snapshot.conf):
 - API: roda o coletor IB-COM (main.py -> ibcom_web.start_background), não é o produtor;
 - worker: produtor, com RC_IBCOM_WEB_MODE=snapshot; não coleta IB-COM, só lê o snapshot gravado.
 Regressão: com a API só em memória, ninguém gravava o snapshot IB-COM e o worker via G-127/G-204
-STALE. Prova:
-1. API: leitura IB-COM direta é persistida; Rapid continua só em memória na API;
+STALE. Alarme/evento/histórico precisam disso sem ninguém com o painel aberto. Prova:
+0. SEM NENHUMA REQUISIÇÃO: a bomba da API grava G-127/G-204 continuamente (intervalo próprio,
+   abaixo da validade de 20 s; o geral é 30 s), sem reader .NET, e o worker os vê online e não
+   stale; num processo em modo snapshot a bomba não faz nada;
+1. API (GET): leitura IB-COM direta é persistida; Rapid continua só em memória na API;
 2. worker (modo snapshot, processo novo = memória vazia): IB-COM online e não stale a partir do
    que a API gravou, sem nunca chamar o coletor IB-COM;
 3. o eco do worker no modo snapshot não é regravado (não sobrescreve a linha da API com dado
@@ -22,7 +25,9 @@ tmp = tempfile.TemporaryDirectory(prefix="rc-ibcom-producer-")
 os.environ["RC_DATA_DIR"] = tmp.name
 os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "ibcom.db")
 os.environ["RC_RAPID_BINDINGS"] = str(Path(tmp.name) / "rapid-bindings.json")
-os.environ["RC_TELEMETRY_SNAPSHOT_MIN_SECONDS"] = "1"
+os.environ.pop("RC_TELEMETRY_SNAPSHOT_MIN_SECONDS", None)  # geral = 30 s (produção)
+os.environ["RC_IBCOM_SNAPSHOT_PUMP_SECONDS"] = "2"
+os.environ["RC_IBCOM_SNAPSHOT_MIN_SECONDS"] = "1"
 os.environ.pop("RC_ENVIRONMENT", None)
 os.environ.pop("RC_IBCOM_WEB_MODE", None)
 
@@ -90,7 +95,36 @@ def by_tag(rows):
     return {r["tag"]: r for r in rows}
 
 
-# 1. API: coletor IB-COM aqui, não é o produtor.
+def worker_view():
+    """Worker: processo novo (memória vazia), produtor, drop-in RC_IBCOM_WEB_MODE=snapshot."""
+    saved = {k: os.environ.get(k) for k in ("RC_TELEMETRY_SNAPSHOT_PRODUCER", "RC_IBCOM_WEB_MODE")}
+    saved_collector = ibcom_web.telemetry
+    os.environ["RC_TELEMETRY_SNAPSHOT_PRODUCER"] = "1"
+    os.environ["RC_IBCOM_WEB_MODE"] = "snapshot"
+    ibcom_web.telemetry = lambda g: (None, "") if not ibcom_web.supports(g) else worker_collector(g)
+    with rapid._snapshot_cv:
+        latest = dict(rapid._snapshot_latest)
+        rapid._snapshot_latest.clear()
+    rapid._snapshot_db.update(at=None, items={}, ok=False)
+    try:
+        return by_tag(rapid.overlay_generators(generators))
+    finally:
+        with rapid._snapshot_cv:
+            rapid._snapshot_latest.clear()
+            rapid._snapshot_latest.update(latest)
+        ibcom_web.telemetry = saved_collector
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def worker_collector(g):
+    raise AssertionError("o worker não coleta IB-COM (o coletor vive na API)")
+
+
+# API: coletor IB-COM aqui, não é o produtor.
 os.environ["RC_TELEMETRY_SNAPSHOT_PRODUCER"] = "0"
 collector_calls = {"n": 0}
 
@@ -103,6 +137,69 @@ def api_collector(g):
 
 
 ibcom_web.telemetry = api_collector
+read_calls = {"n": 0}
+_reader = rapid.read_channels
+
+
+def counting_reader(nums):
+    read_calls["n"] += 1
+    return _reader(nums)
+
+
+rapid.read_channels = counting_reader
+overlay_calls = {"n": 0}
+_overlay = rapid.overlay_generators
+
+
+def counting_overlay(gens):
+    overlay_calls["n"] += 1
+    return _overlay(gens)
+
+
+rapid.overlay_generators = counting_overlay
+
+# 0. Sem nenhuma requisição: só a bomba da API.
+rapid.start_ibcom_snapshot_pump(db.list_generators)
+rapid.start_ibcom_snapshot_pump(db.list_generators)  # idempotente
+stamps: set[int] = set()
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    stored = db.list_telemetry_snapshots()
+    if all(ids[t] in stored for t in IBCOM):
+        stamps.add(stored[ids["G-127"]]["metric_at"]["rpm"])
+        if len(stamps) >= 2:
+            break
+    time.sleep(0.2)
+stored = db.list_telemetry_snapshots()
+assert all(ids[t] in stored for t in IBCOM), ("bomba não gravou o IB-COM sem requisição", sorted(stored))
+assert len(stamps) >= 2, ("IB-COM não regravado continuamente (intervalo geral de 30 s?)", stamps)
+assert ids["G-RAPID"] not in stored, "bomba grava só IB-COM"
+assert overlay_calls["n"] == 0 and read_calls["n"] == 0, (overlay_calls, read_calls)
+stats = rapid.ibcom_snapshot_pump_stats()
+assert stats["running"] and stats["ticks"] >= 2 and stats["errors"] == 0, stats
+rows = worker_view()
+for tag in IBCOM:
+    row = rows[tag]
+    assert row["telemetrySource"] == "ibcom_web" and row["status"] == "online", (tag, row["status"], row["lastError"])
+    assert row["telemetryStale"] is False and row["rpm"] == 1500, (tag, row["telemetryStale"])
+rapid.stop_ibcom_snapshot_pump()
+assert not rapid.ibcom_snapshot_pump_stats()["running"]
+os.environ["RC_IBCOM_WEB_MODE"] = "snapshot"
+assert rapid.ibcom_snapshot_pump_tick(db.list_generators) == 0  # processo leitor: não faz nada
+os.environ.pop("RC_IBCOM_WEB_MODE")
+print(f"Sem requisição: bomba da API grava G-127/G-204 ({len(stamps)} carimbos em sequência, sem reader "
+      ".NET, sem GET) e o worker os vê online e não stale: OK")
+
+# 1. API via GET (mesmo caminho): banco limpo.
+rapid.overlay_generators = _overlay
+rapid.read_channels = _reader
+flush()
+with db.connect() as conn:
+    conn.execute("DELETE FROM generator_telemetry_snapshots")
+with rapid._snapshot_cv:
+    rapid._snapshot_latest.clear()
+    rapid._snapshot_last_write.clear()
+writes.clear()
 rows = by_tag(rapid.overlay_generators(generators))
 assert all(rows[t]["telemetrySource"] == "ibcom_web" and rows[t]["status"] == "online" for t in IBCOM), rows
 flush()
