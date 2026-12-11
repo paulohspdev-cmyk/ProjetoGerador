@@ -214,6 +214,26 @@ if (( NODE_MAJOR < 22 )) && ! valid_sha256 "$NODESOURCE_SETUP_SHA256"; then
   echo "ERRO: o Node 22 será instalado pela NodeSource; informe --nodesource-sha256. Nada foi alterado." >&2
   exit 5
 fi
+# Q01 rev 73: o caso .NET também é decidido antes do 1º apt mutável. Sem .NET 8 e sem candidato
+# dotnet-sdk-8.0 nas listas do apt (leitura, sem apt-get update), o .deb da Microsoft será
+# baixado: o hash é exigido já aqui, não depois de instalar pacotes.
+DOTNET8_SDK=0
+DOTNET8_RUNTIME=0
+if command -v dotnet >/dev/null 2>&1; then
+  dotnet --list-sdks 2>/dev/null | grep -q '^8\.' && DOTNET8_SDK=1 || true
+  dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.NETCore.App 8\.' && DOTNET8_RUNTIME=1 || true
+fi
+dotnet_apt_candidate() {
+  local candidate
+  candidate="$(apt-cache policy dotnet-sdk-8.0 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+  [[ -n "$candidate" && "$candidate" != "(none)" ]]
+}
+if (( DOTNET8_SDK == 0 || DOTNET8_RUNTIME == 0 )) && ! dotnet_apt_candidate && ! valid_sha256 "$MS_PROD_DEB_SHA256"; then
+  echo "ERRO: .NET 8 ausente e o apt não oferece dotnet-sdk-8.0; o pacote da Microsoft será baixado:" >&2
+  echo "  informe --ms-deb-sha256 (ou rode apt-get update e tente de novo). Nada foi alterado." >&2
+  exit 5
+fi
+# FIM da pré-checagem M14 (nada foi alterado até aqui).
 
 export DEBIAN_FRONTEND=noninteractive
 VM_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -242,14 +262,13 @@ if (( NODE_MAJOR < 22 )); then
   apt-get install -y nodejs
 fi
 
-DOTNET8_SDK=0
-DOTNET8_RUNTIME=0
-if command -v dotnet >/dev/null 2>&1; then
-  dotnet --list-sdks 2>/dev/null | grep -q '^8\.' && DOTNET8_SDK=1 || true
-  dotnet --list-runtimes 2>/dev/null | grep -q '^Microsoft.NETCore.App 8\.' && DOTNET8_RUNTIME=1 || true
-fi
 if (( DOTNET8_SDK == 0 || DOTNET8_RUNTIME == 0 )); then
   if ! apt-get install -y dotnet-sdk-8.0; then
+    valid_sha256 "$MS_PROD_DEB_SHA256" || {
+      echo "ERRO: apt-get install dotnet-sdk-8.0 falhou e o fallback (.deb da Microsoft) exige --ms-deb-sha256." >&2
+      echo "  Os pacotes do passo [1/15] já foram instalados (idempotentes); rode de novo com o hash." >&2
+      exit 5
+    }
     . /etc/os-release
     curl -fsSL "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb" \
       -o /tmp/packages-microsoft-prod.deb
