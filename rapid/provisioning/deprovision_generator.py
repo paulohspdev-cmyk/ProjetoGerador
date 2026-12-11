@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -82,6 +83,32 @@ def _all_bound_channels(binding: dict) -> dict[str, dict]:
     return values
 
 
+class TerminatedBySignal(RuntimeError):
+    """FAB-0109 M7: SIGTERM/SIGHUP/SIGINT viram exceção para o rollback e o finally rodarem."""
+
+
+def _raise_on_signal(signum, _frame):
+    # A limpeza (rollback + religar o Rapid) não pode ser interrompida por um 2º sinal.
+    for sig in _HANDLED_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise TerminatedBySignal(f"retirada interrompida pelo sinal {signum}")
+
+
+_HANDLED_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)
+)
+
+
+def install_signal_handlers() -> None:
+    """O provision_service manda SIGTERM ao grupo no prazo (90 s) e SIGKILL 5 s depois.
+
+    Com o tratamento padrão o processo morria sem except/finally: BaseDAT meio alterado e
+    scadaserver6/scadacomm6 parados até intervenção.
+    """
+    for sig in _HANDLED_SIGNALS:
+        signal.signal(sig, _raise_on_signal)
+
+
 def _clear_generator_rapid_device(generator_id: str) -> None:
     now = int(time.time())
     with db.connect() as conn:
@@ -128,6 +155,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     backup = _backup([*required, RUNTIME_BINDINGS, RETIRED_BINDINGS])
     service_state: dict[str, bool] | None = None
     mutation_failed = False
+    terminated = False
     changes: list[str] = []
 
     try:
@@ -205,8 +233,9 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
             generator["id"],
             f"line={line_num};device={device_num};channels_preserved=true;backup={backup}",
         )
-    except Exception:
+    except Exception as exc:
         mutation_failed = True
+        terminated = isinstance(exc, TerminatedBySignal)
         _restore_backup(
             backup,
             [
@@ -227,7 +256,15 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     finally:
         if restart and service_state is not None:
             try:
-                restore_after_mutation(service_state)
+                try:
+                    restore_after_mutation(service_state, no_block=terminated)
+                except TerminatedBySignal:
+                    # Sinal durante a restauração normal: só enfileira, sem esperar.
+                    terminated = mutation_failed = True
+                    restore_after_mutation(service_state, no_block=True)
+                    raise
+            except TerminatedBySignal:
+                raise
             except Exception as restore_exc:
                 if not mutation_failed:
                     raise
@@ -255,6 +292,7 @@ def main() -> None:
     parser.add_argument("generator_id")
     parser.add_argument("--no-restart", action="store_true")
     args = parser.parse_args()
+    install_signal_handlers()
     print(json.dumps(deprovision(args.generator_id, restart=not args.no_restart), ensure_ascii=False, indent=2))
 
 

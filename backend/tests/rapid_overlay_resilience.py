@@ -283,3 +283,12 @@ assert _mode.returncode == 0, _mode.stdout
 print("Janela de mutação legível pela API/worker (FAB-0106 A7): OK")
 
 print("RC Geradores overlay Rapid resiliente: OK")
+
+# FAB-0109 M7: retirada do Rapid resistente a SIGTERM (processo separado).
+_fab0109m7 = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "rapid_deprovision_sigterm.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _fab0109m7.returncode == 0, _fab0109m7.stdout
+print("Retirada do Rapid resistente a SIGTERM (FAB-0109 M7): OK")
