@@ -259,19 +259,20 @@ Por segurança, START/STOP ficam desabilitados na primeira instalação. Depois 
 
 ```bash
 cd /opt/rc-geradores
-sudo bash ops/install.sh --reapply --enable-control
+sudo bash ops/install.sh --enable-control
 ```
 
-Numa VM já instalada o instalador exige `--reapply`. A reaplicação para os serviços RC
-(parada confirmada; se algum não parar, aborta sem alterar nada), faz backup completo em
-`/var/lib/rc-geradores/reapply-backups/reapply-*` (código, banco, env, venv/leitor/frontend,
-units, rede, web e configuração do Rapid) e, se qualquer passo falhar ou a sessão cair,
-restaura tudo e religa os serviços; se algum passo do rollback falhar, ele lista o que falhou e
-sai com código 70 (intervenção manual), sem anunciar sucesso. Sobras `*.before-reapply` de uma
-execução anterior fazem a reaplicação recusar (código 6). O `deploy_release.sh` segue a mesma regra:
-rollback incompleto sai com 70 e lista o que falhou. Ela **não** atualiza o código: código novo entra só por
-`ops/deploy_release.sh`, que é transacional. Marcador de instalação sem checkout git é
-recusado e exige intervenção manual.
+Esse comando vale só numa **VM limpa**. Numa VM já instalada (marcador
+`/var/lib/rc-geradores/deployed-commit` ou checkout git em `/opt/rc-geradores`) o `install.sh`
+recusa com código 4 sem alterar nada. Para habilitar o controle depois da instalação:
+
+1. Defina `RC_ENABLE_IG200_CONTROL=1` em `/etc/rc-geradores.env`.
+2. Aplique com `sudo bash /opt/rc-geradores/ops/deploy_release.sh <SHA-implantado>`. O deploy é
+   transacional, com backup e rollback, e os serviços leem o env pelo `EnvironmentFile`.
+
+O procedimento operacional está em `docs/technical/BRIDGE_RUNBOOK.md`. Se algum serviço não parar,
+o deploy e o rollback abortam sem alterar runtime, código ou banco, religam o que pararam e saem
+com erro. Um rollback incompleto sai com código 70 e lista o que falhou.
 
 Isso habilita o executor privilegiado atualmente homologado para o **InteliGen 200**. A autorização não é inferida pela tela nem pelo modelo: cada ação exige simultaneamente `capabilities.<ação>=true`, contrato `commands.<ação>` no Controller Pack v4, pack `field_validated`, binding coerente, equipamento alcançável, RBAC e confirmação explícita. A infraestrutura reconhece START, STOP, AUTO, MANUAL, TEST, MCB OPEN/CLOSE, GCB OPEN/CLOSE e paralelismo, mas qualquer ação sem contrato físico homologado permanece fail-closed.
 

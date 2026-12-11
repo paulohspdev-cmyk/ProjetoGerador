@@ -396,6 +396,28 @@ restore_aside() {  # restore_aside <VAR> <atual> <antigo> -> 0 só se o original
   fi
 }
 
+# FAB-0106 (decisão M01 após Q01 rev 59): se QUALQUER serviço que precisa parar não parar, o
+# deploy/rollback ABORTA sem alterar runtime, código nem banco, religa o que parou e sai != 0.
+abort_services_not_stopped() {  # abort_services_not_stopped <exit> <units não paradas...>
+  local rc="$1"; shift
+  trap - ERR
+  trap '' INT TERM HUP
+  set +e
+  echo "ERRO: não pararam: $*. ABORTADO sem alterar runtime, código nem banco." >&2
+  if ! systemctl start "${SERVICES[@]}" 2>/dev/null; then
+    echo "ERRO: falha ao religar os serviços RC; intervenção manual necessária." >&2
+  fi
+  exit "${rc}"
+}
+
+quiesce_swap_services() {  # para os serviços da troca; se algum não parar, aborta sem trocar nada
+  local unit
+  local -a stuck=()
+  systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null || true
+  for unit in "${SWAP_SERVICES[@]}"; do unit_stopped "${unit}" || stuck+=("${unit}"); done
+  if (( ${#stuck[@]} )); then abort_services_not_stopped 1 "${stuck[@]}"; fi
+}
+
 # FAB-0106 A5: além de ERR, Ctrl-C (INT), kill (TERM) e queda da sessão SSH (HUP) no meio da
 # troca de runtime também restauram a produção anterior, em vez de deixar serviços parados.
 arm_rollback_traps() {
@@ -416,10 +438,19 @@ rollback() {
   # Q01 rev 58: cada passo é conferido; qualquer falha é listada e o script sai com 70
   # (intervenção manual), nunca com "Rollback concluído".
   local unit svc dir target
-  local -a failed=()
+  local -a failed=() must_stop=("${SWAP_SERVICES[@]}") stuck=()
   echo; echo "========================================="; echo " FALHA - ROLLBACK TRANSACIONAL"; echo "========================================="
-  systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null
-  for unit in "${SWAP_SERVICES[@]}"; do unit_stopped "${unit}" || failed+=("${unit} não parou"); done
+  # Q01 rev 59: antes de tocar em qualquer coisa, tudo que lê o runtime ou grava no banco precisa
+  # estar CONFIRMADAMENTE parado (a bridge também, se o banco será restaurado). Senão o rollback
+  # não altera nada: religa o que parou, lista e sai 70 (intervenção manual).
+  if [[ -n "${DB_SNAPSHOT}" && -f "${DB_SNAPSHOT}" ]]; then must_stop+=(rc-geradores-bridge); fi
+  systemctl stop "${must_stop[@]}" 2>/dev/null
+  for unit in "${must_stop[@]}"; do unit_stopped "${unit}" || stuck+=("${unit}"); done
+  if (( ${#stuck[@]} )); then
+    echo "ERRO: ROLLBACK ABORTADO para ${PREV_HEAD}: runtime, código e banco NÃO foram restaurados." >&2
+    echo "  Intervenção manual: pare os serviços e rode deploy_release.sh ${PREV_HEAD}. Backup em ${BACKUP}." >&2
+    abort_services_not_stopped "${ROLLBACK_FAILED_RC}" "${stuck[@]}"
+  fi
 
   restore_aside OUTPUT "${BASE}/.output" "${OLD_OUTPUT}" || failed+=("frontend .output (anterior em ${OLD_OUTPUT})")
   restore_aside VENV "${BASE}/backend/.venv" "${OLD_VENV}" || failed+=("venv (anterior em ${OLD_VENV})")
@@ -501,10 +532,7 @@ rollback() {
 arm_rollback_traps
 
 log "PARANDO SERVIÇOS RC PARA TROCA DE RUNTIME"
-systemctl stop "${SWAP_SERVICES[@]}" 2>/dev/null || true
-for unit in "${SWAP_SERVICES[@]}"; do
-  unit_stopped "${unit}" || { rollback; fail "${unit} não parou; snapshot não seria autoritativo"; }
-done
+quiesce_swap_services  # se algum não parar: aborta sem trocar nada, religa e sai != 0
 
 log "CRIANDO SNAPSHOT AUTORITATIVO APÓS INTERROMPER ESCRITAS"
 if [[ -f "${DB_FILE}" ]]; then

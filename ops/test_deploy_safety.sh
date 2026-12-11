@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# FAB-0106 A4/A5/A6 (auditoria FAB-0105, Q01 rev 56/57/58): segurança do deploy e da reinstalação.
-#  A4  rollback restaura o banco só com a bridge e os serviços que gravam CONFIRMADAMENTE
-#      parados; se algum não parar, aborta sem tocar no banco;
+# FAB-0106 A4/A5/A6 (auditoria FAB-0105; Q01 rev 56-59; decisão M01): segurança do deploy e do
+# instalador.
+#  A4  o rollback restaura o banco só com a bridge e os serviços que gravam CONFIRMADAMENTE parados;
 #  A5  INT/TERM/HUP durante a troca de runtime executam o rollback (antes só ERR);
-#  A6  install.sh numa VM já instalada exige --reapply; marcador sem checkout .git é recusado
-#      (nunca apaga/clona); --reapply para os serviços (parada confirmada), faz backup completo
-#      (código, banco, env, runtime, configuração) e restaura tudo em falha ou sinal.
+#  deploy/rollback: se qualquer serviço não parar, ABORTA sem alterar runtime/código/banco, religa
+#      o que parou e sai != 0; troca de runtime com intenção registrada antes do mv; rollback
+#      conferido passo a passo (incompleto = 70, nunca "concluído");
+#  A6  install.sh numa VM já instalada RECUSA sempre (sem --reapply), antes de qualquer alteração.
 # As funções são extraídas dos scripts reais (como test_release_ref_resolution.sh); systemctl é
 # simulado e todo o estado fica num diretório temporário.
 set -Eeuo pipefail
@@ -58,9 +59,7 @@ systemctl() {
       for unit in "$@"; do
         [[ " ${STUCK:-} " == *" ${unit} "* ]] && continue
         echo inactive >"${UNITS_DIR}/${unit}"
-      done
-      # Sinal exatamente na janela: serviços já parados, runtime ainda intacto.
-      if [[ -n "${SIGNAL_ON_STOP:-}" ]]; then local sig="${SIGNAL_ON_STOP}"; SIGNAL_ON_STOP=""; kill -"${sig}" $$; fi ;;
+      done ;;
     start|restart)
       for unit in "$@"; do
         if [[ " ${FAIL_RESTART:-} " == *" ${unit} "* ]]; then return 1; fi
@@ -75,11 +74,7 @@ systemctl() {
     daemon-reload) : ;;
   esac
 }
-python3() {
-  echo "python3 $*" >>"${CALLS}"
-  "${PYTHON_BIN}" "$@" || return $?
-  if [[ -n "${SIGNAL_ON_SNAPSHOT:-}" ]]; then local sig="${SIGNAL_ON_SNAPSHOT}"; SIGNAL_ON_SNAPSHOT=""; kill -"${sig}" $$; fi
-}
+python3() { echo "python3 $*" >>"${CALLS}"; "${PYTHON_BIN}" "$@"; }
 chown() { [[ -z "${FAIL_CHOWN:-}" ]]; }
 # mv com sinal na janela exata: SIGNAL_ON_MV=before:SIG|after:SIG, no 1º mv cujo destino termina
 # em MV_MATCH (antes do mv = intenção registrada e nada movido; depois = movido e nada mais).
@@ -212,11 +207,37 @@ line_of() { grep -n -- "$1" "${DEPLOY}" | head -n1 | cut -d: -f1; }
   || fail "RAPID_NETWORK_APPLIED marcado só depois de aplicar a rede"
 [[ "$(line_of 'python3 - "${DB_FILE}" "${DB_SNAPSHOT_PARTIAL}"')" -lt "$(line_of '^  DB_SNAPSHOT="${BACKUP}/product-db-before.sqlite3"')" ]] \
   || fail "DB_SNAPSHOT vale antes de o snapshot estar completo"
-[[ "$(line_of 'snapshot não seria autoritativo')" -lt "$(line_of 'DB_SNAPSHOT_PARTIAL=')" ]] \
+[[ "$(line_of '^quiesce_swap_services ')" -lt "$(line_of 'DB_SNAPSHOT_PARTIAL=')" ]] \
   || fail "snapshot do deploy sem confirmar a parada dos serviços"
+
+# ------------- Q01 rev 59 / M01: deploy com serviço que não para aborta sem trocar nada (!= 0)
+QUIESCE_FUNCS="$(extract "${DEPLOY}" unit_stopped)
+$(extract "${DEPLOY}" abort_services_not_stopped)
+$(extract "${DEPLOY}" quiesce_swap_services)
+$(extract "${DEPLOY}" arm_rollback_traps)"
+d="${TMP}/quiesce"; mkdir -p "${d}/units"
+for unit in rc-geradores-api rc-geradores-worker rc-geradores-bridge; do echo active >"${d}/units/${unit}"; done
+set +e
+CALLS="${d}/calls" UNITS_DIR="${d}/units" STUCK=rc-geradores-api bash -c "
+set -Eeuo pipefail
+source '${TMP}/fake_systemctl.sh'
+${QUIESCE_FUNCS}
+rollback() { echo ROLLBACK-CHAMADO; }
+SERVICES=(rc-geradores-api rc-geradores-worker rc-geradores-bridge); SWAP_SERVICES=(rc-geradores-api rc-geradores-worker)
+arm_rollback_traps
+quiesce_swap_services
+echo TROCOU-RUNTIME" >"${d}/out" 2>&1
+rc=$?
+set -e
+[[ "${rc}" != 0 ]] || fail "deploy com serviço preso deveria sair != 0"
+! grep -Eq "TROCOU-RUNTIME|ROLLBACK-CHAMADO" "${d}/out" || fail "deploy com serviço preso seguiu/alterou: $(cat "${d}/out")"
+grep -q "não pararam: rc-geradores-api" "${d}/out" || fail "abort sem identificar o serviço"
+[[ "$(cat "${d}/units/rc-geradores-worker")" == active ]] || fail "abort não religou o serviço que parou"
+! grep -q '^python3' "${d}/calls" || fail "abort tocou no banco"
 
 # ----------------------------- Q01 rev 57/58 (deploy): rollback conferido, nunca sucesso falso
 DEPLOY_RB_FUNCS="$(extract "${DEPLOY}" unit_stopped)
+$(extract "${DEPLOY}" abort_services_not_stopped)
 $(extract "${DEPLOY}" restore_db_snapshot)
 $(extract "${DEPLOY}" restore_aside)
 $(extract "${DEPLOY}" rollback)"
@@ -229,6 +250,8 @@ run_deploy_rollback() {  # run_deploy_rollback <nome> <script antes do rollback>
   tar -C "${d}/base" --exclude=./.git -czf "${d}/backup/source-before.tgz" .
   echo env-v1 >"${d}/backup/rc-geradores.env"; echo env-v2 >"${d}/etc/rc.env"
   make_db "${d}/live.db" migrado; make_db "${d}/backup/snap.db" live
+  printf 'v2\n' >"${d}/base/app.txt"  # código da release nova (o rollback restauraria v1)
+  mkdir -p "${d}/v.old" "${d}/base/backend/.venv"; echo venv-v1 >"${d}/v.old/marker"; echo venv-v2 >"${d}/base/backend/.venv/marker"
   for unit in rc-geradores-api rc-geradores-worker rc-geradores-bridge; do echo active >"${d}/units/${unit}"; done
   set +e
   CALLS="${d}/calls" UNITS_DIR="${d}/units" bash -c "
@@ -238,7 +261,7 @@ BASE='${d}/base'; BACKUP='${d}/backup'; STAGE='${d}/stage'; ENV_FILE='${d}/etc/r
 PREV_BRANCH=''; PREV_HEAD=\$(git -C '${d}/base' rev-parse HEAD)
 SERVICES=(rc-geradores-api rc-geradores-worker rc-geradores-bridge); SWAP_SERVICES=(rc-geradores-api rc-geradores-worker)
 OLD_OUTPUT='${d}/o.old'; OLD_VENV='${d}/v.old'; OLD_READER='${d}/r.old'
-OUTPUT_SWAPPED=0; VENV_SWAPPED=0; READER_SWAPPED=0; OUTPUT_EXISTED=0; VENV_EXISTED=0; READER_EXISTED=0
+OUTPUT_SWAPPED=0; VENV_SWAPPED=1; READER_SWAPPED=0; OUTPUT_EXISTED=0; VENV_EXISTED=1; READER_EXISTED=0
 RAPID_NETWORK_APPLIED=0; RAPID_NETWORK_SERVICES=(); MARKER_EXISTED=0; WEB_TLS_MODE=external_proxy
 DB_FILE='${d}/live.db'; DB_SNAPSHOT='${d}/backup/snap.db'; ROLLBACK_FAILED_RC=70
 $2
@@ -250,6 +273,8 @@ exit 1" >"${d}/out" 2>&1
 }
 rc="$(run_deploy_rollback ok '')"
 [[ "${rc}" == 1 ]] || fail "rollback do deploy completo: código ${rc}: $(cat "${TMP}/drb-ok/out")"
+[[ "$(cat "${TMP}/drb-ok/base/app.txt")" == v1 && "$(cat "${TMP}/drb-ok/base/backend/.venv/marker")" == venv-v1 ]] \
+  || fail "rollback do deploy não restaurou código/venv"
 grep -q "Rollback concluído" "${TMP}/drb-ok/out" || fail "rollback do deploy completo sem confirmação"
 [[ "$(read_db "${TMP}/drb-ok/live.db")" == live && "$(cat "${TMP}/drb-ok/etc/rc.env")" == env-v1 ]] \
   || fail "rollback do deploy não restaurou banco/env"
@@ -266,262 +291,70 @@ rc="$(run_deploy_rollback restart 'export FAIL_RESTART=rc-geradores-api')"
 [[ "${rc}" == 70 ]] && grep -q "falhou: religar serviços RC" "${TMP}/drb-restart/out" \
   || fail "deploy: religar falhando não reportado (rc=${rc})"
 ! grep -Eq '\|\| true' <<<"$(extract "${DEPLOY}" rollback)" || fail "rollback do deploy ainda ignora falhas (|| true)"
-echo "Deploy: intenção da troca antes do mv, snapshot só completo, rollback conferido (70): OK"
+# Q01 rev 59 / M01: rollback com serviço (ou a bridge, havendo banco a restaurar) que não para ->
+# ABORTA sem alterar runtime, código nem banco, religa o que parou e sai 70.
+for stuck in rc-geradores-api rc-geradores-bridge; do
+  rc="$(run_deploy_rollback "stuck-${stuck}" "export STUCK=${stuck}")"
+  d="${TMP}/drb-stuck-${stuck}"
+  [[ "${rc}" == 70 ]] || fail "rollback com ${stuck} preso deveria sair 70 (rc=${rc}): $(cat "${d}/out")"
+  grep -q "ROLLBACK ABORTADO" "${d}/out" && grep -q "não pararam: ${stuck}" "${d}/out" \
+    || fail "rollback com ${stuck} preso sem aviso: $(cat "${d}/out")"
+  [[ "$(read_db "${d}/live.db")" == migrado ]] || fail "rollback com ${stuck} preso alterou o banco"
+  [[ "$(cat "${d}/base/app.txt")" == v2 ]] || fail "rollback com ${stuck} preso alterou o código"
+  [[ "$(cat "${d}/base/backend/.venv/marker")" == venv-v2 && -d "${d}/v.old" ]] \
+    || fail "rollback com ${stuck} preso alterou o runtime"
+  [[ "$(cat "${d}/etc/rc.env")" == env-v2 ]] || fail "rollback com ${stuck} preso alterou o env"
+  ! grep -q "Rollback concluído" "${d}/out" || fail "rollback abortado anunciou sucesso"
+  [[ "$(cat "${d}/units/rc-geradores-worker")" == active ]] || fail "rollback abortado não religou o que parou"
+done
+echo "Deploy: serviço que não para aborta sem alterar nada (deploy e rollback); intenção antes do mv; snapshot só completo; rollback conferido (70): OK"
 
-# --------------------------------------------- A6: install.sh numa VM já instalada
-A6_NAMES=(existing_installation unit_stopped stop_units_verified restart_previously_active
-  reapply_prepare reapply_rollback reapply_on_exit reapply_finish guard_existing_installation)
-: >"${TMP}/a6_funcs.sh"
-for name in "${A6_NAMES[@]}"; do extract "${INSTALL}" "${name}" >>"${TMP}/a6_funcs.sh"; done
-# Configuração real do install.sh (listas de serviços/caminhos), para conferir a cobertura.
-grep -q '^  "\$ENV_FILE"$' "${INSTALL}" || fail "env fora do backup da reaplicação"
-grep -q '^  /opt/scada/BaseDAT$' "${INSTALL}" || fail "BaseDAT fora do backup da reaplicação"
-grep -q '^REAPPLY_RUNTIME_DIRS=(backend/.venv .rapid-reader .output)$' "${INSTALL}" || fail "runtime fora do backup"
-grep -q '^RC_SERVICES=(rc-geradores-provision rc-geradores-worker rc-geradores-bridge rc-geradores-api rc-geradores-frontend)$' \
-  "${INSTALL}" || fail "serviços RC incompletos na reaplicação"
-
-new_vm() {  # new_vm <nome>: VM simulada instalada, com serviços ativos
-  local vm="${TMP}/vm-$1"
-  mkdir -p "${vm}/units" "${vm}/etc/systemd" "${vm}/scada/BaseDAT" "${vm}/state"
-  git init -q "${vm}/base"; git -C "${vm}/base" config core.autocrlf false
-  printf 'v1\n' >"${vm}/base/app.txt"
-  git -C "${vm}/base" add app.txt
-  git -C "${vm}/base" -c user.name=t -c user.email=t@t commit -qm v1
-  mkdir -p "${vm}/base/backend/.venv" "${vm}/base/.rapid-reader" "${vm}/base/.output"
-  echo venv-v1 >"${vm}/base/backend/.venv/marker"
-  echo reader-v1 >"${vm}/base/.rapid-reader/marker"
-  echo output-v1 >"${vm}/base/.output/marker"
-  echo 'RC_ENABLE_IG200_CONTROL=0' >"${vm}/etc/rc-geradores.env"
-  echo commit-v1 >"${vm}/state/deployed-commit"
-  echo 'unit-v1' >"${vm}/etc/systemd/rc-geradores-api.service"
-  echo 'dat-v1' >"${vm}/scada/BaseDAT/device.dat"
-  make_db "${vm}/state/rc.db" live
-  for unit in rc-geradores-provision rc-geradores-worker rc-geradores-bridge rc-geradores-api \
-    rc-geradores-frontend scadaserver6 scadacomm6; do echo active >"${vm}/units/${unit}"; done
-  echo "${vm}"
-}
-
-run_reapply() {  # run_reapply <vm> <REAPPLY> <stuck> <script depois da guarda> -> código
-  # Ganchos opcionais por ambiente: SIGNAL_ON_STOP, SIGNAL_ON_SNAPSHOT, FAIL_RESTART.
-  local vm="$1"
+# ------------------------- A6 (decisão M01): install.sh numa VM já instalada recusa SEMPRE
+A6_FUNCS="$(extract "${INSTALL}" existing_installation)
+$(extract "${INSTALL}" refuse_existing_installation)"
+run_install_guard() {  # run_install_guard <nome> <marcador 0|1> <git 0|1> -> código
+  local vm="${TMP}/inst-$1"
+  mkdir -p "${vm}/state" "${vm}/base"
+  [[ "$2" == 1 ]] && echo commit-v1 >"${vm}/state/deployed-commit"
+  [[ "$3" == 1 ]] && mkdir -p "${vm}/base/.git"
+  echo v1 >"${vm}/base/app.txt"
   set +e
-  CALLS="${vm}/calls" UNITS_DIR="${vm}/units" STUCK="$3" bash -c "
+  bash -c "
 set -euo pipefail
-source '${TMP}/fake_systemctl.sh'
-BASE='${vm}/base'
-ENV_FILE='${vm}/etc/rc-geradores.env'
-INSTALLED_MARKER='${vm}/state/deployed-commit'
-REAPPLY_BACKUP_ROOT='${vm}/backups'
-REAPPLY_DB_FILE='${vm}/state/rc.db'
-REAPPLY=$2
-RC_SERVICES=(rc-geradores-provision rc-geradores-worker rc-geradores-bridge rc-geradores-api rc-geradores-frontend)
-RAPID_SERVICES=(scadaagent6 scadaserver6 scadacomm6 scadaweb6)
-REAPPLY_MANAGED_PATHS=(\"\$ENV_FILE\" \"\$INSTALLED_MARKER\" '${vm}/etc/systemd/rc-geradores-api.service'
-  '${vm}/etc/systemd/rc-geradores-api.service.d' '${vm}/scada/BaseDAT')
-REAPPLY_RUNTIME_DIRS=(backend/.venv .rapid-reader .output)
-REAPPLY_STATE=''
-REAPPLY_BACKUP=''
-REAPPLY_ROLLBACK_FAILED_RC=70
-source '${TMP}/a6_funcs.sh'
-guard_existing_installation || exit \$?
-$4" >"${vm}/out" 2>&1
+BASE='${vm}/base'; INSTALLED_MARKER='${vm}/state/deployed-commit'
+${A6_FUNCS}
+refuse_existing_installation || exit \$?
+echo SEGUIU" >"${vm}/out" 2>&1
   local rc=$?
   set -e
   echo "${rc}"
 }
-
-assert_vm_original() {  # tudo como antes da reaplicação
-  local vm="$1" what="$2"
-  [[ "$(cat "${vm}/base/backend/.venv/marker")" == venv-v1 ]] || fail "${what}: venv não restaurado"
-  [[ "$(cat "${vm}/base/.rapid-reader/marker")" == reader-v1 ]] || fail "${what}: leitor não restaurado"
-  [[ "$(cat "${vm}/base/.output/marker")" == output-v1 ]] || fail "${what}: frontend não restaurado"
-  [[ "$(cat "${vm}/base/app.txt")" == v1 ]] || fail "${what}: código não restaurado"
-  [[ "$(cat "${vm}/etc/rc-geradores.env")" == RC_ENABLE_IG200_CONTROL=0 ]] || fail "${what}: env não restaurado"
-  [[ "$(cat "${vm}/etc/systemd/rc-geradores-api.service")" == unit-v1 ]] || fail "${what}: unit não restaurada"
-  [[ ! -e "${vm}/etc/systemd/rc-geradores-api.service.d" ]] || fail "${what}: drop-in novo não removido"
-  [[ "$(cat "${vm}/scada/BaseDAT/device.dat")" == dat-v1 ]] || fail "${what}: BaseDAT não restaurado"
-  [[ ! -e "${vm}/scada/BaseDAT/new.dat" ]] || fail "${what}: arquivo novo do BaseDAT não removido"
-  [[ "$(cat "${vm}/units/rc-geradores-bridge")" == active ]] || fail "${what}: serviços não religados"
-  [[ "$(cat "${vm}/units/scadaserver6")" == active ]] || fail "${what}: Rapid não religado"
-  ! ls -d "${vm}"/base/*.before-reapply "${vm}"/base/backend/*.before-reapply >/dev/null 2>&1 \
-    || fail "${what}: sobras .before-reapply"
-}
-
-# O que a instalação faria depois da guarda (muda tudo o que o rollback precisa desfazer).
-MUTATE='mkdir -p "$BASE/backend/.venv" "$BASE/.rapid-reader" "$BASE/.output"
-echo venv-v2 >"$BASE/backend/.venv/marker"; echo reader-v2 >"$BASE/.rapid-reader/marker"
-echo output-v2 >"$BASE/.output/marker"; echo v2 >"$BASE/app.txt"
-echo RC_ENABLE_IG200_CONTROL=1 >"$ENV_FILE"
-echo unit-v2 >"${REAPPLY_MANAGED_PATHS[2]}"; mkdir -p "${REAPPLY_MANAGED_PATHS[3]}"
-echo dat-v2 >"${REAPPLY_MANAGED_PATHS[4]}/device.dat"; echo novo >"${REAPPLY_MANAGED_PATHS[4]}/new.dat"
-python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"update t set v=?\", (\"migrado\",)); c.commit()" "$REAPPLY_DB_FILE"'
-
-# 1) VM limpa: nenhum efeito.
-vm="${TMP}/vm-clean"; mkdir -p "${vm}/units" "${vm}/state" "${vm}/etc"
-rc="$(run_reapply "${vm}" 0 '' 'echo seguiu')"
-[[ "${rc}" == 0 && ! -d "${vm}/backups" ]] || fail "VM limpa: rc=${rc}"
-
-# 2) VM instalada sem --reapply: recusa (4) sem efeitos.
-vm="$(new_vm refuse)"
-rc="$(run_reapply "${vm}" 0 '' 'echo seguiu')"
-[[ "${rc}" == 4 && ! -d "${vm}/backups" ]] || fail "sem --reapply deveria recusar (rc=${rc})"
-grep -q deploy_release.sh "${vm}/out" || fail "recusa sem indicar o deploy transacional"
-[[ "$(cat "${vm}/units/rc-geradores-api")" == active ]] || fail "recusa parou serviços"
-
-# 3) Q01 rev 56 (2): marcador sem checkout .git + --reapply -> recusa (6), nada apagado/clonado.
-vm="$(new_vm nogit)"
-mv "${vm}/base/.git" "${vm}/git-elsewhere"
-rc="$(run_reapply "${vm}" 1 '' 'echo seguiu')"
-[[ "${rc}" == 6 ]] || fail "marcador sem .git deveria recusar (rc=${rc})"
-[[ -f "${vm}/base/app.txt" && ! -d "${vm}/backups" ]] || fail "marcador sem .git: algo foi alterado"
-grep -q "intervenção manual" "${vm}/out" || fail "recusa sem pedir intervenção"
-awk '/\[3\/15\]/,/^fi$/' "${INSTALL}" | awk '/REAPPLY" -eq 1 \|\| -f "\$INSTALLED_MARKER"/{g=1} /rm -rf/{if(!g) bad=1} END{exit bad}' \
-  || fail "passo 3 pode apagar/clonar antes de recusar a reaplicação"
+rc="$(run_install_guard clean 0 0)"
+[[ "${rc}" == 0 ]] && grep -q SEGUIU "${TMP}/inst-clean/out" || fail "VM limpa: instalação não seguiu (rc=${rc})"
+for c in "marker 1 0" "git 0 1" "both 1 1"; do
+  read -r name marker gitdir <<<"${c}"
+  rc="$(run_install_guard "${name}" "${marker}" "${gitdir}")"
+  out="${TMP}/inst-${name}/out"
+  [[ "${rc}" == 4 ]] || fail "VM instalada (${name}) deveria recusar com 4 (rc=${rc})"
+  ! grep -q SEGUIU "${out}" || fail "VM instalada (${name}): instalação seguiu"
+  grep -q "deploy_release.sh" "${out}" && grep -q "docs/technical/BRIDGE_RUNBOOK.md" "${out}" \
+    || fail "recusa (${name}) não aponta deploy_release.sh e o runbook"
+  [[ "$(cat "${TMP}/inst-${name}/base/app.txt")" == v1 ]] || fail "recusa (${name}) alterou a instalação"
+done
+! grep -qi reapply "${INSTALL}" || fail "install.sh ainda tem --reapply"
+[[ -f "${ROOT}/docs/technical/BRIDGE_RUNBOOK.md" ]] || fail "runbook citado na recusa não existe"
+first_line() { grep -n -- "$1" "${INSTALL}" | head -n1 | cut -d: -f1; }
+guard_line="$(first_line '^refuse_existing_installation || exit')"
+[[ -n "${guard_line}" ]] || fail "install.sh não chama a recusa"
+for mutating in 'apt-get' 'systemctl ' 'useradd' 'rm -rf' 'git clone' 'set_env '; do
+  l="$(first_line "^[^#]*${mutating}")"
+  [[ -z "${l}" || "${guard_line}" -lt "${l}" ]] || fail "install.sh executa '${mutating}' (linha ${l}) antes da recusa"
+done
 STEP3="$(awk '/\[3\/15\]/,/^fi$/' "${INSTALL}")"
 [[ -n "${STEP3}" ]] || fail "passo 3 do install.sh não encontrado"
-! grep -Eq 'git .*(pull|fetch|checkout)' <<<"${STEP3}" \
-  || fail "install.sh ainda atualiza código num checkout existente"
-
-# 4) Serviço que não para: aborta (7) sem tocar em nada e religa o que estava ativo.
-vm="$(new_vm stuck)"
-rc="$(run_reapply "${vm}" 1 rc-geradores-bridge 'echo seguiu')"
-[[ "${rc}" == 7 ]] || fail "serviço preso deveria abortar a reaplicação (rc=${rc})"
-! grep -q seguiu "${vm}/out" || fail "instalação seguiu com serviço ativo"
-[[ "$(read_db "${vm}/state/rc.db")" == live && "$(cat "${vm}/base/backend/.venv/marker")" == venv-v1 ]] \
-  || fail "abort alterou banco/runtime"
-[[ "$(cat "${vm}/units/rc-geradores-api")" == active ]] || fail "abort não religou os serviços"
-
-# 5) Q01 rev 56 (3): falha no meio -> serviços parados ANTES do backup e rollback integral.
-vm="$(new_vm fail)"
-rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
-false")"
-[[ "${rc}" != 0 ]] || fail "falha no meio deveria sair com erro"
-grep -q "ROLLBACK INTEGRAL" "${vm}/out" || fail "rollback não executado: $(cat "${vm}/out")"
-first_snapshot="$(grep -n '^python3 - .*rc.db' "${vm}/calls" | head -n1 | cut -d: -f1)"
-stop_line="$(grep -n '^systemctl stop rc-geradores-provision' "${vm}/calls" | head -n1 | cut -d: -f1)"
-[[ -n "${first_snapshot}" && -n "${stop_line}" && "${stop_line}" -lt "${first_snapshot}" ]] \
-  || fail "backup do banco feito antes de parar os serviços"
-[[ "$(read_db "${vm}/state/rc.db")" == live ]] || fail "banco migrado não foi restaurado"
-assert_vm_original "${vm}" "falha"
-backup="$(find "${vm}/backups" -mindepth 1 -maxdepth 1 -name 'reapply-*' | head -n1)"
-for f in product-db-before.sqlite3 source-before.tgz managed-before.tgz git-head active-services.txt; do
-  [[ -s "${backup}/${f}" ]] || fail "backup completo sem ${f}"
-done
-
-# 6) Sinal (queda da sessão) no meio: rollback integral e código 129.
-vm="$(new_vm hup)"
-rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
-kill -HUP \$\$
-sleep 5")"
-[[ "${rc}" == 129 ]] || fail "SIGHUP na reaplicação: código ${rc}"
-[[ "$(read_db "${vm}/state/rc.db")" == live ]] || fail "SIGHUP: banco não restaurado"
-assert_vm_original "${vm}" "SIGHUP"
-
-# 7) Rollback com serviço que não para: NÃO sobrescreve o banco (preserva snapshot e avisa).
-vm="$(new_vm rbstuck)"
-rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
-echo active >\"\${UNITS_DIR}/rc-geradores-api\"; STUCK=rc-geradores-api
-false")"
-[[ "${rc}" == 70 ]] || fail "rollback incompleto deveria sair com 70 (rc=${rc})"
-[[ "$(read_db "${vm}/state/rc.db")" == migrado ]] || fail "banco sobrescrito com a API ativa no rollback"
-grep -q "banco NÃO restaurado" "${vm}/out" || fail "rollback sem aviso do banco não restaurado"
-grep -q "ROLLBACK INCOMPLETO" "${vm}/out" || fail "rollback incompleto sem aviso"
-! grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "rollback incompleto anunciou sucesso"
-
-# 9) Q01 rev 57 (1): sinal EXATAMENTE na janela (serviços parados, runtime intacto).
-for case in "stop:HUP:129" "snapshot:TERM:143" "stop:INT:130"; do
-  hook="${case%%:*}"; rest="${case#*:}"; sig="${rest%%:*}"; expected="${rest##*:}"
-  vm="$(new_vm "win-${hook}-${sig}")"
-  if [[ "${hook}" == stop ]]; then
-    rc="$(SIGNAL_ON_STOP="${sig}" run_reapply "${vm}" 1 '' 'echo seguiu')"
-  else
-    rc="$(SIGNAL_ON_SNAPSHOT="${sig}" run_reapply "${vm}" 1 '' 'echo seguiu')"
-  fi
-  [[ "${rc}" == "${expected}" ]] || fail "SIG${sig} na janela (${hook}): código ${rc}, esperado ${expected}: $(cat "${vm}/out")"
-  ! grep -q seguiu "${vm}/out" || fail "SIG${sig} na janela: instalação continuou"
-  for unit in rc-geradores-provision rc-geradores-worker rc-geradores-bridge rc-geradores-api rc-geradores-frontend; do
-    [[ "$(cat "${vm}/units/${unit}")" == active ]] || fail "SIG${sig} na janela (${hook}): ${unit} ficou parado"
-  done
-  [[ "$(read_db "${vm}/state/rc.db")" == live && "$(cat "${vm}/base/backend/.venv/marker")" == venv-v1 ]] \
-    || fail "SIG${sig} na janela alterou banco/runtime"
-  ! grep -Eq "concluído|validada" "${vm}/out" || fail "SIG${sig} na janela anunciou sucesso"
-  grep -q "religando serviços" "${vm}/out" || fail "SIG${sig} na janela (${hook}): saída do tratamento perdida"
-done
-
-# 10) Q01 rev 57 (2): passo do rollback falhando -> código 70, falha listada, nada de "concluído".
-vm="$(new_vm rbtar)"
-rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
-echo corrompido >\"\$REAPPLY_BACKUP/source-before.tgz\"
-false")"
-[[ "${rc}" == 70 ]] || fail "rollback com passo falhando deveria sair 70 (rc=${rc})"
-grep -q "ROLLBACK INCOMPLETO" "${vm}/out" || fail "falha do rollback não reportada"
-grep -q "falhou: código (source-before.tgz)" "${vm}/out" || fail "passo que falhou não identificado"
-! grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "rollback com falha anunciou sucesso"
-[[ "$(read_db "${vm}/state/rc.db")" == live ]] || fail "demais passos do rollback não executados"
-
-vm="$(new_vm rbrestart)"
-rc="$(FAIL_RESTART=rc-geradores-api run_reapply "${vm}" 1 '' "${MUTATE}
-false")"
-[[ "${rc}" == 70 ]] || fail "religar falhando deveria sair 70 (rc=${rc})"
-grep -q "falhou: religar serviços" "${vm}/out" || fail "falha ao religar não reportada"
-! grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "religar falhou e anunciou sucesso"
-
-# Na janela, religar falhando também é reportado (70), sem sucesso falso.
-vm="$(new_vm winrestart)"
-rc="$(FAIL_RESTART=rc-geradores-api SIGNAL_ON_STOP=HUP run_reapply "${vm}" 1 '' 'echo seguiu')"
-[[ "${rc}" == 70 ]] || fail "janela com religar falhando deveria sair 70 (rc=${rc})"
-grep -q "não religaram" "${vm}/out" || fail "janela: falha ao religar não reportada: $(cat "${vm}/out")"
-
-# 11) Q01 rev 58 (1): sinal na janela exata do mv do runtime (antes/depois do mv, 1º e 2º dir).
-for case in "before:TERM:143:.venv.before-reapply" "after:TERM:143:.venv.before-reapply" \
-  "after:HUP:129:.venv.before-reapply" "after:INT:130:.rapid-reader.before-reapply"; do
-  IFS=: read -r when sig expected match <<<"${case}"
-  vm="$(new_vm "mv-${when}-${sig}-${match%%.before*}")"
-  rc="$(SIGNAL_ON_MV="${when}:${sig}" MV_MATCH="${match}" run_reapply "${vm}" 1 '' 'echo seguiu')"
-  [[ "${rc}" == "${expected}" ]] || fail "SIG${sig} ${when} do mv (${match}): código ${rc}: $(cat "${vm}/out")"
-  ! grep -q seguiu "${vm}/out" || fail "SIG${sig} ${when} do mv: instalação continuou"
-  grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "SIG${sig} ${when} do mv: rollback incompleto: $(cat "${vm}/out")"
-  [[ "$(read_db "${vm}/state/rc.db")" == live ]] || fail "SIG${sig} ${when} do mv: banco alterado"
-  assert_vm_original "${vm}" "SIG${sig} ${when} do mv (${match})"
-done
-
-# 12) Q01 rev 58 (2): chown/chmod do banco restaurado falhando -> falha listada, código 70.
-vm="$(new_vm rbchown)"
-rc="$(FAIL_CHOWN=1 run_reapply "${vm}" 1 '' "${MUTATE}
-false")"
-[[ "${rc}" == 70 ]] || fail "chown do banco falhando deveria sair 70 (rc=${rc})"
-grep -q "falhou: permissões do banco restaurado (chown/chmod)" "${vm}/out" || fail "falha de chown/chmod não reportada"
-! grep -q "Rollback da reaplicação concluído" "${vm}/out" || fail "chown falhou e anunciou sucesso"
-
-# 13) Sobra .before-reapply de execução anterior: recusa (6) sem tocar em nada.
-vm="$(new_vm leftover)"
-mkdir -p "${vm}/base/.output.before-reapply"
-rc="$(run_reapply "${vm}" 1 '' 'echo seguiu')"
-[[ "${rc}" == 6 && ! -d "${vm}/backups" ]] || fail "sobra .before-reapply deveria recusar (rc=${rc})"
-[[ "$(cat "${vm}/units/rc-geradores-api")" == active ]] || fail "recusa por sobra parou serviços"
-
-# 14) Backup de configuração ilegível: o rollback não apaga a configuração atual (70).
-vm="$(new_vm rbmanaged)"
-rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
-echo corrompido >\"\$REAPPLY_BACKUP/managed-before.tgz\"
-false")"
-[[ "${rc}" == 70 ]] || fail "managed ilegível deveria sair 70 (rc=${rc})"
-grep -q "managed-before.tgz ilegível; nada removido" "${vm}/out" || fail "managed ilegível não reportado"
-[[ -f "${vm}/etc/rc-geradores.env" && -f "${vm}/scada/BaseDAT/device.dat" ]] \
-  || fail "rollback apagou configuração sem backup legível"
-
-# 8) Sucesso: mudanças ficam, sobras removidas, sem rollback.
-vm="$(new_vm ok)"
-rc="$(run_reapply "${vm}" 1 '' "${MUTATE}
-reapply_finish")"
-[[ "${rc}" == 0 ]] || fail "reaplicação válida falhou: $(cat "${vm}/out")"
-! grep -q "ROLLBACK" "${vm}/out" || fail "rollback em reaplicação válida"
-[[ "$(read_db "${vm}/state/rc.db")" == migrado && "$(cat "${vm}/base/.output/marker")" == output-v2 ]] \
-  || fail "reaplicação válida perdeu as mudanças"
-! ls -d "${vm}"/base/*.before-reapply "${vm}"/base/backend/*.before-reapply >/dev/null 2>&1 \
-  || fail "sobras .before-reapply após sucesso"
-grep -q 'if \[\[ "\$REAPPLY_STATE" == "active" \]\]; then reapply_finish; fi' "${INSTALL}" \
-  || fail "install.sh não finaliza a reaplicação"
-echo "A6 --reapply: recusa estado inconsistente, janelas (parada e mv) cobertas, backup completo, rollback integral conferido: OK"
+! grep -Eq 'git .*(pull|fetch|checkout)' <<<"${STEP3}" || fail "install.sh ainda atualiza código num checkout existente"
+awk '/existing_installation/{g=1} /rm -rf/{if(!g) bad=1} END{exit bad}' <<<"${STEP3}" \
+  || fail "passo 3 pode apagar/clonar uma instalação existente"
+echo "A6 install.sh em VM instalada recusa sempre (4), antes de qualquer alteração: OK"
 
 echo "FAB-0106 deploy/instalação seguros: OK"
