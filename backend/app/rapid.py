@@ -1687,12 +1687,31 @@ def ibcom_snapshot_pump_tick(generator_provider) -> int:
     return len(generators)
 
 
-def start_ibcom_snapshot_pump(generator_provider) -> None:
-    """Inicia a bomba (idempotente). Chamada pela API junto com ibcom_web.start_background."""
+IBCOM_PUMP_STOP_SECONDS = max(0.1, float(os.environ.get("RC_IBCOM_SNAPSHOT_PUMP_STOP_SECONDS", "5")))
+
+
+def _pump_thread_alive() -> bool:
+    thread = _ibcom_pump["thread"]
+    return bool(thread is not None and thread.is_alive())
+
+
+def start_ibcom_snapshot_pump(generator_provider) -> bool:
+    """Inicia a bomba (idempotente). Chamada pela API junto com ibcom_web.start_background.
+
+    Devolve True se a bomba está rodando ao final. Se uma bomba anterior ainda está encerrando
+    (presa numa passada), espera até IBCOM_PUMP_STOP_SECONDS; se não terminar, NÃO inicia uma
+    segunda (duas bombas no mesmo processo) e registra o alerta.
+    """
     with _ibcom_pump_lock:
         thread = _ibcom_pump["thread"]
         if thread is not None and thread.is_alive():
-            return
+            if not _ibcom_pump["stop"].is_set():
+                return True
+            thread.join(IBCOM_PUMP_STOP_SECONDS)
+            if thread.is_alive():
+                print("[rapid] ALERTA: bomba IB-COM anterior ainda não terminou; nova bomba não iniciada",
+                      flush=True)
+                return False
         stop = threading.Event()
         _ibcom_pump["stop"] = stop
 
@@ -1714,21 +1733,38 @@ def start_ibcom_snapshot_pump(generator_provider) -> None:
         thread = threading.Thread(target=run, name="rc-ibcom-snapshot-pump", daemon=True)
         _ibcom_pump["thread"] = thread
         thread.start()
+        return True
 
 
-def stop_ibcom_snapshot_pump(timeout: float = 5.0) -> None:
+def stop_ibcom_snapshot_pump(timeout: float | None = None) -> bool:
+    """Pede o fim da bomba e ESPERA a thread terminar, com prazo.
+
+    Devolve True se terminou (ou não havia bomba). Se a passada em curso não terminar no prazo
+    (ex.: presa na coleta ou numa leitura do banco), devolve False, registra o alerta e mantém a
+    referência à thread: stats segue o estado real (running=True, stopping=True) até ela sair.
+    """
+    limit = IBCOM_PUMP_STOP_SECONDS if timeout is None else max(0.0, float(timeout))
     with _ibcom_pump_lock:
         thread = _ibcom_pump["thread"]
         _ibcom_pump["stop"].set()
-        _ibcom_pump["thread"] = None
-    if thread is not None:
-        thread.join(timeout)
+    if thread is None:
+        return True
+    thread.join(limit)
+    if thread.is_alive():
+        print(f"[rapid] ALERTA: bomba IB-COM não terminou em {limit:.1f}s (passada em curso); "
+              "segue encerrando", flush=True)
+        return False
+    with _ibcom_pump_lock:
+        if _ibcom_pump["thread"] is thread:
+            _ibcom_pump["thread"] = None
+    return True
 
 
 def ibcom_snapshot_pump_stats() -> dict:
-    thread = _ibcom_pump["thread"]
+    alive = _pump_thread_alive()
     return {
-        "running": bool(thread is not None and thread.is_alive()),
+        "running": alive,  # estado real da thread, não o pedido de parada
+        "stopping": alive and _ibcom_pump["stop"].is_set(),
         "ticks": _ibcom_pump["ticks"],
         "errors": _ibcom_pump["errors"],
         "intervalSeconds": IBCOM_PUMP_SECONDS,
