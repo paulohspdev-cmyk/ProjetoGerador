@@ -62,9 +62,30 @@ cfg = transport_store.get_transport_config("gen-mbap")
 assert cfg["bridgeWorstCaseMs"] == 8000 and cfg["rapidTimeoutBelowBridgeWorstCase"] is False, cfg
 with db.connect() as conn:
     conn.execute("DELETE FROM generator_transport_config WHERE generator_id='gen-mbap'")
-cfg = transport_store.get_transport_config("gen-mbap")  # padrão 5500 < 8000
+cfg = transport_store.get_transport_config("gen-mbap")
+# Q01 rev 73: o padrão cobre o pior caso + 1 s (antes 5500 < 8000).
+assert cfg["timeoutMs"] == 9000 and cfg["rapidTimeoutBelowBridgeWorstCase"] is False, cfg
+assert transport_store.DEFAULT_DEVICE_TIMEOUT_MS == 9000
+with db.connect() as conn:
+    conn.execute("DELETE FROM generator_transport_config WHERE generator_id='gen-rtu'")
+cfg = transport_store.get_transport_config("gen-rtu")  # RTU, timeout por porta 10 s: 24,6 + 1
+assert cfg["timeoutMs"] == 25600 and cfg["rapidTimeoutBelowBridgeWorstCase"] is False, cfg
+RTU2 = {"id": "gen-rtu2", "tag": "G-RT2", "transport": "reverse_tcp", "listen_port": 15004,
+        "controller_model": "InteliGen4 200"}
+db.create_generator({**RTU2, "site": "Lab", "controller_type": "COMAP", "modbus_unit": 1})
+assert transport_store.get_transport_config("gen-rtu2")["timeoutMs"] == 13600  # 12,6 s + 1 s
+assert transport_store.validate_for_transport(RTU2, {}) is True
+print("Padrão = pior caso + 1 s: MBAP 9000, RTU 13600, RTU com porta a 10 s 25600: OK")
+
+# Configuração legada gravada abaixo do pior caso continua sinalizada (decisão operacional).
+with db.connect() as conn:
+    conn.execute(
+        "INSERT INTO generator_transport_config(generator_id,config_json,updated_by,updated_at) "
+        "VALUES ('gen-mbap','{\"timeoutMs\": 5500}','legado',0)"
+    )
+cfg = transport_store.get_transport_config("gen-mbap")
 assert cfg["timeoutMs"] == 5500 and cfg["rapidTimeoutBelowBridgeWorstCase"] is True, cfg
-print("Configuração publica bridgeWorstCaseMs e avisa quando o timeout efetivo não o cobre: OK")
+print("Configuração publica bridgeWorstCaseMs e avisa quando o timeout gravado não o cobre: OK")
 
 # FAB-0109 M16: ambiente inválido não derruba o import nem gera prazo infinito.
 import json as _json  # noqa: E402
@@ -84,5 +105,11 @@ for bad in ("inf", "nan", "abc", "1e400"):
                            stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT, text=True, timeout=120)
     assert proc.returncode == 0, (bad, proc.stdout[-1500:])
     assert _json.loads(proc.stdout.strip().splitlines()[-1]) == [4000, 12600], (bad, proc.stdout)
+_env = {k: v for k, v in os.environ.items() if not k.startswith("RC_RAPID_BRIDGE_TIMEOUT")}
+_env.update({"RC_MODBUS_DEVICE_TIMEOUT_MS": "5500", "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+_proc = _subprocess.run([_sys.executable, "-c", "from app import transport_store as t; print(t.DEFAULT_DEVICE_TIMEOUT_MS)"],
+                        cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+                        stderr=_subprocess.STDOUT, text=True, timeout=120)
+assert _proc.stdout.strip().splitlines()[-1] == "9000", _proc.stdout  # env não baixa abaixo do pior caso
 print("RC_RAPID_BRIDGE_TIMEOUT/_<porta>/RTU_QUIET inválidos (inf, nan, abc, 1e400): padrão, sem quebrar: OK")
 print("RC Geradores timeout do Rapid contra o pior caso da bridge (FAB-0109 M4): OK")
