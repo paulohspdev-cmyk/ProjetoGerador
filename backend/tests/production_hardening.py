@@ -202,6 +202,20 @@ with db.connect() as conn:
 assert int(version) == LATEST_SCHEMA_VERSION
 assert int(recorded) == LATEST_SCHEMA_VERSION
 
+# FAB-0097 R2: carimbo por métrica no snapshot (migração v6), em processo e banco isolados.
+import subprocess as _fab97_subprocess
+import sys as _fab97_sys
+
+_fab97_env = {k: v for k, v in os.environ.items() if not k.startswith("RC_")}
+_fab97_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+_fab97 = _fab97_subprocess.run(
+    [_fab97_sys.executable, str(Path(__file__).resolve().parent / "telemetry_snapshot_metric_at.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_fab97_env, stdout=_fab97_subprocess.PIPE,
+    stderr=_fab97_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab97.returncode == 0, _fab97.stdout
+print("Snapshot com carimbo por métrica / migração v6 (FAB-0097 R2): OK")
+
 # Reset de senha one-time deve ser atômico mesmo sob duas confirmações concorrentes.
 reset_user = db.create_user(
     {
