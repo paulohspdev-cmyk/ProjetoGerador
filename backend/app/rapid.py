@@ -446,6 +446,8 @@ def _sample_at(binding, channel_data):
 #   usuário). A API e os demais processos só atualizam o last-known em memória e leem o banco.
 #   RC_TELEMETRY_SNAPSHOT_PRODUCER=1/0 força o papel; sem a variável, produtor = processo
 #   iniciado como ``python -m app.worker``;
+# - FAB-0099: exceção por FONTE: o IB-COM é coletado só no processo do coletor (API) e é
+#   persistido ali; o worker em RC_IBCOM_WEB_MODE=snapshot só lê e não regrava o eco;
 # - cada ciclo do gravador grava TODOS os snapshots vencidos numa única transação;
 # - cada métrica carrega o próprio carimbo (metric_at): last-known herdado não rejuvenesce;
 # - o overlay pré-carrega todos os snapshots do banco numa consulta (no máximo a cada
@@ -558,8 +560,13 @@ def latest_telemetry_snapshot(generator_id):
     return _copy_snapshot(max(candidates, key=lambda item: int(item.get("updated_at") or 0)))
 
 
-def queue_telemetry_snapshot(generator_id, values, defined=None, metric_at=None, **kwargs) -> None:
-    """Não bloqueia: registra o snapshot mais recente do gerador; só o produtor persiste."""
+def queue_telemetry_snapshot(
+    generator_id, values, defined=None, metric_at=None, *, persist=None, **kwargs
+) -> None:
+    """Não bloqueia: registra o snapshot mais recente do gerador; só o produtor persiste.
+
+    ``persist``: None = papel do processo (snapshot_producer); True = este processo é a fonte
+    da leitura (IB-COM coletado aqui); False = só memória (eco de um snapshot já gravado)."""
     global _snapshot_thread
     safe_values = {
         str(key): value
@@ -570,7 +577,7 @@ def queue_telemetry_snapshot(generator_id, values, defined=None, metric_at=None,
         return  # db.save_telemetry_snapshot também ignora snapshot sem valor numérico
     updated_at = int(kwargs.get("updated_at") or time.time())
     stamps = _normalized_metric_at(safe_values, metric_at, updated_at)
-    producer = snapshot_producer()
+    producer = snapshot_producer() if persist is None else bool(persist)
     with _snapshot_cv:
         _snapshot_latest[str(generator_id)] = {
             "values": safe_values,
@@ -1338,7 +1345,13 @@ def _overlay_generators_body(generators):
             continue
 
         ibcom_mode = os.environ.get("RC_IBCOM_WEB_MODE", "direct").strip().lower() or "direct"
-        if ibcom_mode == "snapshot" and ibcom_web.supports(generator):
+        # FAB-0099: o produtor de snapshot é por FONTE. O IB-COM é coletado só no processo que
+        # roda o coletor (API, ibcom_web.start_background); o worker com
+        # RC_IBCOM_WEB_MODE=snapshot (drop-in 70-ibcom-snapshot.conf) apenas lê o que a API
+        # gravou. Leitura IB-COM direta -> persiste aqui; eco do snapshot -> só memória (não
+        # sobrescreve com dado mais velho a linha que a API acabou de gravar).
+        ibcom_echo = ibcom_mode == "snapshot" and ibcom_web.supports(generator)
+        if ibcom_echo:
             web_data = None
             web_error = ""
             web_metric_at = {}
@@ -1405,6 +1418,7 @@ def _overlay_generators_body(generators):
                 defined,
                 metric_at={key: web_metric_at.get(key, web_at) for key in values},
                 updated_at=web_at,
+                persist=not ibcom_echo,
             )
             detail_parts = []
             if web_error:
