@@ -489,6 +489,15 @@ def _revert_generator_patch(generator_id: str, before: dict, written: dict, keys
     )
 
 
+def _resync_mirror_after_revert() -> str | None:
+    """Ressincroniza o espelho v3 a partir do banco (após desfazer o PATCH). Devolve o erro, se houver."""
+    try:
+        domain_store.sync_legacy_generators()
+    except Exception as exc:  # noqa: BLE001 - relatado ao chamador
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 @app.patch("/api/generators/{generator_id}")
 def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = Depends(require_edit)):
     if payload.enabled is not None:
@@ -517,11 +526,23 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
                 try:
                     _revert_generator_patch(generator_id, current, updated, payload.to_db().keys(), actor_name)
                 except Exception as revert_exc:  # nunca 422 silencioso com o PATCH gravado
+                    _resync_mirror_after_revert()
                     raise HTTPException(
                         status_code=500,
                         detail=(
                             f"Vínculo do modem recusado ({exc}) e a reversão do PATCH falhou "
                             f"({type(revert_exc).__name__}: {revert_exc}); confira o gerador"
+                        ),
+                    ) from exc
+                # Q01 rev 77: um sync concorrente pode ter levado o estado temporário (porta/nome
+                # do PATCH) ao espelho v3; o espelho volta a refletir o banco restaurado.
+                mirror_error = _resync_mirror_after_revert()
+                if mirror_error:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            f"Vínculo do modem recusado ({exc}); PATCH desfeito no banco, mas o espelho v3 "
+                            f"não foi ressincronizado ({mirror_error})"
                         ),
                     ) from exc
                 raise

@@ -207,4 +207,41 @@ current = db.get_generator(gen["id"])
 assert current["name"] == "Na Janela", current  # edição concorrente preservada
 assert current["listen_port"] == 15010, current  # porta deste PATCH desfeita
 print("Edição concorrente do mesmo campo entre decisão e escrita da reversão: preservada (CAS); porta desfeita: OK")
+
+# Q01 rev 77: sync concorrente do espelho v3 logo depois do PATCH gravado (vê porta/nome
+# temporários). Depois do 422 o espelho tem de refletir o banco restaurado, não o temporário.
+def mirror_port():
+    with db.connect() as conn:
+        row = conn.execute("SELECT listen_port FROM controller_connections WHERE id=?", (f"conn-{gen['id']}",)).fetchone()
+    return row and int(row[0])
+
+
+racing4 = modem(15015, "approved_unlinked")
+domain_store.sync_legacy_generators()
+db_before = db.get_generator(gen["id"])
+assert mirror_name() == db_before["name"] and mirror_port() == db_before["listen_port"], (mirror_name(), mirror_port())
+seen = {}
+
+
+def update_sync_then_pending(*args, **kwargs):
+    result = real_update(*args, **kwargs)
+    domain_store.sync_legacy_generators()  # outro request sincroniza o espelho agora
+    seen["name"], seen["port"] = mirror_name(), mirror_port()
+    platform_store.update_field_device(racing4["id"], {"status": "pending"}, "outro-operador")
+    return result
+
+
+db.update_generator = update_sync_then_pending
+try:
+    generator_update(gen["id"], GeneratorUpdate(listenPort=15015, name="Temporario", modemId=racing4["id"]), user=admin)
+    raise AssertionError("vínculo aceito com o modem já pendente")
+except HTTPException as exc:
+    assert exc.status_code == 422, (exc.status_code, exc.detail)
+finally:
+    db.update_generator = real_update
+assert seen == {"name": "Temporario", "port": 15015}, seen  # o sync concorrente viu o temporário
+current = db.get_generator(gen["id"])
+assert current["name"] == db_before["name"] and current["listen_port"] == db_before["listen_port"], current
+assert mirror_name() == current["name"] and mirror_port() == current["listen_port"], (mirror_name(), mirror_port(), current)
+print("Sync concorrente viu o estado temporário; após o 422 o espelho v3 reflete o banco restaurado: OK")
 print("RC Geradores PATCH de gerador com modem validado antes do update (FAB-0109 M9): OK")
