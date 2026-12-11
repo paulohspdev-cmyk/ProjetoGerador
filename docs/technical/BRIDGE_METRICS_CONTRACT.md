@@ -33,7 +33,7 @@ Convencoes:
 
 **Proibido no status:** credenciais, AccessCode, tokens, PDU, frames ou payloads.
 
-- O verificador recusa chaves contendo `password`, `senha`, `secret`, `token`, `credential`, `accesscode`, `payload`, `frame`, `rawhex` e `pdu`. Isso atende H10: "0 credenciais ou payloads sensiveis".
+- O verificador recusa chaves contendo `password`, `senha`, `secret`, `token`, `credential` ou `accesscode` (substring), e chaves com um **segmento** de nome igual a `payload(s)`, `frame`, `raw`, `pdu(s)`, `hex`, `rawhex`, `rawframe`, `rawpdu`, `payloadhex` ou `framehex` (segmentos por camelCase, `_`, `-` ou `.`). Contadores como `rtuDiscardedFrames`/`rtuStaleFrames` sao permitidos; `rawFrame`, `lastFrame`, `lastPayloadHex` nao. Isso atende H10: "0 credenciais ou payloads sensiveis". (FAB-0095: a regra por substring reprovou contadores reais e causou rollback.)
 - IP e porta do modem continuam, como hoje.
 
 ## 2. Topo do arquivo

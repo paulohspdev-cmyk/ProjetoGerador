@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 import time
 
@@ -25,7 +26,15 @@ FUTURE_TOLERANCE_S = 5         # relogio: status "do futuro" alem disso e invali
 FD_BUDGET = 0.75               # H12: pico <= 75% dos FDs efetivos
 LOOP_LAG_P95_MS = 20           # H08
 LOOP_LAG_MAX_MS = 150          # H08
-FORBIDDEN_KEY_PARTS = ("password", "senha", "secret", "token", "credential", "accesscode", "payload", "frame", "rawhex", "pdu")
+# Credenciais: substring (nunca ha contador legitimo com esses nomes).
+FORBIDDEN_KEY_PARTS = ("password", "senha", "secret", "token", "credential", "accesscode")
+# Payload/quadro: SEGMENTO exato do nome (camelCase, snake_case, kebab ou ponto), para nao
+# reprovar contadores como rtuDiscardedFrames/rtuStaleFrames (FAB-0095: falso positivo no
+# vm-smoke da 6e23bb80). "frames" (plural) e contagem; "frame" (singular) e conteudo.
+FORBIDDEN_KEY_SEGMENTS = frozenset((
+    "payload", "payloads", "frame", "raw", "pdu", "pdus", "hex",
+    "rawhex", "rawframe", "rawpdu", "payloadhex", "framehex",
+))
 
 PROCESS_KEYS = ("startedAt", "fds", "fdLimit", "tasks", "rssBytes", "loopLagMs", "statusWriteMs", "reloads", "reloadErrors")
 PORT_KEYS = ("sessions", "requests", "queue", "latencyMs", "lastValidResponseAt", "rapidClients")
@@ -66,11 +75,23 @@ def nullable(obj: dict, key: str, check, where: str, rep: Report, kind: str) -> 
         rep.error(f"{where}.{key}: deve ser {kind} ou null (recebido {value!r})")
 
 
+def key_segments(key) -> list[str]:
+    """Segmentos minusculos do nome: lastPayloadHex -> [last, payload, hex];
+    rtu_stale_frames -> [rtu, stale, frames]; lastRTUFrame -> [last, rtu, frame]."""
+    return [part.lower() for part in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", str(key))]
+
+
+def forbidden_key(key) -> bool:
+    low = str(key).lower().replace("_", "").replace("-", "").replace(".", "")
+    if any(part in low for part in FORBIDDEN_KEY_PARTS):
+        return True
+    return any(segment in FORBIDDEN_KEY_SEGMENTS for segment in key_segments(key))
+
+
 def scan_forbidden(node, path: str, rep: Report) -> None:
     if isinstance(node, dict):
         for key, value in node.items():
-            low = str(key).lower().replace("_", "")
-            if any(part in low for part in FORBIDDEN_KEY_PARTS):
+            if forbidden_key(key):
                 rep.error(f"{path}.{key}: chave proibida no status (credencial ou payload)")
             scan_forbidden(value, f"{path}.{key}", rep)
     elif isinstance(node, list):
