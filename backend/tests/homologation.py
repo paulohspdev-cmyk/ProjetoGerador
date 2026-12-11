@@ -147,3 +147,16 @@ alarms_fence = subprocess.run(
 )
 assert alarms_fence.returncode == 0, alarms_fence.stdout
 print("Alarmes: preservação por gerador e commit_guard (RCG-06 FAB-0071): OK")
+
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21): regra única de homologação de comando no pack.
+command_rule = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "command_homologation_rule.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert command_rule.returncode == 0, command_rule.stdout
+print("Regra única de homologação de comando no pack (RCG-07 FAB-0089): OK")

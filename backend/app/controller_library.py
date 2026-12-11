@@ -1,6 +1,9 @@
 import json
+import os
 import threading
+import time
 from collections import Counter
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -339,6 +342,99 @@ def _firmware_state(pack: dict | None) -> dict:
         "testedFirmware": tested,
         "firmwareMatrixComplete": bool(tested),
     }
+
+
+# RCG-07 FAB-0089 (Q01 B5 / E01 N21, H05) — PONTO ÚNICO da regra de homologação de comando.
+# Usado pela API (control.command_contract) e pela bridge (socket de controle).
+#
+# Operação normal: só "field_validated" libera a escrita.
+# "authorized_first_field_validation_pending" (BaseBox, InteliLite 4 AMF 25, InteliCompact NT)
+# só libera dentro de um MODO DE VALIDAÇÃO EM CAMPO explícito: por gerador, com expiração,
+# ligado por configuração e desligado por padrão (revisão Q01 FAB-0092-REVISAO-LOCAL-01, ordem do
+# diretor sec. 13: não liberar modelo não homologado). Cada uso é auditado pelo chamador.
+#   RC_FIELD_VALIDATION_WINDOWS="<generator_id>@<expiração ISO-8601 UTC>[,...]"
+#   ex.: gen-abc123@2026-12-11T18:00:00Z
+# Entrada sem expiração, ilegível, vencida ou com expiração além de
+# FIELD_VALIDATION_WINDOW_MAX_SECONDS no futuro é ignorada (fail-closed).
+# Qualquer outro fieldState ("pending", "lab_path_prepared_...", ausente) bloqueia sempre.
+COMMAND_FIELD_STATE_VALIDATED = "field_validated"
+COMMAND_FIELD_STATE_FIRST_VALIDATION = "authorized_first_field_validation_pending"
+FIELD_VALIDATION_WINDOWS_ENV = "RC_FIELD_VALIDATION_WINDOWS"
+FIELD_VALIDATION_WINDOW_MAX_SECONDS = 72 * 3600
+
+
+def field_validation_windows(raw: str | None = None, now: float | None = None) -> dict[str, float]:
+    """Janelas válidas {generator_id: expiração epoch}. Sem configuração: vazio (desligado)."""
+    raw = os.environ.get(FIELD_VALIDATION_WINDOWS_ENV, "") if raw is None else raw
+    now = time.time() if now is None else now
+    windows: dict[str, float] = {}
+    for item in str(raw or "").split(","):
+        generator_id, sep, expiry = item.strip().partition("@")
+        generator_id = generator_id.strip()
+        if not generator_id or not sep:
+            continue
+        try:
+            parsed = datetime.fromisoformat(expiry.strip().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            continue
+        expires_at = parsed.timestamp()
+        if now < expires_at <= now + FIELD_VALIDATION_WINDOW_MAX_SECONDS:
+            windows[generator_id] = expires_at
+    return windows
+
+
+def command_homologation_decision(
+    pack: dict | None,
+    action: object,
+    generator_id: object = None,
+    *,
+    windows: dict[str, float] | None = None,
+) -> dict:
+    """Decisão da regra: {"allowed", "reason", "mode": "normal"|"field_validation", "expiresAt"}.
+
+    Exige no próprio pack ``capabilities[ação] is True`` e contrato em ``commands[ação]``; o
+    fieldState decide o modo. Gate de ambiente e allowlist nunca substituem a regra.
+    """
+    action = str(action or "").strip().lower()
+    label = action.upper() or "-"
+
+    def blocked(reason: str) -> dict:
+        return {"allowed": False, "reason": reason, "mode": None, "expiresAt": None}
+
+    if not pack:
+        return blocked("Controller Pack não encontrado")
+    if dict(pack.get("capabilities") or {}).get(action) is not True:
+        return blocked(f"capability de comando {label} desligada no Controller Pack")
+    commands = pack.get("commands") or {}
+    if not isinstance(commands, dict) or not isinstance(commands.get(action), dict):
+        return blocked(f"Controller Pack sem contrato de comando {label} (commands vazio)")
+    candidate = dict((pack.get("homologationCandidates") or {}).get(action) or {})
+    field_state = str(candidate.get("fieldState") or "").strip()
+    if field_state == COMMAND_FIELD_STATE_VALIDATED:
+        return {"allowed": True, "reason": None, "mode": "normal", "expiresAt": None}
+    if field_state == COMMAND_FIELD_STATE_FIRST_VALIDATION:
+        windows = field_validation_windows() if windows is None else windows
+        expires_at = windows.get(str(generator_id or ""))
+        if expires_at:
+            return {"allowed": True, "reason": None, "mode": "field_validation", "expiresAt": expires_at}
+        return blocked(
+            f"{label} sem validação em campo concluída (fieldState={field_state}); só liberado em "
+            f"modo de validação em campo configurado para este gerador ({FIELD_VALIDATION_WINDOWS_ENV})"
+        )
+    return blocked(
+        f"validação em campo de {label} não registrada no Controller Pack "
+        f"(fieldState={field_state or 'ausente'})"
+    )
+
+
+def command_homologation_block(
+    pack: dict | None, action: object, generator_id: object = None
+) -> str | None:
+    """Motivo do bloqueio de ``action`` pela regra única, ou None se a escrita é permitida."""
+    decision = command_homologation_decision(pack, action, generator_id)
+    return None if decision["allowed"] else decision["reason"]
 
 
 def command_firmware_approval(pack: dict | None, firmware: object) -> tuple[bool, str]:
