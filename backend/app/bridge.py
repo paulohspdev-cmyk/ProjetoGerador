@@ -1078,6 +1078,36 @@ def log(message):
     print(f"[rapid-bridge] {message}", flush=True)
 
 
+# FAB-0106 A3: frames descartados (tid/Unit de outra requisição) chegam no ritmo que o PEER
+# quiser. Uma linha por frame enchia o journal e segurava o loop (5000 linhas numa transação).
+DISCARD_LOG_INTERVAL_SECONDS = 10.0
+# Acima disto numa só transação MBAP não há resposta correlacionável: perda de enquadramento.
+MAX_DISCARDED_FRAMES_PER_TRANSACTION = 64
+
+
+class DiscardLog:
+    """Log agregado de descartes: 1ª ocorrência e depois no máximo 1 linha por intervalo."""
+
+    def __init__(self, interval: float = DISCARD_LOG_INTERVAL_SECONDS):
+        self.interval = float(interval)
+        self.total = 0
+        self.suppressed = 0
+        self.last_at = None
+
+    def record(self, message: str) -> None:
+        self.total += 1
+        now = time.monotonic()
+        if self.last_at is not None and now - self.last_at < self.interval:
+            self.suppressed += 1
+            return
+        suffix = f" (total {self.total}"
+        if self.suppressed:
+            suffix += f"; {self.suppressed} omitidos nos últimos {now - self.last_at:.0f}s"
+        self.last_at = now
+        self.suppressed = 0
+        log(message + suffix + ")")
+
+
 async def close_writer(writer, timeout=None):
     """Fecha um StreamWriter sem esperar indefinidamente pelo peer; aborta no limite."""
     if writer is None:
@@ -1825,6 +1855,8 @@ class BridgePort:
         self.unsolicited_bytes = 0
         self.unsolicited_events = 0
         self.framing_losses = 0
+        self.discarded_frames = 0
+        self._discard_log = DiscardLog()
 
     async def _discard_unsolicited(self, reader) -> None:
         """Descarta, sem derrubar a sessão, o que chegou antes do envio (nada foi pedido)."""
@@ -1987,6 +2019,7 @@ class BridgePort:
             reader, writer, generation = self.remote_reader, self.remote_writer, self.session_generation
             if reader is None:
                 raise ConnectionError("modem desconectado")
+        discarded = 0
         while True:
             self._require_session(reader, writer, generation)
             remaining = deadline - loop.time()
@@ -2008,7 +2041,18 @@ class BridgePort:
             self.bytes_rx += len(pdu)
             self.last_rx_at = int(time.time())
             if tid != expected_tid or unit != expected_unit:
-                log(f"porta {self.remote_port}: descartado frame atrasado tid={tid} unit={unit}; esperado tid={expected_tid} unit={expected_unit}")
+                self.discarded_frames += 1
+                discarded += 1
+                self._discard_log.record(
+                    f"porta {self.remote_port}: descartado frame atrasado tid={tid} unit={unit}; "
+                    f"esperado tid={expected_tid} unit={expected_unit}"
+                )
+                if discarded >= MAX_DISCARDED_FRAMES_PER_TRANSACTION:
+                    self.framing_losses += 1
+                    raise ValueError(
+                        f"MBAP remoto: {discarded} frames de outra requisição numa só transação; "
+                        "enquadramento perdido"
+                    )
                 continue
             if request_pdu is not None:
                 validate_response_shape(request_pdu, pdu)
