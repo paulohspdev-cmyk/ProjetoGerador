@@ -31,18 +31,22 @@ export PYTHONPATH="${BASE}/backend"
 TESTS=(
   smoke.py
   session_inventory.py
+  bridge_readonly_check.py
   rapid_overlay_resilience.py
   connectivity_evidence.py
   network_discovery.py
   reconfigure_transaction.py
   domain_v3.py
+  deploy_bridge_restart_graph.py
   industrial_v3.py
   power_topology.py
   control_multi_device.py
   homologation.py
   production_hardening.py
   provision_timeout.py
+  bridge_metrics_contract.py
   audit_regressions.py
+  bridge_service_unit.py
 )
 
 for test_file in "${TESTS[@]}"; do

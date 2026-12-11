@@ -255,3 +255,33 @@ async def main():
 
 asyncio.run(main())
 print("RC Geradores bridge stop/isolamento por porta (B01/A06): OK")
+
+# RCG-07 Setor 4 (1): keepalive TCP nas sessões do modem (processo separado).
+import subprocess as _ka_subprocess  # noqa: E402
+import sys as _ka_sys  # noqa: E402
+
+_ka = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_keepalive.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _ka.returncode == 0, _ka.stdout
+print("Keepalive TCP nas sessões do modem (RCG-07 Setor 4.1): OK")
+
+# RCG-07 Setor 4 (2) / I1: prazo em drain e na fila da porta (processo separado).
+_i1 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_drain_deadline.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _i1.returncode == 0, _i1.stdout
+print("Prazo em drain e na fila da porta (RCG-07 Setor 4.2 / I1): OK")
+
+# RCG-07 Setor 4 (3) / I2-M03-N09: admissão sem resíduo (processo separado).
+_i2 = _ka_subprocess.run(
+    [_ka_sys.executable, str(Path(__file__).resolve().parent / "bridge_admission_residue.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_ka_subprocess.PIPE,
+    stderr=_ka_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _i2.returncode == 0, _i2.stdout
+print("Admissão sem resíduo e _attempts com expiração (RCG-07 Setor 4.3): OK")
