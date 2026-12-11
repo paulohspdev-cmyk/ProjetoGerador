@@ -515,6 +515,214 @@ class RotateRapidSecretsTest(unittest.TestCase):
             )
             self.assertEqual(ctrl3.active, initial)
 
+    def test_ancestral_symlink_and_realpath_escape_rejected(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_anc_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            outside_dir = base / "outside_scada"
+            outside_dir.mkdir(parents=True, exist_ok=True)
+            paths = _create_local_rapid_copy(scada_root)
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            backup_dir = Path(res["backupDir"])
+
+            # 1) Ancestral 2 níveis acima (ScadaServer, avô de ScadaServerConfig.xml) é symlink -> recusado
+            orig_is_symlink = Path.is_symlink
+
+            def fake_grandparent_symlink(self_path: Path) -> bool:
+                if self_path.name == "ScadaServer":
+                    return True
+                return orig_is_symlink(self_path)
+
+            with patch.object(Path, "is_symlink", fake_grandparent_symlink):
+                with self.assertRaises(ValueError):
+                    rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+                with self.assertRaises(ValueError):
+                    rot.restore_backup(backup_dir, paths=paths, backup_root=backup_root)
+
+            # 2) realpath escapando da raiz esperada -> recusado
+            orig_realpath = rot.os.path.realpath
+
+            def fake_realpath(p: str) -> str:
+                if str(p).endswith("ScadaServerConfig.xml"):
+                    return str(outside_dir / "ScadaServerConfig.xml")
+                return orig_realpath(p)
+
+            with patch.object(rot.os.path, "realpath", fake_realpath):
+                with self.assertRaises(ValueError):
+                    rot.restore_backup(backup_dir, paths=paths, backup_root=backup_root)
+
+    def test_cli_real_auth_verifier_fail_closed_and_success(self) -> None:
+        from unittest.mock import patch
+
+        class FakeCtrl:
+            def __init__(self, initially_active: set[str], on_start=None) -> None:
+                self.active = set(initially_active)
+                self.on_start = on_start
+
+            def is_active(self, service: str) -> bool:
+                return service in self.active
+
+            def stop(self, service: str) -> None:
+                self.active.discard(service)
+
+            def start(self, service: str) -> None:
+                self.active.add(service)
+                if self.on_start:
+                    self.on_start(service)
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_auth_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            log_root = base / "logs"
+            for comp in ("ScadaServer", "ScadaComm", "ScadaWeb"):
+                (log_root / comp / "Log").mkdir(parents=True, exist_ok=True)
+            srv_log = log_root / "ScadaServer" / "Log" / "ScadaServer.log"
+            comm_log = log_root / "ScadaComm" / "Log" / "ScadaComm.log"
+            web_log = log_root / "ScadaWeb" / "Log" / "ScadaWeb.log"
+            srv_log.write_text("old session before rotation\n", encoding="utf-8")
+            comm_log.write_text("old comm log\n", encoding="utf-8")
+            web_log.write_text("old web log\n", encoding="utf-8")
+
+            paths = _create_local_rapid_copy(scada_root)
+            before_sha = {label: hashlib.sha256(p.read_bytes()).hexdigest() for label, p in paths.all_files()}
+            initial = {"scadaserver6.service", "scadacomm6.service", "scadaweb6.service"}
+
+            # 1) Sem evidência de autenticação nos logs após start -> CLI falha (rc=1), faz rollback e religa
+            ctrl_no_auth = FakeCtrl(initial)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl_no_auth):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--log-root", str(log_root),
+                        "--rapid-reader", str(base / "nonexistent-reader"),
+                        "--auth-timeout", "0.2",
+                        "--apply",
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertIn("autenticação pós-subida não confirmada", buf_err.getvalue())
+            self.assertEqual(ctrl_no_auth.active, initial)
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+            # 2) Erro explícito 'Invalid credentials' no log pós-subida -> falha imediata + rollback + religa
+            def write_auth_error(svc: str) -> None:
+                if svc == "scadacomm6.service":
+                    with comm_log.open("a", encoding="utf-8") as fh:
+                        fh.write("2026-12-11 Error: Invalid credentials\n")
+
+            ctrl_err = FakeCtrl(initial, on_start=write_auth_error)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl_err):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--log-root", str(log_root),
+                        "--rapid-reader", str(base / "nonexistent-reader"),
+                        "--auth-timeout", "0.5",
+                        "--apply",
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertIn("invalid credentials", buf_err.getvalue().lower())
+            self.assertEqual(ctrl_err.active, initial)
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+            # 3) Evidência real pós-subida nos logs de Comm e Web -> CLI retorna rc=0 com authCheck confirmado
+            def write_auth_ok(svc: str) -> None:
+                if svc == "scadacomm6.service":
+                    with comm_log.open("a", encoding="utf-8") as fh:
+                        fh.write("2026-12-11 ScadaComm connected to server and logged in\n")
+                elif svc == "scadaweb6.service":
+                    with web_log.open("a", encoding="utf-8") as fh:
+                        fh.write("2026-12-11 User ScadaWeb is successfully authenticated\n")
+
+            ctrl_ok = FakeCtrl(initial, on_start=write_auth_ok)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl_ok):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--log-root", str(log_root),
+                        "--rapid-reader", str(base / "nonexistent-reader"),
+                        "--auth-timeout", "1.0",
+                        "--apply",
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 0, buf_err.getvalue())
+            payload = json.loads(buf_out.getvalue())
+            self.assertTrue(payload["authCheck"]["commAuthenticated"])
+            self.assertTrue(payload["authCheck"]["webAuthenticated"])
+            self.assertEqual(ctrl_ok.active, initial)
+
+    def test_rollback_restart_services_never_leaves_services_stopped_on_failure(self) -> None:
+        from unittest.mock import patch
+
+        class FakeCtrl:
+            def __init__(self, initially_active: set[str]) -> None:
+                self.active = set(initially_active)
+                self.events: list[tuple[str, str]] = []
+
+            def is_active(self, service: str) -> bool:
+                return service in self.active
+
+            def stop(self, service: str) -> None:
+                self.events.append(("stop", service))
+                self.active.discard(service)
+
+            def start(self, service: str) -> None:
+                self.events.append(("start", service))
+                self.active.add(service)
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_rb_svc_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            backup_dir = Path(res["backupDir"])
+            initial = {"scadaserver6.service", "scadacomm6.service", "scadaweb6.service"}
+
+            # 1) Falha na validação (SHA-256 corrompido): serviços NEM chegam a parar e CLI sai != 0
+            (backup_dir / "ScadaWebConfig.xml").write_bytes(b"tampered")
+            ctrl1 = FakeCtrl(initial)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl1):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--rollback", str(backup_dir),
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(ctrl1.active, initial)
+            self.assertEqual(ctrl1.events, [])  # nem parou!
+
+            # 2) Backup íntegro, mas falha durante escrita DEPOIS de parar os serviços -> religa todos e levanta erro
+            res2 = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            valid_backup2 = Path(res2["backupDir"])
+            ctrl2 = FakeCtrl(initial)
+            with self.assertRaises(RuntimeError):
+                rot.rollback_rapid_secrets(
+                    valid_backup2,
+                    paths=paths,
+                    backup_root=backup_root,
+                    restart_services=True,
+                    service_controller=ctrl2,
+                    _inject_write_failure=True,
+                )
+            self.assertEqual(ctrl2.active, initial)  # todos religados!
+
 
 if __name__ == "__main__":
     unittest.main()
