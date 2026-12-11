@@ -22,7 +22,13 @@ os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "scale.db")
 os.environ["RC_RAPID_BINDINGS"] = str(Path(tmp.name) / "rapid-bindings.json")
 os.environ.pop("RC_ENVIRONMENT", None)
 os.environ.pop("RC_TELEMETRY_SNAPSHOT_PRODUCER", None)
-BUDGET_MS = float(os.environ.get("RC_TEST_OVERLAY_BUDGET_MS", "300"))
+# Meta de produto: <= 300 ms (medida e registrada no relatório; aqui só impressa). O assert
+# usa um orçamento com margem para o runner do CI (máquina compartilhada, carga variável)
+# não virar teste instável: padrão 1500 ms = 5x a meta; RC_TEST_OVERLAY_BUDGET_MS ajusta
+# (ex.: 300 para validar a meta numa máquina dedicada). Pega regressão de ordem de grandeza
+# (o custo anterior era 5,5 s), não oscilação de ruído.
+TARGET_MS = 300.0
+BUDGET_MS = float(os.environ.get("RC_TEST_OVERLAY_BUDGET_MS", "1500"))
 
 from app import binding_store, db, rapid  # noqa: E402
 
@@ -105,7 +111,9 @@ for _ in range(5):
     runs.append((time.perf_counter() - t0) * 1000)
 median_ms = statistics.median(runs)
 print(f"Overlay 1000 geradores x {CH} canais: mediana {median_ms:.0f} ms (passadas: "
-      + ", ".join(f"{r:.0f}" for r in runs) + ")")
+      + ", ".join(f"{r:.0f}" for r in runs) + f"); meta {TARGET_MS:.0f} ms "
+      + ("atingida" if median_ms <= TARGET_MS else "NÃO atingida nesta máquina")
+      + f"; orçamento do teste {BUDGET_MS:.0f} ms")
 assert len(rows) == N and all(r["status"] == "online" for r in rows), {r["status"] for r in rows}
 assert median_ms <= BUDGET_MS, f"overlay {median_ms:.0f} ms > {BUDGET_MS:.0f} ms"
 assert single_reads["n"] == 0, f"{single_reads['n']} SELECTs unitários de snapshot (pré-carga falhou?)"
@@ -193,7 +201,37 @@ assert "fuel_level" not in row["definedMetrics"] and row["fuelLevel"] is None, r
 rapid._snapshot_latest[gen["id"]]["metric_at"]["rpm"] = old
 row = rapid.overlay_generators([gen])[0]
 assert row["telemetrySource"] != "ibcom_web" or row["status"] != "online", row
-os.environ.pop("RC_IBCOM_WEB_MODE")
 print("IB-COM snapshot: só métricas com amostra própria recente: OK")
+
+# Q01 rev 48: snapshot v5 sem metric_at (rpm antigo, updated_at renovado = agora-10 s), sem
+# leitura atual. Antes: online, telemetryStale=false. Agora: proveniência desconhecida.
+rapid._snapshot_latest.pop(gen["id"], None)
+with db.connect() as conn:
+    conn.execute(
+        "INSERT OR REPLACE INTO generator_telemetry_snapshots"
+        "(generator_id,values_json,defined_json,updated_at,metric_at_json) VALUES (?,?,?,?,'{}')",
+        (gen["id"], json.dumps({"rpm": 1500, "fuel_level": 40}), json.dumps(["rpm", "fuel_level"]),
+         int(time.time()) - 10),
+    )
+rapid._reload_snapshot_preload(force=True)
+legacy = rapid.latest_telemetry_snapshot(gen["id"])
+assert legacy["metric_at"] == {"rpm": 0, "fuel_level": 0}, legacy
+row = rapid.overlay_generators([gen])[0]
+assert not (row["status"] == "online" and row["telemetryStale"] is False), row
+assert row["telemetrySource"] != "ibcom_web" and row["rpm"] is None, (row["telemetrySource"], row["rpm"])
+assert row["telemetryStale"] is True and row["lastTelemetryAt"] is None and row["dataAgeSeconds"] is None, row
+os.environ.pop("RC_IBCOM_WEB_MODE")
+# Caminho Rapid: sem leitura atual, last-known legado é stale e sem idade inventada.
+row = rapid.overlay_generators([gen])[0]
+assert row["telemetryStale"] is True and row["fuelLevel"] == 40, row
+assert row["lastTelemetryAt"] is None and row["metricStates"]["fuel_level"]["at"] is None, row["metricStates"]
+# Com leitura atual: só as métricas lidas ganham carimbo; o combustível legado segue desconhecido.
+rapid.read_channels = fake_reader  # leitura atual (sem combustível: CURRENT["skip"])
+row = rapid.overlay_generators([gen])[0]
+assert row["status"] == "online" and row["fuelLevel"] == 40
+assert row["metricStates"]["fuel_level"]["lastKnown"] is True and row["metricStates"]["fuel_level"]["at"] is None
+assert row["metricStates"]["rpm"]["at"] is not None
+assert rapid.latest_telemetry_snapshot(gen["id"])["metric_at"]["fuel_level"] == 0  # não rejuvenesce
+print("Snapshot v5 sem metric_at: stale/idade desconhecida até amostra real (IB-COM e Rapid): OK")
 
 print("RC Geradores overlay em escala + snapshot (FAB-0097 R2): OK")

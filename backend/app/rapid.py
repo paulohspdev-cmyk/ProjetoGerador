@@ -454,14 +454,32 @@ def snapshot_producer() -> bool:
     return _main_module_name() == "app.worker"
 
 
-def _normalized_metric_at(values: dict, metric_at, updated_at: int) -> dict[str, int]:
+# Carimbo 0 = proveniência DESCONHECIDA (snapshot anterior à v6): nunca é tratado como
+# recente; a métrica fica stale até chegar amostra real (Q01 rev 48).
+UNKNOWN_METRIC_AT = 0
+
+
+def _known_at(stamp) -> int | None:
+    """Carimbo utilizável (> 0) ou None quando a proveniência é desconhecida."""
+    try:
+        value = int(stamp)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value > UNKNOWN_METRIC_AT else None
+
+
+def _normalized_metric_at(values: dict, metric_at, updated_at: int, *, missing=None) -> dict[str, int]:
+    """``missing``: carimbo de métrica sem carimbo informado. Na amostra do próprio chamador é
+    ``updated_at``; em snapshot lido (memória/banco) é desconhecido."""
+    fallback = updated_at if missing is None else missing
     stamps: dict[str, int] = {}
     for key in values:
         raw = (metric_at or {}).get(key)
-        try:
-            stamps[key] = min(int(raw), updated_at) if raw is not None else updated_at
-        except (TypeError, ValueError, OverflowError):
-            stamps[key] = updated_at
+        if raw is None:
+            stamps[key] = fallback
+            continue
+        known = _known_at(raw)
+        stamps[key] = min(known, updated_at) if known is not None else UNKNOWN_METRIC_AT
     return stamps
 
 
@@ -488,7 +506,9 @@ def _copy_snapshot(item: dict) -> dict:
         "values": values,
         "defined": list(item.get("defined") or []),
         "updated_at": updated_at,
-        "metric_at": _normalized_metric_at(values, item.get("metric_at"), updated_at),
+        "metric_at": _normalized_metric_at(
+            values, item.get("metric_at"), updated_at, missing=UNKNOWN_METRIC_AT
+        ),
     }
 
 
@@ -1047,7 +1067,7 @@ def _frontend_generator(
             "unit": units.get(key),
             "lastKnown": key in stale_metrics or bool(telemetry_stale and key in values),
             # FAB-0097 R2: carimbo real da amostra desta métrica (None se desconhecido).
-            "at": (metric_at or {}).get(key) if key in values else None,
+            "at": _known_at((metric_at or {}).get(key)) if key in values else None,
         }
         for key in configured_metrics
     }
@@ -1194,7 +1214,8 @@ def _overlay_generators_body(generators):
 
         def last_known():
             """(valores, definidos, carimbo do mais antigo exibido); carimbo por métrica em
-            last_known_at. Sem valor exibido, o carimbo é o do último snapshot."""
+            last_known_at. Sem valor exibido, o carimbo é o do último snapshot. Algum valor
+            de proveniência desconhecida: carimbo None (idade desconhecida, nunca recente)."""
             last_known_at.clear()
             if not snapshot:
                 return {}, [], None
@@ -1227,11 +1248,12 @@ def _overlay_generators_body(generators):
                 ):
                     continue
                 values[key] = value
-                last_known_at[key] = int(snapshot["metric_at"].get(key, snapshot["updated_at"]))
+                last_known_at[key] = int(snapshot["metric_at"].get(key, UNKNOWN_METRIC_AT))
             defined = [key for key in snapshot["defined"] if key in values]
             if last_known_at:
-                return values, defined, min(last_known_at.values())
-            return values, defined, snapshot["updated_at"]
+                stamps = [_known_at(at) for at in last_known_at.values()]
+                return values, defined, None if None in stamps else min(stamps)
+            return values, defined, _known_at(snapshot["updated_at"])
 
         if not generator.get("enabled"):
             health.update({"controller": "unknown", "telemetry": "not_configured"})
@@ -1292,7 +1314,8 @@ def _overlay_generators_body(generators):
                 fresh = {
                     key: value
                     for key, value in (snapshot.get("values") or {}).items()
-                    if 0 <= now_epoch - snapshot["metric_at"].get(key, snapshot["updated_at"]) <= stale_after
+                    if _known_at(snapshot["metric_at"].get(key)) is not None
+                    and 0 <= now_epoch - snapshot["metric_at"][key] <= stale_after
                 }
                 if fresh:
                     web_metric_at = {key: snapshot["metric_at"][key] for key in fresh}
@@ -1482,7 +1505,7 @@ def _overlay_generators_body(generators):
             # FAB-0097 R2: last-known herdado guarda o PRÓPRIO carimbo e fica fora de
             # "defined"; só a leitura atual recebe o carimbo desta amostra.
             snapshot_metric_at = {
-                key: (telemetry_at if key in values else last_known_at.get(key, _previous_at or telemetry_at))
+                key: (telemetry_at if key in values else last_known_at.get(key, UNKNOWN_METRIC_AT))
                 for key in snapshot_values
             }
             queue_telemetry_snapshot(
