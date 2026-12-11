@@ -8,9 +8,12 @@ SERVER_SERVICE = "scadaserver6.service"
 SERVICES = (COMM_SERVICE, SERVER_SERVICE)
 
 
-def _run(action: str, service: str, *, check: bool = True) -> subprocess.CompletedProcess:
+def _run(
+    action: str, service: str, *, check: bool = True, no_block: bool = False
+) -> subprocess.CompletedProcess:
+    # no_block: só enfileira o job no systemd e volta (o job segue mesmo se o processo morrer).
     return subprocess.run(
-        ["systemctl", action, service],
+        ["systemctl", "--no-block", action, service] if no_block else ["systemctl", action, service],
         check=check,
         capture_output=True,
         text=True,
@@ -31,19 +34,25 @@ def ensure_stopped_for_mutation() -> None:
         )
 
 
-def restore_after_mutation(state: dict[str, bool]) -> None:
-    """Restaura somente os serviços que estavam ativos antes da mutação."""
+def restore_after_mutation(state: dict[str, bool], *, no_block: bool = False) -> None:
+    """Restaura somente os serviços que estavam ativos antes da mutação.
+
+    FAB-0109 M7: ``no_block=True`` (interrupção por sinal) só enfileira os jobs no systemd, sem
+    esperar: o provision_service manda SIGKILL poucos segundos depois do SIGTERM, e um job já
+    enfileirado é concluído pelo systemd mesmo com o processo morto.
+    """
     errors: list[str] = []
     if state.get(SERVER_SERVICE):
         try:
-            _run("start", SERVER_SERVICE, check=True)
-            time.sleep(2)
+            _run("start", SERVER_SERVICE, check=True, no_block=no_block)
+            if not no_block:
+                time.sleep(2)
         except subprocess.CalledProcessError as exc:
             errors.append(f"{SERVER_SERVICE}: {exc.stderr.strip() or exc}")
     if state.get(COMM_SERVICE):
         try:
             # restart também cobre o raro caso em que uma dependência o reativou.
-            _run("restart", COMM_SERVICE, check=True)
+            _run("restart", COMM_SERVICE, check=True, no_block=no_block)
         except subprocess.CalledProcessError as exc:
             errors.append(f"{COMM_SERVICE}: {exc.stderr.strip() or exc}")
     if errors:
