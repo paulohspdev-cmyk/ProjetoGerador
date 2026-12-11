@@ -10,7 +10,7 @@ import time
 
 from . import db
 
-LATEST_SCHEMA_VERSION = 5
+LATEST_SCHEMA_VERSION = 6
 
 _REQUIRED_BASELINE_TABLES = {
     "generators",
@@ -118,12 +118,42 @@ def _generator_power_topology_v5(conn) -> None:
     )
 
 
+def _telemetry_snapshot_metric_at_v6(conn) -> None:
+    """FAB-0097 R2: carimbo por métrica no snapshot (last-known não herda carimbo novo).
+
+    Idempotente e transacional: o sqlite3 do Python não abre transação para DDL, então o
+    ALTER seria efetivado sozinho e uma falha ao registrar a versão deixaria o schema
+    parcialmente aplicado. BEGIN IMMEDIATE explícito: ALTER e o INSERT em schema_migrations
+    (feito por run_migrations nesta mesma transação) entram ou saem juntos. Linhas existentes
+    ficam com '{}' = proveniência desconhecida (stale até a próxima amostra real).
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "generator_telemetry_snapshots" not in tables:
+        return
+    columns = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(generator_telemetry_snapshots)").fetchall()
+    }
+    if "metric_at_json" in columns:
+        return
+    conn.execute(
+        "ALTER TABLE generator_telemetry_snapshots "
+        "ADD COLUMN metric_at_json TEXT NOT NULL DEFAULT '{}'"
+    )
+
+
 _MIGRATIONS = {
     1: _baseline_v1,
     2: _operator_role_v2,
     3: _generator_nominal_power_v3,
     4: _generator_fuel_capacity_v4,
     5: _generator_power_topology_v5,
+    6: _telemetry_snapshot_metric_at_v6,
 }
 
 

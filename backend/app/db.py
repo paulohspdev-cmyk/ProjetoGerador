@@ -110,6 +110,7 @@ def init_db():
                 values_json TEXT NOT NULL DEFAULT '{}',
                 defined_json TEXT NOT NULL DEFAULT '[]',
                 updated_at INTEGER NOT NULL,
+                metric_at_json TEXT NOT NULL DEFAULT '{}',
                 FOREIGN KEY(generator_id) REFERENCES generators(id) ON DELETE CASCADE
             );
             """
@@ -735,17 +736,18 @@ def delete_generator(generator_id, actor="system"):
     return True
 
 
-def get_telemetry_snapshot(generator_id):
-    try:
-        with connect() as conn:
-            row = conn.execute(
-                "SELECT values_json, defined_json, updated_at FROM generator_telemetry_snapshots WHERE generator_id=?",
-                (generator_id,),
-            ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    if not row:
-        return None
+# FAB-0097 R2: cada métrica do snapshot carrega o próprio carimbo (metric_at_json). Um
+# last-known carregado de uma amostra antiga NÃO ganha o carimbo da amostra atual: antes o
+# snapshot inteiro era regravado com updated_at novo e o valor velho parecia recente.
+# Carimbo 0 = proveniência DESCONHECIDA (linha anterior à v6, ou banco ainda sem a coluna): o
+# updated_at legado não prova a idade de nenhuma métrica (o código antigo o renovava ao
+# regravar valor velho), então a métrica fica stale até chegar amostra real.
+UNKNOWN_METRIC_AT = 0
+_SNAPSHOT_COLUMNS = "generator_id, values_json, defined_json, updated_at, metric_at_json"
+_SNAPSHOT_COLUMNS_LEGACY = "generator_id, values_json, defined_json, updated_at, '{}' AS metric_at_json"
+
+
+def _snapshot_from_row(row) -> dict | None:
     try:
         values = json.loads(row["values_json"])
         defined = json.loads(row["defined_json"])
@@ -753,14 +755,73 @@ def get_telemetry_snapshot(generator_id):
         return None
     if not isinstance(values, dict) or not isinstance(defined, list):
         return None
-    return {"values": values, "defined": defined, "updated_at": int(row["updated_at"])}
+    updated_at = int(row["updated_at"])
+    try:
+        raw_at = json.loads(row["metric_at_json"] or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raw_at = {}
+    metric_at: dict[str, int] = {}
+    for key in values:
+        try:
+            stamp = int((raw_at or {}).get(key)) if isinstance(raw_at, dict) else None
+        except (TypeError, ValueError, OverflowError):
+            stamp = None
+        # Sem carimbo próprio (linha anterior à v6): proveniência desconhecida, nunca updated_at.
+        metric_at[str(key)] = (
+            min(stamp, updated_at) if stamp is not None and stamp > 0 else UNKNOWN_METRIC_AT
+        )
+    return {"values": values, "defined": defined, "updated_at": updated_at, "metric_at": metric_at}
 
 
-def save_telemetry_snapshot(
-    generator_id, values, defined=None, updated_at=None, *, merge_existing=False
-):
+def _select_snapshots(conn, where: str = "", params: tuple = ()) -> list:
+    try:
+        return conn.execute(
+            f"SELECT {_SNAPSHOT_COLUMNS} FROM generator_telemetry_snapshots {where}", params
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "metric_at_json" not in str(exc):
+            raise
+        # Banco ainda sem a migração v6 (ex.: worker lendo antes do ExecStartPre da API).
+        return conn.execute(
+            f"SELECT {_SNAPSHOT_COLUMNS_LEGACY} FROM generator_telemetry_snapshots {where}", params
+        ).fetchall()
+
+
+def get_telemetry_snapshot(generator_id):
+    try:
+        with connect() as conn:
+            rows = _select_snapshots(conn, "WHERE generator_id=?", (generator_id,))
+    except sqlite3.OperationalError:
+        return None
+    return _snapshot_from_row(rows[0]) if rows else None
+
+
+def list_telemetry_snapshots() -> dict[str, dict]:
+    """Todos os snapshots numa única consulta (pré-carga do overlay; evita 1 SELECT por gerador).
+
+    Falha de leitura PROPAGA: o chamador distingue "nenhum snapshot" de "não consegui ler" e
+    não transforma erro em ausência de last-known.
+    """
+    with connect() as conn:
+        rows = _select_snapshots(conn)
+    result: dict[str, dict] = {}
+    for row in rows:
+        snapshot = _snapshot_from_row(row)
+        if snapshot is not None:
+            result[str(row["generator_id"])] = snapshot
+    return result
+
+
+def _has_metric_at_column(conn) -> bool:
+    return any(
+        str(row[1]) == "metric_at_json"
+        for row in conn.execute("PRAGMA table_info(generator_telemetry_snapshots)").fetchall()
+    )
+
+
+def _save_snapshot(conn, generator_id, values, defined, updated_at, metric_at, merge_existing, has_metric_at):
     if not values:
-        return
+        return False
     timestamp = int(updated_at or time.time())
     safe_values = {
         str(key): value
@@ -768,23 +829,49 @@ def save_telemetry_snapshot(
         if isinstance(value, (int, float)) and not isinstance(value, bool)
     }
     if not safe_values:
-        return
+        return False
     metric_names = sorted(set(defined or safe_values.keys()))
-    with connect() as conn:
+    stamps: dict[str, int] = {}
+    for key in safe_values:
+        raw = (metric_at or {}).get(key)
+        try:
+            # Sem carimbo informado: amostra do próprio chamador (timestamp). Carimbo <= 0:
+            # desconhecido, preservado como tal (não rejuvenesce na regravação).
+            stamps[key] = (
+                timestamp if raw is None else max(UNKNOWN_METRIC_AT, min(int(raw), timestamp))
+            )
+        except (TypeError, ValueError, OverflowError):
+            stamps[key] = UNKNOWN_METRIC_AT
+    if merge_existing:
         current = conn.execute(
-            "SELECT values_json, defined_json FROM generator_telemetry_snapshots WHERE generator_id=?",
+            f"SELECT {_SNAPSHOT_COLUMNS if has_metric_at else _SNAPSHOT_COLUMNS_LEGACY} "
+            "FROM generator_telemetry_snapshots WHERE generator_id=?",
             (generator_id,),
         ).fetchone()
-        if current and merge_existing:
-            try:
-                previous_values = json.loads(current["values_json"])
-                previous_defined = json.loads(current["defined_json"])
-                if isinstance(previous_values, dict):
-                    safe_values = {**previous_values, **safe_values}
-                if isinstance(previous_defined, list):
-                    metric_names = sorted(set(previous_defined) | set(metric_names))
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
+        previous = _snapshot_from_row(current) if current else None
+        if previous:
+            for key, value in previous["values"].items():
+                if key not in safe_values:
+                    safe_values[key] = value
+                    stamps[key] = previous["metric_at"].get(key, UNKNOWN_METRIC_AT)
+            metric_names = sorted(set(previous["defined"]) | set(metric_names))
+    values_json = json.dumps(safe_values, separators=(",", ":"), sort_keys=True)
+    defined_json = json.dumps(metric_names, separators=(",", ":"))
+    if has_metric_at:
+        conn.execute(
+            """
+            INSERT INTO generator_telemetry_snapshots(generator_id,values_json,defined_json,updated_at,metric_at_json)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(generator_id) DO UPDATE SET
+                values_json=excluded.values_json,
+                defined_json=excluded.defined_json,
+                updated_at=excluded.updated_at,
+                metric_at_json=excluded.metric_at_json
+            """,
+            (generator_id, values_json, defined_json, timestamp,
+             json.dumps(stamps, separators=(",", ":"), sort_keys=True)),
+        )
+    else:
         conn.execute(
             """
             INSERT INTO generator_telemetry_snapshots(generator_id,values_json,defined_json,updated_at)
@@ -794,13 +881,48 @@ def save_telemetry_snapshot(
                 defined_json=excluded.defined_json,
                 updated_at=excluded.updated_at
             """,
-            (
-                generator_id,
-                json.dumps(safe_values, separators=(",", ":"), sort_keys=True),
-                json.dumps(metric_names, separators=(",", ":")),
-                timestamp,
-            ),
+            (generator_id, values_json, defined_json, timestamp),
         )
+    return True
+
+
+def save_telemetry_snapshot(
+    generator_id, values, defined=None, updated_at=None, *, merge_existing=False, metric_at=None
+):
+    """Grava um snapshot. ``metric_at`` = carimbo real por métrica (ausente = ``updated_at``;
+    0 = proveniência desconhecida); nenhum carimbo pode ser posterior a ``updated_at``."""
+    if not values:
+        return
+    with connect() as conn:
+        _save_snapshot(
+            conn, generator_id, values, defined, updated_at, metric_at, merge_existing,
+            _has_metric_at_column(conn),
+        )
+
+
+def save_telemetry_snapshots(items) -> int:
+    """Grava vários snapshots numa única transação (gravador de fundo).
+
+    ``items``: iterável de (generator_id, values, defined, kwargs) com kwargs aceitos por
+    save_telemetry_snapshot. Devolve quantos foram gravados. Falha = rollback de todos.
+    """
+    written = 0
+    with connect() as conn:
+        has_metric_at = _has_metric_at_column(conn)
+        for generator_id, values, defined, kwargs in items:
+            kwargs = dict(kwargs or {})
+            if _save_snapshot(
+                conn,
+                generator_id,
+                values,
+                defined,
+                kwargs.get("updated_at"),
+                kwargs.get("metric_at"),
+                bool(kwargs.get("merge_existing")),
+                has_metric_at,
+            ):
+                written += 1
+    return written
 
 
 def add_event(generator_id, level, message):
