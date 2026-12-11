@@ -739,6 +739,10 @@ def delete_generator(generator_id, actor="system"):
 # FAB-0097 R2: cada métrica do snapshot carrega o próprio carimbo (metric_at_json). Um
 # last-known carregado de uma amostra antiga NÃO ganha o carimbo da amostra atual: antes o
 # snapshot inteiro era regravado com updated_at novo e o valor velho parecia recente.
+# Carimbo 0 = proveniência DESCONHECIDA (linha anterior à v6, ou banco ainda sem a coluna): o
+# updated_at legado não prova a idade de nenhuma métrica (o código antigo o renovava ao
+# regravar valor velho), então a métrica fica stale até chegar amostra real.
+UNKNOWN_METRIC_AT = 0
 _SNAPSHOT_COLUMNS = "generator_id, values_json, defined_json, updated_at, metric_at_json"
 _SNAPSHOT_COLUMNS_LEGACY = "generator_id, values_json, defined_json, updated_at, '{}' AS metric_at_json"
 
@@ -762,8 +766,10 @@ def _snapshot_from_row(row) -> dict | None:
             stamp = int((raw_at or {}).get(key)) if isinstance(raw_at, dict) else None
         except (TypeError, ValueError, OverflowError):
             stamp = None
-        # Sem carimbo próprio (linha anterior à v6): o melhor limite conhecido é updated_at.
-        metric_at[str(key)] = min(stamp, updated_at) if stamp is not None else updated_at
+        # Sem carimbo próprio (linha anterior à v6): proveniência desconhecida, nunca updated_at.
+        metric_at[str(key)] = (
+            min(stamp, updated_at) if stamp is not None and stamp > 0 else UNKNOWN_METRIC_AT
+        )
     return {"values": values, "defined": defined, "updated_at": updated_at, "metric_at": metric_at}
 
 
@@ -829,9 +835,13 @@ def _save_snapshot(conn, generator_id, values, defined, updated_at, metric_at, m
     for key in safe_values:
         raw = (metric_at or {}).get(key)
         try:
-            stamps[key] = min(int(raw), timestamp) if raw is not None else timestamp
+            # Sem carimbo informado: amostra do próprio chamador (timestamp). Carimbo <= 0:
+            # desconhecido, preservado como tal (não rejuvenesce na regravação).
+            stamps[key] = (
+                timestamp if raw is None else max(UNKNOWN_METRIC_AT, min(int(raw), timestamp))
+            )
         except (TypeError, ValueError, OverflowError):
-            stamps[key] = timestamp
+            stamps[key] = UNKNOWN_METRIC_AT
     if merge_existing:
         current = conn.execute(
             f"SELECT {_SNAPSHOT_COLUMNS if has_metric_at else _SNAPSHOT_COLUMNS_LEGACY} "
@@ -843,7 +853,7 @@ def _save_snapshot(conn, generator_id, values, defined, updated_at, metric_at, m
             for key, value in previous["values"].items():
                 if key not in safe_values:
                     safe_values[key] = value
-                    stamps[key] = previous["metric_at"].get(key, previous["updated_at"])
+                    stamps[key] = previous["metric_at"].get(key, UNKNOWN_METRIC_AT)
             metric_names = sorted(set(previous["defined"]) | set(metric_names))
     values_json = json.dumps(safe_values, separators=(",", ":"), sort_keys=True)
     defined_json = json.dumps(metric_names, separators=(",", ":"))
@@ -879,8 +889,8 @@ def _save_snapshot(conn, generator_id, values, defined, updated_at, metric_at, m
 def save_telemetry_snapshot(
     generator_id, values, defined=None, updated_at=None, *, merge_existing=False, metric_at=None
 ):
-    """Grava um snapshot. ``metric_at`` = carimbo real por métrica (ausente = ``updated_at``);
-    nenhum carimbo por métrica pode ser posterior a ``updated_at``."""
+    """Grava um snapshot. ``metric_at`` = carimbo real por métrica (ausente = ``updated_at``;
+    0 = proveniência desconhecida); nenhum carimbo pode ser posterior a ``updated_at``."""
     if not values:
         return
     with connect() as conn:

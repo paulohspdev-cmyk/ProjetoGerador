@@ -4,7 +4,10 @@ Prova:
 1. um last-known carregado mantém o PRÓPRIO carimbo (antes herdava o updated_at novo);
 2. carimbo por métrica nunca é posterior ao updated_at;
 3. banco v5 (sem a coluna): leitura e gravação continuam; a migração v6 adiciona a coluna,
-   é idempotente e linhas antigas leem metric_at = updated_at (limite conhecido);
+   é idempotente e TRANSACIONAL (falha ao registrar a versão desfaz o ALTER); linhas
+   antigas leem metric_at = 0 (proveniência desconhecida), nunca updated_at, e continuam
+   desconhecidas ao serem regravadas (Q01 rev 48: o código antigo renovava updated_at ao
+   regravar valor velho, então updated_at não prova a idade);
 4. list_telemetry_snapshots lê todos numa consulta; save_telemetry_snapshots grava em uma
    transação e faz rollback de tudo se um item falhar.
 """
@@ -94,19 +97,74 @@ conn.close()
 db.DB_FILE = legacy_file
 assert db.get_telemetry_snapshot("lg1") == {
     "values": {"fuel_level": 10}, "defined": ["fuel_level"], "updated_at": old,
-    "metric_at": {"fuel_level": old},
+    "metric_at": {"fuel_level": db.UNKNOWN_METRIC_AT},
 }
 db.save_telemetry_snapshot("lg2", {"rpm": 1}, None, updated_at=now, metric_at={"rpm": now - 1})
-assert db.get_telemetry_snapshot("lg2")["metric_at"] == {"rpm": now}  # sem coluna: updated_at
+# Sem coluna o carimbo não é guardado: na leitura, proveniência desconhecida.
+assert db.get_telemetry_snapshot("lg2")["metric_at"] == {"rpm": db.UNKNOWN_METRIC_AT}
 assert set(db.list_telemetry_snapshots()) == {"lg1", "lg2"}
+
+# v6 transacional: falha ao registrar a versão 6 desfaz o ALTER (nada parcialmente aplicado).
+conn = sqlite3.connect(legacy_file)
+conn.executescript(
+    """
+    CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL,
+                                   description TEXT NOT NULL);
+    INSERT INTO schema_migrations VALUES (1,0,'v1'),(2,0,'v2'),(3,0,'v3'),(4,0,'v4'),(5,0,'v5');
+    CREATE TRIGGER falha_v6 BEFORE INSERT ON schema_migrations WHEN NEW.version = 6
+    BEGIN SELECT RAISE(ABORT, 'falha simulada ao registrar v6'); END;
+    """
+)
+conn.commit()
+conn.close()
+try:
+    migrations.run_migrations()
+except sqlite3.IntegrityError as exc:
+    assert "falha simulada" in str(exc), exc
+else:
+    raise AssertionError("run_migrations deveria falhar")
+with db.connect() as conn:
+    cols = [row[1] for row in conn.execute("PRAGMA table_info(generator_telemetry_snapshots)")]
+    applied = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    conn.execute("DROP TRIGGER falha_v6")
+assert "metric_at_json" not in cols and applied == [1, 2, 3, 4, 5], (cols, applied)
+assert migrations.run_migrations() == 6  # nova tentativa aplica tudo
+with db.connect() as conn:
+    cols = [row[1] for row in conn.execute("PRAGMA table_info(generator_telemetry_snapshots)")]
+    applied = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
+assert cols.count("metric_at_json") == 1 and applied == [1, 2, 3, 4, 5, 6], (cols, applied)
+print("Migração v6 transacional: falha ao registrar desfaz o ALTER; nova tentativa aplica: OK")
+
 with db.connect() as conn:
     migrations._telemetry_snapshot_metric_at_v6(conn)
     migrations._telemetry_snapshot_metric_at_v6(conn)  # idempotente
     cols = [row[1] for row in conn.execute("PRAGMA table_info(generator_telemetry_snapshots)")]
 assert cols.count("metric_at_json") == 1, cols
-assert db.get_telemetry_snapshot("lg1")["metric_at"] == {"fuel_level": old}
+assert db.get_telemetry_snapshot("lg1")["metric_at"] == {"fuel_level": db.UNKNOWN_METRIC_AT}
 db.save_telemetry_snapshot("lg2", {"rpm": 2, "fuel_level": 5}, ["rpm"], updated_at=now, metric_at={"fuel_level": old})
 assert db.get_telemetry_snapshot("lg2")["metric_at"] == {"rpm": now, "fuel_level": old}
+
+# Q01 rev 48: linha v5 com valor velho e updated_at renovado (agora-10 s) NÃO vira recente.
+conn = sqlite3.connect(legacy_file)
+conn.execute(
+    "UPDATE generator_telemetry_snapshots SET values_json=?, defined_json='[\"rpm\"]', "
+    "updated_at=?, metric_at_json='{}' WHERE generator_id='lg1'",
+    (json.dumps({"rpm": 1500, "fuel_level": 10}), now - 10),
+)
+conn.commit()
+conn.close()
+legacy = db.get_telemetry_snapshot("lg1")
+assert legacy["updated_at"] == now - 10
+assert legacy["metric_at"] == {"rpm": 0, "fuel_level": 0}, legacy  # desconhecido, não now-10
+assert db.list_telemetry_snapshots()["lg1"]["metric_at"] == {"rpm": 0, "fuel_level": 0}
+# Regravar (merge) com só uma leitura nova: o legado herdado continua desconhecido.
+db.save_telemetry_snapshot("lg1", {"oil_pressure": 4}, ["oil_pressure"], updated_at=now, merge_existing=True)
+assert db.get_telemetry_snapshot("lg1")["metric_at"] == {"oil_pressure": now, "rpm": 0, "fuel_level": 0}
+# Carimbo desconhecido passado explicitamente também não rejuvenesce.
+db.save_telemetry_snapshot("lg1", {"rpm": 1500, "oil_pressure": 4}, ["oil_pressure"], updated_at=now + 1,
+                           metric_at={"rpm": 0, "oil_pressure": now + 1})
+assert db.get_telemetry_snapshot("lg1")["metric_at"] == {"rpm": 0, "oil_pressure": now + 1}
+print("Snapshot v5 sem metric_at: proveniência desconhecida (stale), não rejuvenesce ao regravar: OK")
 db.DB_FILE = Path(os.environ["RC_DB_FILE"])
 assert migrations.LATEST_SCHEMA_VERSION == 6 and 6 in migrations._MIGRATIONS
 print("Banco v5 sem coluna lê/grava; migração v6 idempotente: OK")

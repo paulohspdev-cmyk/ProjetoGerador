@@ -119,7 +119,16 @@ def _generator_power_topology_v5(conn) -> None:
 
 
 def _telemetry_snapshot_metric_at_v6(conn) -> None:
-    """FAB-0097 R2: carimbo por métrica no snapshot (last-known não herda carimbo novo)."""
+    """FAB-0097 R2: carimbo por métrica no snapshot (last-known não herda carimbo novo).
+
+    Idempotente e transacional: o sqlite3 do Python não abre transação para DDL, então o
+    ALTER seria efetivado sozinho e uma falha ao registrar a versão deixaria o schema
+    parcialmente aplicado. BEGIN IMMEDIATE explícito: ALTER e o INSERT em schema_migrations
+    (feito por run_migrations nesta mesma transação) entram ou saem juntos. Linhas existentes
+    ficam com '{}' = proveniência desconhecida (stale até a próxima amostra real).
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     tables = {
         str(row[0])
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
