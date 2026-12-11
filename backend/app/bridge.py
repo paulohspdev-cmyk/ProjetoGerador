@@ -15,6 +15,7 @@ homologados para InteliGen 200, com intertravamento e auditoria.
 import asyncio
 import json
 import os
+import socket
 import struct
 import time
 from pathlib import Path
@@ -27,6 +28,106 @@ REMOTE_BIND = os.environ.get("RC_RAPID_REMOTE_BIND", os.environ.get("RC_GATEWAY_
 LOCAL_BIND = os.environ.get("RC_RAPID_LOCAL_BIND", "127.0.0.1")
 LOCAL_OFFSET = int(os.environ.get("RC_RAPID_LOCAL_OFFSET", "10000"))
 TIMEOUT = float(os.environ.get("RC_RAPID_BRIDGE_TIMEOUT", "4"))
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        value = default
+    return min(high, max(low, value))
+
+
+# RCG-07 Setor 4 (1): keepalive TCP + detecção de meio-aberto nas sessões do modem.
+# Ocioso: sondas após KEEPALIVE_IDLE s, a cada KEEPALIVE_INTERVAL s, KEEPALIVE_COUNT falhas
+# = conexão morta (padrão 30 + 10*3 = 60 s). Com dados pendentes sem ACK (modem sumiu no meio
+# do envio), TCP_USER_TIMEOUT (Linux) derruba no mesmo prazo. Sem dependência nova.
+KEEPALIVE_IDLE = _env_int("RC_BRIDGE_KEEPALIVE_IDLE", 30, 5, 3600)
+KEEPALIVE_INTERVAL = _env_int("RC_BRIDGE_KEEPALIVE_INTERVAL", 10, 1, 600)
+KEEPALIVE_COUNT = _env_int("RC_BRIDGE_KEEPALIVE_COUNT", 3, 1, 20)
+keepalive_stats = {"applied": 0, "failed": 0}
+
+# RCG-07 Setor 4 (2) / I1: todo drain tem prazo; a fila do lock da porta também.
+DRAIN_TIMEOUT = float(_env_int("RC_BRIDGE_DRAIN_TIMEOUT", 5, 1, 60))
+QUEUE_TIMEOUT = float(_env_int("RC_BRIDGE_QUEUE_TIMEOUT", int(max(1, TIMEOUT)), 1, 60))
+drain_stats = {"timeouts": 0}
+# H06 (Q01 rev.29): fila máxima por porta; o pedido além do limite não entra na fila.
+QUEUE_LIMIT = _env_int("RC_BRIDGE_QUEUE_LIMIT", 8, 1, 8)
+# RCG-07 Setor 4 (3) / I2: cliente Rapid local ocioso além deste prazo é desconectado.
+# H07 (Q01 rev.32): o Rapid consulta a cada 0,2-5 s; 30 s ocioso é seguro e é o máximo.
+LOCAL_IDLE_TIMEOUT = float(_env_int("RC_BRIDGE_LOCAL_IDLE_TIMEOUT", 30, 5, 30))
+ATTEMPT_WINDOW_SECONDS = 60.0
+
+
+def prune_attempts(attempts, now: float, window: float = ATTEMPT_WINDOW_SECONDS) -> int:
+    """Expira tentativas fora da janela e remove origens sem tentativa recente (I2/M03)."""
+    cutoff = now - window
+    removed = 0
+    for key in list(attempts):
+        bucket = attempts[key]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if not bucket:
+            attempts.pop(key, None)
+            removed += 1
+    return removed
+
+
+class DrainTimeout(ConnectionError):
+    """O peer não esvaziou o buffer de envio no prazo: só esta sessão é encerrada."""
+
+
+def _abort_writer(writer) -> None:
+    transport = getattr(writer, "transport", None)
+    try:
+        if transport is not None and hasattr(transport, "abort"):
+            transport.abort()
+        else:
+            writer.close()
+    except Exception:
+        pass
+
+
+async def drain_with_deadline(writer, label: str = "envio", timeout: float | None = None) -> None:
+    """``writer.drain()`` com prazo (I1). Prazo esgotado: aborta o transport e levanta DrainTimeout."""
+    limit = DRAIN_TIMEOUT if timeout is None else float(timeout)
+    try:
+        await asyncio.wait_for(writer.drain(), limit)
+    except asyncio.TimeoutError:
+        drain_stats["timeouts"] += 1
+        _abort_writer(writer)
+        log(f"{label}: drain sem progresso em {limit:g}s; sessão encerrada")
+        raise DrainTimeout(f"{label}: drain excedeu {limit:g}s") from None
+
+
+def configure_keepalive(writer) -> dict:
+    """Liga SO_KEEPALIVE (+ idle/intervalo/contagem e TCP_USER_TIMEOUT quando existirem)."""
+    sock = writer.get_extra_info("socket") if writer is not None else None
+    applied: dict = {}
+    if sock is None:
+        return applied
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        applied["SO_KEEPALIVE"] = 1
+        for name, value in (
+            ("TCP_KEEPIDLE", KEEPALIVE_IDLE),
+            ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL),
+            ("TCP_KEEPCNT", KEEPALIVE_COUNT),
+            ("TCP_USER_TIMEOUT", (KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_COUNT) * 1000),
+        ):
+            option = getattr(socket, name, None)
+            if option is None:
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+                applied[name] = value
+            except OSError:
+                pass  # opção não suportada nesta plataforma: segue com o que foi aplicado
+        keepalive_stats["applied"] += 1
+    except OSError as exc:
+        keepalive_stats["failed"] += 1
+        log(f"keepalive não aplicado: {type(exc).__name__}: {exc}")
+    return applied
 RECONCILE_SECONDS = float(os.environ.get("RC_RAPID_RECONCILE_SECONDS", "5"))
 # Limite para fechar um listener/sessão; acima disso as conexões são abortadas (RCG-06 B01).
 STOP_TIMEOUT = max(0.1, float(os.environ.get("RC_RAPID_BRIDGE_STOP_TIMEOUT", "5")))
@@ -178,6 +279,62 @@ async def close_server(server, writers=(), label="listener"):
 
 def mbap(tid, unit, pdu):
     return struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
+
+
+class MbapSessionChanged(TimeoutError):
+    """RCG-07 B1: o par reader/writer (geração da sessão) mudou durante a transação.
+
+    Nada é entregue; não é timeout do Unit (sem backoff) nem erro da sessão nova.
+    """
+
+
+def expected_response_size(request_pdu: bytes) -> int | None:
+    """Tamanho exato do PDU de resposta normal para a requisição, quando a função o define."""
+    if not request_pdu:
+        return None
+    function = request_pdu[0]
+    if function in (1, 2) and len(request_pdu) == 5:
+        count = struct.unpack(">H", request_pdu[3:5])[0]
+        return 2 + (count + 7) // 8
+    if function in (3, 4) and len(request_pdu) == 5:
+        return 2 + 2 * struct.unpack(">H", request_pdu[3:5])[0]
+    if function in (5, 6) and len(request_pdu) == 5:
+        return 5
+    if function in (15, 16) and len(request_pdu) >= 6:
+        return 5
+    return None
+
+
+def validate_response_shape(request_pdu: bytes, response_pdu: bytes) -> None:
+    """RCG-07 B1: a resposta tem de ter a forma exata pedida (função, byte count, tamanho).
+
+    Exceção Modbus: exatamente 2 bytes (função|0x80, código). Qualquer desvio é ValueError
+    (enquadramento perdido: o chamador encerra a sessão).
+    """
+    if not request_pdu or not response_pdu:
+        raise ValueError("PDU de requisição/resposta vazio")
+    function = request_pdu[0]
+    head = response_pdu[0]
+    if head == (function | 0x80) & 0xFF:
+        if len(response_pdu) != 2:
+            raise ValueError(f"exceção FC{function:02d} com tamanho {len(response_pdu)} (esperado 2)")
+        return
+    if head != function:
+        raise ValueError(f"função remota inesperada {head}; esperada {function}")
+    size = expected_response_size(request_pdu)
+    if size is None:
+        return
+    if len(response_pdu) != size:
+        raise ValueError(
+            f"resposta FC{function:02d} com {len(response_pdu)} bytes; esperado {size} para a requisição"
+        )
+    if function in (1, 2, 3, 4) and response_pdu[1] != size - 2:
+        raise ValueError(f"byte count FC{function:02d}={response_pdu[1]}; esperado {size - 2}")
+    # Q01 rev.22: eco COMPLETO. FC05/FC06 = endereço + valor; FC15/FC16 = endereço + quantidade.
+    if function in (5, 6) and response_pdu != request_pdu[:5]:
+        raise ValueError(f"eco FC{function:02d} diferente do pedido (endereço/valor)")
+    if function in (15, 16) and response_pdu[1:5] != request_pdu[1:5]:
+        raise ValueError(f"eco FC{function:02d} diferente do pedido (endereço/quantidade)")
 
 
 def exception_pdu(function, code):
@@ -572,8 +729,14 @@ async def _ignt_tcp_response(reader, expected_tid: int, expected_unit: int, time
 
 
 async def _ignt_tcp_request(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
+    response = await _ignt_tcp_request_raw(reader, writer, tid, unit, pdu)
+    validate_response_shape(pdu, response)  # RCG-07 B1: forma exata da resposta
+    return response
+
+
+async def _ignt_tcp_request_raw(reader, writer, tid: int, unit: int, pdu: bytes) -> bytes:
     writer.write(mbap(tid, unit, pdu))
-    await writer.drain()
+    await drain_with_deadline(writer, "TCP direto")
     return await _ignt_tcp_response(reader, tid, unit)
 
 
@@ -785,6 +948,7 @@ class BridgePort:
         self.remote_lock = asyncio.Lock()
         self.command_locks = {}
         self.next_tid = 1
+        self.session_generation = 0  # RCG-07 B1: muda a cada sessão aceita ou encerrada
         self.connected_at = None
         self.last_rx_at = None
         self.last_tx_at = None
@@ -793,6 +957,26 @@ class BridgePort:
         self.connection_count = 0
         self.timeouts = 0
         self.errors = 0
+        # RCG-07 N03: bytes não solicitados (heartbeat/registro do modem) entre transações.
+        self.unsolicited_bytes = 0
+        self.unsolicited_events = 0
+        self.framing_losses = 0
+
+    async def _discard_unsolicited(self, reader) -> None:
+        """Descarta, sem derrubar a sessão, o que chegou antes do envio (nada foi pedido)."""
+        pending = len(getattr(reader, "_buffer", b"") or b"")
+        if not pending:
+            return
+        data = await reader.read(pending)  # já está no buffer: não bloqueia
+        if not data:
+            return
+        self.unsolicited_bytes += len(data)
+        self.unsolicited_events += 1
+        if self.unsolicited_events == 1 or self.unsolicited_events % 100 == 0:
+            log(
+                f"porta {self.remote_port}: {len(data)} bytes não solicitados descartados antes do "
+                f"envio (total {self.unsolicited_events} ocorrências / {self.unsolicited_bytes} bytes)"
+            )
 
     def alloc_tid(self):
         tid = self.next_tid
@@ -825,6 +1009,9 @@ class BridgePort:
             "reconnections": max(0, self.connection_count - 1),
             "timeouts": self.timeouts,
             "errors": self.errors,
+            "unsolicitedBytes": self.unsolicited_bytes,
+            "unsolicitedEvents": self.unsolicited_events,
+            "framingLosses": self.framing_losses,
         }
 
     async def start(self):
@@ -869,14 +1056,19 @@ class BridgePort:
         await close_server(remote_server, (), label)
         await close_server(local_server, local_writers, f"porta local {self.local_port}")
 
+    def _forget_session(self, reader) -> None:
+        """Gancho: a sessão deste reader acabou; subclasses soltam referências a ele (Q01 rev.25)."""
+
     async def clear_remote(self, only_writer=None):
         writer = self.remote_writer
         if only_writer is not None and writer is not only_writer:
             return
+        self._forget_session(self.remote_reader)
         self.remote_reader = None
         self.remote_writer = None
         self.remote_peer = None
         self.connected_at = None
+        self.session_generation += 1
         if writer:
             await close_writer(writer)
 
@@ -885,10 +1077,14 @@ class BridgePort:
             await close_writer(writer)
             return
         peer = writer.get_extra_info("peername")
+        configure_keepalive(writer)
         old = self.remote_writer
+        if self.remote_reader is not None and self.remote_reader is not reader:
+            self._forget_session(self.remote_reader)
         self.remote_reader = reader
         self.remote_writer = writer
         self.remote_peer = peer
+        self.session_generation += 1
         self.connected_at = int(time.time())
         self.connection_count += 1
         if old and old is not writer:
@@ -900,27 +1096,46 @@ class BridgePort:
             pass
         finally:
             if self.remote_writer is writer:
+                self._forget_session(reader)
                 self.remote_reader = None
                 self.remote_writer = None
                 self.remote_peer = None
                 self.connected_at = None
+                self.session_generation += 1
                 log(f"porta {self.remote_port}: modem desconectado")
 
-    async def read_remote_response(self, expected_tid, expected_unit, expected_function):
+    def _require_session(self, reader, writer, generation) -> None:
+        if (
+            self.session_generation != generation
+            or self.remote_reader is not reader
+            or self.remote_writer is not writer
+        ):
+            raise MbapSessionChanged("sessão do modem mudou durante a transação; nada entregue")
+
+    async def read_remote_response(
+        self, expected_tid, expected_unit, expected_function, *,
+        reader=None, writer=None, generation=None, request_pdu=None,
+    ):
+        """Lê a resposta do PAR capturado no envio (RCG-07 B1); nunca relê o reader corrente."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TIMEOUT
+        if reader is None:  # compatibilidade: chamada direta sem par capturado
+            reader, writer, generation = self.remote_reader, self.remote_writer, self.session_generation
+            if reader is None:
+                raise ConnectionError("modem desconectado")
         while True:
+            self._require_session(reader, writer, generation)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
-            reader = self.remote_reader
-            if reader is None:
-                raise ConnectionError("modem desconectado")
             header = await asyncio.wait_for(reader.readexactly(7), remaining)
             self.bytes_rx += len(header)
             self.last_rx_at = int(time.time())
             tid, proto, length, unit = struct.unpack(">HHHB", header)
-            if proto != 0 or length < 2 or length > 260:
+            if proto != 0 or length < 2 or length > 254:
+                # Bytes de formato desconhecido no meio da transação: enquadramento perdido;
+                # só esta sessão é invalidada (o chamador a encerra).
+                self.framing_losses += 1
                 raise ValueError(f"MBAP remoto inválido: tid={tid} proto={proto} length={length} unit={unit}")
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -931,11 +1146,12 @@ class BridgePort:
             if tid != expected_tid or unit != expected_unit:
                 log(f"porta {self.remote_port}: descartado frame atrasado tid={tid} unit={unit}; esperado tid={expected_tid} unit={expected_unit}")
                 continue
-            if not pdu:
-                raise ValueError("PDU remoto vazio")
-            response_function = pdu[0]
-            if response_function not in (expected_function, expected_function | 0x80):
-                raise ValueError(f"função remota inesperada {response_function}; esperada {expected_function}")
+            if request_pdu is not None:
+                validate_response_shape(request_pdu, pdu)
+            else:
+                response_function = pdu[0]
+                if response_function not in (expected_function, expected_function | 0x80):
+                    raise ValueError(f"função remota inesperada {response_function}; esperada {expected_function}")
             return pdu
 
     async def request_locked(self, unit, pdu):
@@ -946,13 +1162,31 @@ class BridgePort:
         writer = self.remote_writer
         if reader is None or writer is None or writer.is_closing():
             raise ConnectionError("modem desconectado")
+        # RCG-07 B1: envio e leitura presos ao MESMO par e geração da sessão, do início ao fim.
+        generation = self.session_generation
         remote_tid = self.alloc_tid()
         frame = mbap(remote_tid, unit, pdu)
-        writer.write(frame)
-        await writer.drain()
-        self.bytes_tx += len(frame)
-        self.last_tx_at = int(time.time())
-        return await self.read_remote_response(remote_tid, unit, function)
+        try:
+            await self._discard_unsolicited(reader)
+            self._require_session(reader, writer, generation)
+            writer.write(frame)
+            await drain_with_deadline(writer, f"porta {self.remote_port} modem")
+            self.bytes_tx += len(frame)
+            self.last_tx_at = int(time.time())
+            self._require_session(reader, writer, generation)  # troca durante o drain
+            return await self.read_remote_response(
+                remote_tid, unit, function,
+                reader=reader, writer=writer, generation=generation, request_pdu=pdu,
+            )
+        except MbapSessionChanged:
+            raise
+        except Exception as exc:
+            if self.session_generation != generation:
+                # Erro de I/O do par ANTIGO: não pode fechar a sessão nova nem gerar backoff.
+                raise MbapSessionChanged(
+                    f"sessão mudou durante a transação ({type(exc).__name__} no par antigo)"
+                ) from exc
+            raise
 
     async def transact(self, local_tid, unit, pdu):
         if not pdu:
@@ -964,6 +1198,9 @@ class BridgePort:
             writer = self.remote_writer
             try:
                 return await self.request_locked(unit, pdu)
+            except MbapSessionChanged as exc:
+                log(f"porta {self.remote_port}: Unit {unit} FC{function:02d} abortada: {exc}")
+                return exception_pdu(function, 11)
             except asyncio.TimeoutError:
                 self.timeouts += 1
                 log(f"porta {self.remote_port}: timeout Unit {unit} FC{function:02d}; mantendo conexão compartilhada")
@@ -1382,14 +1619,18 @@ class BridgePort:
         self.local_writers.add(writer)
         try:
             while not reader.at_eof():
-                header = await reader.readexactly(7)
+                try:
+                    header = await asyncio.wait_for(reader.readexactly(7), LOCAL_IDLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    log(f"porta local {self.local_port}: cliente ocioso por {LOCAL_IDLE_TIMEOUT:g}s; desconectado")
+                    break
                 local_tid, proto, length, unit = struct.unpack(">HHHB", header)
                 if proto != 0 or length < 2 or length > 260:
                     raise ValueError(f"MBAP local inválido: proto={proto} length={length} unit={unit}")
-                pdu = await reader.readexactly(length - 1)
+                pdu = await asyncio.wait_for(reader.readexactly(length - 1), LOCAL_IDLE_TIMEOUT)
                 response_pdu = await self.transact(local_tid, unit, pdu)
                 writer.write(mbap(local_tid, unit, response_pdu))
-                await writer.drain()
+                await drain_with_deadline(writer, f"porta local {self.local_port} Rapid")
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
         except Exception as exc:
@@ -1517,7 +1758,7 @@ async def handle_control(reader, writer):
     finally:
         try:
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+            await drain_with_deadline(writer, "socket de controle")
         except Exception:
             pass
         writer.close()

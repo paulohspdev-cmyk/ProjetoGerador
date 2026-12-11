@@ -365,3 +365,42 @@ async def main():
 
 asyncio.run(main())
 print("RC Geradores sessão RTU no reverse TCP (A01/A02): OK")
+
+# RCG-07 B1: resposta MBAP presa à sessão e à forma da requisição (processo separado).
+import subprocess as _b1_subprocess  # noqa: E402
+import sys as _b1_sys  # noqa: E402
+
+_b1 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "bridge_mbap_session.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _b1.returncode == 0, _b1.stdout
+print("Resposta MBAP presa à sessão/forma (RCG-07 B1): OK")
+
+# RCG-07 B2/N06: caminho RTU privilegiado dentro da barreira A01 (processo separado).
+_b2 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "rtu_privileged_barrier.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _b2.returncode == 0, _b2.stdout
+print("Caminho RTU privilegiado na barreira A01 (RCG-07 B2/N06): OK")
+
+# RCG-07 N05/L01: reconexão MBAP sem buraco de telemetria (processo separado).
+_n5 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "mbap_reconnect_latency.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _n5.returncode == 0, _n5.stdout
+print("Reconexão MBAP: 1º dado em <= 2 s (RCG-07 N05/L01): OK")
+
+# RCG-07 N03: bytes não solicitados no MBAP (processo separado).
+_n3 = _b1_subprocess.run(
+    [_b1_sys.executable, str(Path(__file__).resolve().parent / "mbap_unsolicited_bytes.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_b1_subprocess.PIPE,
+    stderr=_b1_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _n3.returncode == 0, _n3.stdout
+print("Bytes não solicitados no MBAP descartados com contador (RCG-07 N03): OK")
