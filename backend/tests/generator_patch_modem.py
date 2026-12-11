@@ -244,4 +244,39 @@ current = db.get_generator(gen["id"])
 assert current["name"] == db_before["name"] and current["listen_port"] == db_before["listen_port"], current
 assert mirror_name() == current["name"] and mirror_port() == current["listen_port"], (mirror_name(), mirror_port(), current)
 print("Sync concorrente viu o estado temporário; após o 422 o espelho v3 reflete o banco restaurado: OK")
+
+# Q01 rev 78: espelho deste gerador falha na ressincronização (o sincronizador pula e só registra
+# em LAST_SYNC_SKIPPED). A rota não pode responder 422 como se estivesse tudo coerente: 500.
+racing5 = modem(15016, "approved_unlinked")
+real_sync_one = domain_store._sync_one_generator
+fail_mirror = {"on": False}
+
+
+def sync_one_maybe_fail(conn, generator, now):
+    if fail_mirror["on"] and generator.get("id") == gen["id"]:
+        raise ValueError("espelho sintético indisponível")
+    return real_sync_one(conn, generator, now)
+
+
+def update_then_pending_fail_mirror(*args, **kwargs):
+    result = real_update(*args, **kwargs)
+    platform_store.update_field_device(racing5["id"], {"status": "pending"}, "outro-operador")
+    fail_mirror["on"] = True
+    return result
+
+
+db.update_generator = update_then_pending_fail_mirror
+domain_store._sync_one_generator = sync_one_maybe_fail
+try:
+    generator_update(gen["id"], GeneratorUpdate(listenPort=15016, name="Sem Espelho", modemId=racing5["id"]), user=admin)
+    raise AssertionError("vínculo aceito com o modem já pendente")
+except HTTPException as exc:
+    assert exc.status_code == 500, (exc.status_code, exc.detail)
+    assert "espelho v3 não foi ressincronizado" in exc.detail and "espelho sintético indisponível" in exc.detail, exc.detail
+finally:
+    db.update_generator, domain_store._sync_one_generator = real_update, real_sync_one
+assert any(item["generatorId"] == gen["id"] for item in domain_store.LAST_SYNC_SKIPPED), domain_store.LAST_SYNC_SKIPPED
+assert db.get_generator(gen["id"])["listen_port"] != 15016  # banco desfeito mesmo assim
+domain_store.sync_legacy_generators()
+print("Espelho do gerador pulado na ressincronização: 500 explícito (não 422), banco desfeito: OK")
 print("RC Geradores PATCH de gerador com modem validado antes do update (FAB-0109 M9): OK")

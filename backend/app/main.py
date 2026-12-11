@@ -489,10 +489,14 @@ def _revert_generator_patch(generator_id: str, before: dict, written: dict, keys
     )
 
 
-def _resync_mirror_after_revert() -> str | None:
-    """Ressincroniza o espelho v3 a partir do banco (após desfazer o PATCH). Devolve o erro, se houver."""
+def _resync_mirror_after_revert(generator_id: str) -> str | None:
+    """Ressincroniza o espelho v3 a partir do banco (após desfazer o PATCH). Devolve o erro, se houver.
+
+    Q01 rev 78: ``require_generator_id`` faz o sincronizador levantar se justamente este gerador
+    foi pulado (ele engole a falha por gerador e só a registra em LAST_SYNC_SKIPPED).
+    """
     try:
-        domain_store.sync_legacy_generators()
+        domain_store.sync_legacy_generators(require_generator_id=generator_id)
     except Exception as exc:  # noqa: BLE001 - relatado ao chamador
         return f"{type(exc).__name__}: {exc}"
     return None
@@ -526,7 +530,7 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
                 try:
                     _revert_generator_patch(generator_id, current, updated, payload.to_db().keys(), actor_name)
                 except Exception as revert_exc:  # nunca 422 silencioso com o PATCH gravado
-                    _resync_mirror_after_revert()
+                    _resync_mirror_after_revert(generator_id)
                     raise HTTPException(
                         status_code=500,
                         detail=(
@@ -536,7 +540,7 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
                     ) from exc
                 # Q01 rev 77: um sync concorrente pode ter levado o estado temporário (porta/nome
                 # do PATCH) ao espelho v3; o espelho volta a refletir o banco restaurado.
-                mirror_error = _resync_mirror_after_revert()
+                mirror_error = _resync_mirror_after_revert(generator_id)
                 if mirror_error:
                     raise HTTPException(
                         status_code=500,
