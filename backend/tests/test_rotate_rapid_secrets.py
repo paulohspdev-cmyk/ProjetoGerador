@@ -211,7 +211,7 @@ class RotateRapidSecretsTest(unittest.TestCase):
             for label, p in paths.all_files():
                 self.assertEqual(p.read_bytes(), before_bytes[label])
 
-            # 2. --apply rotaciona tudo sem exibir segredos
+            # 2. --apply sem --restart-services aplica em disco mas retorna status='applied_unverified' e rc=2 (!= 0)
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = rot.main([
@@ -219,11 +219,12 @@ class RotateRapidSecretsTest(unittest.TestCase):
                     "--backup-dir", str(backup_root),
                     "--apply",
                 ])
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 2)
             self.assertEqual(buf_err.getvalue(), "")
             raw_stdout = buf_out.getvalue()
             apply_data = json.loads(raw_stdout)
-            self.assertEqual(apply_data["status"], "ok")
+            self.assertEqual(apply_data["status"], "applied_unverified")
+            self.assertFalse(apply_data["verified"])
             self.assertTrue(apply_data["agentReverseConnectionUpdated"])
             backup_dir = Path(apply_data["backupDir"])
             self.assertTrue((backup_dir / "manifest.json").is_file())
@@ -668,14 +669,15 @@ class RotateRapidSecretsTest(unittest.TestCase):
             for label, p in paths.all_files():
                 self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
 
-            # 4) Mensagens EXATAS de login do ScadaServer (ServerListener.cs) para Comm e Web -> rc=0
+            # 4) Mensagens EXATAS de login do ScadaServer (ServerListener.cs) com timestamp pós-subida -> rc=0
             def write_auth_ok(svc: str) -> None:
+                now_ts = rot.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if svc == "scadacomm6.service":
                     with srv_log.open("a", encoding="utf-8") as fh:
-                        fh.write("2026-12-11 User ScadaComm is successfully authenticated\n")
+                        fh.write(f"{now_ts} User ScadaComm is successfully authenticated\n")
                 elif svc == "scadaweb6.service":
                     with srv_log.open("a", encoding="utf-8") as fh:
-                        fh.write("2026-12-11 User ScadaWeb is successfully authenticated\n")
+                        fh.write(f"{now_ts} User ScadaWeb is successfully authenticated\n")
 
             ctrl_ok = FakeCtrl(initial, on_start=write_auth_ok)
             buf_out, buf_err = io.StringIO(), io.StringIO()
@@ -818,6 +820,247 @@ class RotateRapidSecretsTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(ctrl_rb.active, initial)
             self.assertIn(("start", "scadaweb6.service"), ctrl_rb.events)
+
+    def test_signal_trap_and_journal_recovery_after_crash(self) -> None:
+        import signal as sigmod
+        from unittest.mock import patch
+
+        class FakeCtrl:
+            def __init__(self, initially_active: set[str]) -> None:
+                self.active = set(initially_active)
+
+            def is_active(self, service: str) -> bool:
+                return service in self.active
+
+            def stop(self, service: str) -> None:
+                self.active.discard(service)
+
+            def start(self, service: str) -> None:
+                self.active.add(service)
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_sig_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            before_sha = {label: hashlib.sha256(p.read_bytes()).hexdigest() for label, p in paths.all_files()}
+            initial = {"scadaserver6.service", "scadacomm6.service", "scadaweb6.service"}
+
+            # 1) Interrupção por SIGTERM após gravar os 4 XMLs -> rollback integral + religa serviços + limpa journal
+            ctrl1 = FakeCtrl(initial)
+            with self.assertRaises(RuntimeError) as ctx:
+                rot.rotate_rapid_secrets(
+                    paths,
+                    backup_root=backup_root,
+                    restart_services=True,
+                    service_controller=ctrl1,
+                    _inject_signal_after_xml=sigmod.SIGTERM,
+                )
+            self.assertIn("rollback automático concluído", str(ctx.exception))
+            self.assertEqual(ctrl1.active, initial)
+            self.assertIsNone(rot._read_journal(backup_root))
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+            # 2) Queda abrupta simulada (SIGKILL) deixando journal pendente + arquivos parcialmente alterados
+            bdir = rot._create_backup(paths, backup_root)
+            paths.server_xml.write_text("<ScadaServerConfig><ListenerOptions><SecretKey>AA</SecretKey></ListenerOptions></ScadaServerConfig>", encoding="utf-8")
+            rot._write_journal(backup_root, {
+                "state": "in_progress",
+                "operation": "apply",
+                "backupDir": str(bdir.resolve()),
+                "scadaRoot": str(rot.os.path.realpath(str(scada_root))),
+                "previouslyActive": list(initial),
+                "filesModified": True,
+                "pid": 999999,
+                "startedAtUtc": "2026-12-11T00:00:00Z",
+            })
+
+            # Novo --apply é recusado enquanto journal pendente existir
+            with self.assertRaises(RuntimeError) as ctx_pend:
+                rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            self.assertIn("--recover", str(ctx_pend.exception))
+
+            # --recover restaura os 5 arquivos, religa os serviços e limpa o journal
+            ctrl2 = FakeCtrl(set())  # serviços estavam parados após o SIGKILL
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with patch.object(rot, "SystemdServiceController", return_value=ctrl2):
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = rot.main([
+                        "--scada-root", str(scada_root),
+                        "--backup-dir", str(backup_root),
+                        "--recover",
+                        "--restart-services",
+                    ])
+            self.assertEqual(rc, 0, buf_err.getvalue())
+            self.assertEqual(ctrl2.active, initial)
+            self.assertIsNone(rot._read_journal(backup_root))
+            for label, p in paths.all_files():
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), before_sha[label])
+
+    def test_compensation_failure_is_never_swallowed_and_keeps_journal(self) -> None:
+        class FailRestartCtrl:
+            def __init__(self, initially_active: set[str]) -> None:
+                self.active = set(initially_active)
+
+            def is_active(self, service: str) -> bool:
+                return service in self.active
+
+            def stop(self, service: str) -> None:
+                self.active.discard(service)
+
+            def start(self, service: str) -> None:
+                if service == "scadacomm6.service":
+                    raise RuntimeError("systemd start recusado permanentemente")
+                self.active.add(service)
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_comp_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            initial = {"scadaserver6.service", "scadacomm6.service", "scadaweb6.service"}
+
+            ctrl = FailRestartCtrl(initial)
+            with self.assertRaises(RuntimeError) as ctx:
+                rot.rotate_rapid_secrets(
+                    paths,
+                    backup_root=backup_root,
+                    restart_services=True,
+                    service_controller=ctrl,
+                    _inject_failure_after_xml=True,
+                )
+            self.assertIn("FALHA na compensação de serviços", str(ctx.exception))
+            self.assertIn("scadacomm6.service", str(ctx.exception))
+            # Journal preservado para recuperação manual
+            self.assertIsNotNone(rot._read_journal(backup_root))
+
+    def test_exclusive_lock_blocks_concurrent_apply_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_lock_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            bdir = Path(res["backupDir"])
+
+            with rot._exclusive_operation_lock(backup_root):
+                with self.assertRaises(RuntimeError) as ctx1:
+                    rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+                self.assertIn("lock", str(ctx1.exception).lower() + " lock")
+                with self.assertRaises(RuntimeError) as ctx2:
+                    rot.rollback_rapid_secrets(bdir, paths=paths, backup_root=backup_root)
+                self.assertIn("em andamento", str(ctx2.exception))
+
+    def test_log_origin_validation_and_strict_timestamp_full_line_matching(self) -> None:
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+
+        now = datetime.now()
+        old_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        cur_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+
+        # Substring embutida em linha arbitrária -> RECUSADA
+        self.assertFalse(
+            rot._server_log_confirms_user_login(
+                f"{cur_ts} INFO prefix User ScadaComm is successfully authenticated trailing\n",
+                "ScadaComm",
+                started_at_local=now,
+            )
+        )
+        # Timestamp antigo (antes do start) -> RECUSADO
+        self.assertFalse(
+            rot._server_log_confirms_user_login(
+                f"{old_ts} User ScadaComm is successfully authenticated\n",
+                "ScadaComm",
+                started_at_local=now,
+            )
+        )
+        # Linha completa + timestamp pós-subida -> ACEITA
+        self.assertTrue(
+            rot._server_log_confirms_user_login(
+                f"{cur_ts} <scada> User ScadaComm is successfully authenticated\n",
+                "ScadaComm",
+                started_at_local=now,
+            )
+        )
+
+        # Validação de origem/permissão/dono do log (world-writable e dono não confiável recusados)
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_logsec_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            log_root = base / "logs"
+            srv_log = log_root / "ScadaServer" / "Log" / "ScadaServer.log"
+            srv_log.parent.mkdir(parents=True, exist_ok=True)
+            srv_log.write_text("", encoding="utf-8")
+            paths = _create_local_rapid_copy(scada_root)
+
+            with self.assertRaises(PermissionError):
+                rot._validate_log_file_origin(
+                    srv_log,
+                    log_root,
+                    paths,
+                    enforce_posix_checks=True,
+                    stat_fn=lambda _p: SimpleNamespace(st_mode=0o100666, st_uid=0),
+                )
+            with self.assertRaises(PermissionError):
+                rot._validate_log_file_origin(
+                    srv_log,
+                    log_root,
+                    paths,
+                    enforce_posix_checks=True,
+                    stat_fn=lambda p: SimpleNamespace(
+                        st_mode=0o100640,
+                        st_uid=65534 if p == srv_log else 0,
+                    ),
+                )
+
+    def test_restore_metadata_failures_are_not_swallowed(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="rapid_rot_meta_") as td:
+            base = Path(td)
+            scada_root = base / "scada"
+            backup_root = base / "backups"
+            paths = _create_local_rapid_copy(scada_root)
+            res = rot.rotate_rapid_secrets(paths, backup_root=backup_root)
+            bdir = Path(res["backupDir"])
+
+            # chmod falhando -> erro propagado (não engolido)
+            def fail_chmod(_p: Path, _m: int) -> None:
+                raise PermissionError("chmod negado")
+
+            with self.assertRaises(PermissionError):
+                rot.restore_backup(
+                    bdir,
+                    paths=paths,
+                    backup_root=backup_root,
+                    chmod_fn=fail_chmod,
+                )
+
+            # Modo divergente após chmod -> erro propagado
+            with self.assertRaises(PermissionError):
+                rot._apply_and_verify_metadata(
+                    paths.server_xml,
+                    {"mode": 0o640, "uid": 0, "gid": 0},
+                    chmod_fn=lambda _p, _m: None,
+                    stat_fn=lambda _p: SimpleNamespace(st_mode=0o100644, st_uid=0, st_gid=0),
+                    enforce_posix_checks=True,
+                )
+
+            # chown falhando quando uid/gid divergem -> erro propagado
+            def fail_chown(_p: Path, _u: int, _g: int) -> None:
+                raise PermissionError("chown negado")
+
+            with self.assertRaises(PermissionError):
+                rot._apply_and_verify_metadata(
+                    paths.server_xml,
+                    {"mode": 0o640, "uid": 1001, "gid": 1001},
+                    chmod_fn=lambda _p, _m: None,
+                    chown_fn=fail_chown,
+                    stat_fn=lambda _p: SimpleNamespace(st_mode=0o100640, st_uid=0, st_gid=0),
+                    enforce_posix_checks=True,
+                )
 
 
 if __name__ == "__main__":
