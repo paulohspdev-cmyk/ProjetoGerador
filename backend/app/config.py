@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+from .env_values import env_float
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENVIRONMENT = os.environ.get("RC_ENVIRONMENT", "development").strip().lower() or "development"
 DATA_DIR = Path(os.environ.get("RC_DATA_DIR", "/var/lib/rc-geradores"))
@@ -10,7 +12,7 @@ RAPID_READER_DLL = Path(os.environ.get("RC_RAPID_READER", "/opt/rc-geradores/.ra
 RAPID_SCADA_ROOT = Path(os.environ.get("RC_RAPID_SCADA_ROOT", "/opt/scada"))
 RAPID_COMM_CONFIG = Path(os.environ.get("RC_RAPID_COMM_CONFIG", RAPID_SCADA_ROOT / "ScadaComm/Config/ScadaCommConfig.xml"))
 RAPID_ARCHIVE_DIR = Path(os.environ.get("RC_RAPID_ARCHIVE_DIR", RAPID_SCADA_ROOT / "Archive"))
-RAPID_CACHE_TTL = float(os.environ.get("RC_RAPID_CACHE_TTL", "0.75"))
+RAPID_CACHE_TTL = env_float("RC_RAPID_CACHE_TTL", 0.75, 0.05, 60.0)
 CONTROL_SOCKET = os.environ.get("RC_RAPID_CONTROL_SOCKET", "/run/rc-geradores/control.sock")
 BRIDGE_STATUS_FILE = Path(os.environ.get("RC_BRIDGE_STATUS_FILE", "/run/rc-geradores/bridge-status.json"))
 APP_VERSION = os.environ.get("RC_APP_VERSION", "3.0.0").strip() or "3.0.0"
