@@ -1,0 +1,105 @@
+// FAB-0126 card vertical: comandos indisponíveis com motivo, rótulos em português,
+// título = TAG, manutenção vencida nunca "-0 h", alternador de carga identificado.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import ts from "typescript";
+
+const sectionsSrc = readFileSync(
+  "frontend/src/features/generators/vertical-card/VerticalTelemetrySections.tsx",
+  "utf8",
+);
+const { outputText } = ts.transpileModule(sectionsSrc, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+    jsx: ts.JsxEmit.ReactJSX,
+  },
+});
+const stub = new Proxy({}, { get: () => () => null });
+const mod = { exports: {} };
+vm.runInNewContext(outputText, { module: mod, exports: mod.exports, require: () => stub });
+const { maintenanceText } = mod.exports;
+assert.equal(maintenanceText(-0.4), "Vencida");
+assert.equal(maintenanceText(-120), "Vencida");
+assert.equal(maintenanceText(0), "0 h");
+assert.equal(maintenanceText(173.4), "173 h");
+assert.equal(maintenanceText(null), "—");
+console.log("1) manutenção: negativo = 'Vencida', nunca '-0 h'; sem leitura = '—': OK");
+
+for (const english of [
+  "ENGINE STATUS",
+  "RUNNING",
+  "STOPPED",
+  "Oil Pressure",
+  "Coolant Temp.",
+  "Fuel Level",
+  "Battery Voltage",
+  ">Alternator<",
+  "Run Hours",
+  "<span>Maintenance",
+  "Autonomy",
+  "ELECTRICAL",
+  "<h4>ALARMS",
+]) {
+  assert.ok(!sectionsSrc.includes(english), `texto em inglês no card: ${english}`);
+}
+for (const pt of [
+  "ESTADO DO MOTOR",
+  "Pressão do óleo",
+  "Temperatura da água",
+  "Nível de combustível",
+  "Bateria",
+  "Alternador de carga (D+)",
+  "Horímetro",
+  "Manutenção",
+  "Autonomia",
+  "ELÉTRICA",
+  "ALARMES",
+]) {
+  assert.ok(sectionsSrc.includes(pt), `faltou: ${pt}`);
+}
+const card = readFileSync("frontend/src/features/generators/PowerFlowCard.tsx", "utf8");
+for (const english of [
+  '"MAINS"',
+  '"GEN"',
+  '"Frequency"',
+  '"Power Factor"',
+  '"Current (A)"',
+  "COMUNICAÇÃO OK",
+  "FORA DE LINHA",
+]) {
+  assert.ok(!card.includes(english), `texto antigo no card: ${english}`);
+}
+assert.ok(
+  readFileSync(
+    "frontend/src/features/generators/vertical-card/VerticalPowerFlow.tsx",
+    "utf8",
+  ).includes("FLUXO DE ENERGIA"),
+);
+console.log(
+  "2) rótulos do card em português (motor, elétrica, alarmes, fluxo de energia; alternador = D+): OK",
+);
+
+assert.match(card, /\{gen\.tag\}\s*<\/Link>/, "título do card deve ser a TAG do cadastro");
+assert.match(card, /vref-header-name/, "nome do cadastro como subtítulo");
+assert.match(card, /generatorStateReason\(gen\)/, "motivo do estado no cabeçalho");
+console.log("3) título = TAG do cadastro, nome como subtítulo e motivo do estado abaixo: OK");
+
+const controls = readFileSync(
+  "frontend/src/features/generators/vertical-card/VerticalControls.tsx",
+  "utf8",
+);
+assert.match(card, /"Indisponível: gerador sem comunicação"/);
+assert.match(card, /blockReason=\{commandBlockReason\}/);
+assert.match(controls, /disabled=\{!canStart \|\| busy !== null\}/);
+assert.match(controls, /vref-command-blocked/);
+const css = readFileSync(
+  "frontend/src/features/generators/vertical-card/vertical-reference-card.css",
+  "utf8",
+);
+assert.match(css, /\.vref-flow-html-btn:disabled \{[^}]*grayscale\(1\)/);
+console.log(
+  "4) START/STOP/modos desabilitados sem comunicação, esmaecidos e com o motivo escrito: OK",
+);
+console.log("FAB-0126 card vertical: OK");
