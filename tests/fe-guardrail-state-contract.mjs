@@ -11,7 +11,8 @@ export function generatorState(g: S) {
   if (g.status === "online") return "online";
   return g.communicating === false ? "sem_comunicacao" : "comunicando_alarme";
 }`;
-const right = `
+// helper de 2a161a6f (passava no contrato R94; reprovado no R95-01)
+const r94 = `
 type S = { status: string; enabled?: boolean; telemetryStale?: boolean; communicating?: boolean | null };
 export function generatorState(g: S) {
   if (g.enabled === false) return "retirado";
@@ -23,6 +24,21 @@ export function generatorState(g: S) {
     if (g.communicating === false) return "sem_comunicacao";
     return "nd";
   }
+  return "nd";
+}`;
+const right = `
+type S = {
+  status: string; enabled?: boolean; telemetryStale?: boolean;
+  communicating?: boolean | null; communication?: string | null;
+};
+export function generatorState(g: S) {
+  if (g.enabled === false) return "retirado";
+  if (g.status === "nao_configurado" || g.communication === "nao_configurado") return "nao_configurado";
+  if (g.telemetryStale || g.status === "offline" || g.communicating === false ||
+      g.communication === "offline" || g.communication === "degraded") return "sem_comunicacao";
+  if (g.communicating !== true) return "nd";
+  if (g.status === "online") return "online";
+  if (g.status === "alerta") return "comunicando_alarme";
   return "nd";
 }`;
 
@@ -38,6 +54,18 @@ assert.ok(
 assert.ok(
   bad.some((v) => v.startsWith("status não reconhecido")),
   bad.join("\n"),
+);
+const r94bad = generatorStateContractViolations(r94);
+assert.ok(
+  r94bad.some((v) => v.startsWith("online com communicating=false")),
+  r94bad.join("\n"),
+);
+assert.ok(
+  r94bad.some((v) => v.startsWith("online com communication=offline")),
+  r94bad.join("\n"),
+);
+console.log(
+  `1b) helper de 2a161a6f (R95-01: online com comunicação negada) rejeitado: ${r94bad.length} violações: OK`,
 );
 console.log(`1) versão do F1 reprovada (6b6f53a3) rejeitada: ${bad.length} violações: OK`);
 
