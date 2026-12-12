@@ -31,6 +31,8 @@ from .production_guard import production_mode, validate_production_runtime
 STATUS_FILE = Path(os.environ.get("RC_BRIDGE_STATUS_FILE", "/run/rc-geradores/bridge-status.json"))
 CONNECT_RATE_LIMIT = max(1, int(os.environ.get("RC_RAPID_CONNECT_RATE_LIMIT", "30")))
 REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER", "30")))
+# FAB-0114 (Q01 rev 85): REPLACE_ACTIVE_AFTER não decide mais a admissão; com a sessão antiga aberta
+# toda conexão de outro IP passa pela sonda (_takeover_needs_probe). Mantido só como informação.
 # FAB-0114: o modem trocou de IP público; a sessão antiga estava meio-morta (RX recente, de
 # antes da troca) e a proteção acima recusou a reconexão legítima até o modem desistir.
 # Agora (decisão M01, Q01 rev 81/82), com sessão protegida, a conexão NOVA de outro IP fica EM
@@ -988,6 +990,17 @@ class HardenedBridgePort(bridge.BridgePort):
             self._attempts_pruned_at = now
         return True
 
+    def _takeover_needs_probe(self, incoming) -> bool:
+        """FAB-0114 (Q01 rev 85): com sessão antiga ABERTA, toda conexão de outro IP passa pela
+        sonda, sem atalho pela idade do último RX. Antes (pré-existente na main), com o Rapid
+        parado > REPLACE_ACTIVE_AFTER (30 s) e o socket antigo saudável, outro IP permitido
+        substituía a sessão direto, sem prova de falha."""
+        current_writer = self.remote_writer
+        if current_writer is None or current_writer.is_closing():
+            return False
+        current = self._peer_ip(self.remote_peer)
+        return current is not None and current != incoming
+
     def _active_peer_is_protected(self, incoming, now_epoch: int) -> bool:
         current_writer = self.remote_writer
         if current_writer is None or current_writer.is_closing():
@@ -1102,7 +1115,7 @@ class HardenedBridgePort(bridge.BridgePort):
         if not self._rate_allowed(address, now_mono):
             await self._reject(writer, "limite de conexões por minuto excedido")
             return
-        if self._active_peer_is_protected(address, now_epoch):
+        if self._takeover_needs_probe(address):
             stats = self.m_sessions["staleTakeover"]
             held = self._takeover_held
             if held is not None and not held[1].is_closing():
@@ -1116,7 +1129,7 @@ class HardenedBridgePort(bridge.BridgePort):
                 if self._closing or writer.is_closing():
                     await bridge.close_writer(writer)
                     return
-                if self._active_peer_is_protected(address, int(time.time())):
+                if self._takeover_needs_probe(address):
                     old_peer = self._peer_ip(self.remote_peer)
                     self._takeover_held = (address, writer)
                     bridge.log(
@@ -1227,8 +1240,8 @@ class HardenedBridgePort(bridge.BridgePort):
                 writer, failures, silent0 = current, 0, self._silent_read_timeouts
                 reader0 = self.remote_reader
                 arrived0 = self._rx_arrived(reader0)
-                if candidate_ip is not None and not self._active_peer_is_protected(candidate_ip, int(time.time())):
-                    return "dead", "sessão trocada por outra não protegida durante a espera"
+                if candidate_ip is not None and not self._takeover_needs_probe(candidate_ip):
+                    return "dead", "sessão trocada por outra do mesmo IP da candidata durante a espera"
             if loop.time() >= deadline:
                 return "inconclusive", waiting
             reads = sorted(self._probe_reads.items(), key=lambda item: -item[1][1])[:3]

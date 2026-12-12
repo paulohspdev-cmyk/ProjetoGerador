@@ -17,6 +17,8 @@ expiram sem nenhum byte contam como prova (mesma regra das 2); a candidata é re
 promoção. Limite aceito: sem autenticação do peer (mitigação = allowlist + sonda).
 Q01 rev 84: QUALQUER byte que chegue na sessão antiga desde a chegada da candidata (parcial, de
 qualquer Unit) = viva; a prova de morta exige timeouts consecutivos com zero bytes na sessão.
+Q01 rev 85: com a sessão antiga aberta, TODA conexão de outro IP passa pela sonda (sem o atalho
+pré-existente na main de substituir direto quando o último RX tinha mais de 30 s).
 
 Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0,2 s:
   A) antiga saudável e OCIOSA (Rapid parado): 1 leitura de sonda, resposta -> nova fechada;
@@ -32,7 +34,8 @@ Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0
   H) rev 83: barreira que limpa a antiga = morta; leituras do Rapid sem byte (sem cache e sem
      sonda possível) promovem; candidata que fecha antes da promoção não derruba a antiga;
   I) rev 84: Unit A morta + Unit B respondendo = viva (2 timeouts da A não derrubam); MBAP
-     parcial (bytes no buffer sem frame completo) = viva.
+     parcial (bytes no buffer sem frame completo) = viva;
+  J) rev 85: Rapid parado > 30 s (último RX velho) + antiga saudável = candidata fechada.
 """
 
 import asyncio
@@ -501,6 +504,26 @@ async def main():
     assert port.bytes_rx == 0  # não consumido: só o marcador de chegada viu
     print("I) rev 84: Unit A morta + Unit B respondendo = viva (timeouts não consecutivos); MBAP parcial "
           "(3 B no buffer) = viva: OK")
+
+    # J) Rapid parado > 30 s: último RX velho, socket antigo saudável. Antes, outro IP substituía direto.
+    h = Harness(16010)
+    await h.start()
+    h.stop.set()
+    await h.poll_task
+    old_rx = int(time.time()) - 60
+    h.port.last_rx_at = h.port.connected_at = old_rx  # nada recebido há 60 s (> REPLACE_ACTIVE_AFTER)
+    assert not h.port._active_peer_is_protected(rt.ipaddress.ip_address(NEW_IP), int(time.time()))
+    before = len(h.old.frames)
+    new = Modem(0x2222, NEW_IP)
+    h.connect(new)
+    took = await h.wait(lambda: new.closed or h.port.remote_writer is new, 3)
+    assert took is not None and new.closed and h.port.remote_writer is h.old and not h.old.closed, \
+        (took, new.closed, h.port.remote_writer is new)
+    assert len(h.old.frames) - before == 1 and h.old.frames[-1][7] == 3, h.old.frames[before:]  # 1 leitura de sonda
+    assert h.stats()["staleTakeover"] == takeover(probed=1, keptAlive=1) and h.stats()["replaced"] == 0, h.stats()
+    await h.finish()
+    print(f"J) rev 85: Rapid parado há 60 s + antiga saudável: sonda de leitura respondida, candidata fechada "
+          f"em {took:.2f}s (antes: substituição direta): OK")
 
 asyncio.run(main())
 print("RC Geradores sessão meio-morta não bloqueia reconexão do modem (FAB-0114): OK")
