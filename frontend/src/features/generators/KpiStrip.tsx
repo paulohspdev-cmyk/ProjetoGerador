@@ -1,6 +1,7 @@
 import { Activity, AlertTriangle, Gauge, PowerOff, Server, XCircle } from "lucide-react";
 
 import { generatorDisplayStatus } from "@/data/generators";
+import { isCommunicatingWithAlarm } from "./dse-alarm-display";
 import { useGenerators } from "./GeneratorsProvider";
 
 export function KpiStrip() {
@@ -39,7 +40,13 @@ export function KpiStrip() {
       icon: AlertTriangle,
       label: "Alerta",
       value: count("alerta"),
-      sub: pct(count("alerta")),
+      // FAB-0123: quantos dos "alerta" seguem comunicando (em alarme, não offline).
+      sub: (() => {
+        const communicating = generators.filter(isCommunicatingWithAlarm).length;
+        return communicating
+          ? `${communicating} comunicando em alarme · ${pct(count("alerta"))}`
+          : pct(count("alerta"));
+      })(),
       tone: "text-alert",
     },
     {
