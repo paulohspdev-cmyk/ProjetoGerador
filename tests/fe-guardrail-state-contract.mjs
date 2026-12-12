@@ -70,6 +70,42 @@ console.log(
 console.log(`1) versão do F1 reprovada (6b6f53a3) rejeitada: ${bad.length} violações: OK`);
 
 assert.deepEqual(generatorStateContractViolations(right), []);
+
+// R95-01 (M01): generatorDisplayStatus legado (só olhava stale) é rejeitado
+const legacyDisplay = `${right}
+export function generatorDisplayStatus(g: { status: string; telemetryStale?: boolean }) {
+  if (g.status === "nao_configurado") return "nao_configurado";
+  if (g.telemetryStale) return "stale";
+  return g.status;
+}
+export function isGeneratorConnected(g: { status: string; telemetryStale?: boolean }) {
+  const s = generatorDisplayStatus(g);
+  return s === "online" || s === "alerta";
+}`;
+const legacyBad = generatorStateContractViolations(legacyDisplay);
+assert.ok(
+  legacyBad.some((v) => v.startsWith("generatorDisplayStatus: online com communicating=false")),
+  legacyBad.join("\n"),
+);
+assert.ok(
+  legacyBad.some((v) => v.startsWith("isGeneratorConnected: online com communication=offline")),
+  legacyBad.join("\n"),
+);
+const fixedDisplay = `${right}
+export function generatorDisplayStatus(g: { status: string; telemetryStale?: boolean; communicating?: boolean | null; communication?: string | null }) {
+  if (g.status === "nao_configurado" || g.communication === "nao_configurado") return "nao_configurado";
+  if (g.telemetryStale) return "stale";
+  if (g.status === "offline" || g.communicating !== true || g.communication === "offline" || g.communication === "degraded") return "offline";
+  return g.status;
+}
+export function isGeneratorConnected(g: { status: string; communicating?: boolean | null; communication?: string | null; telemetryStale?: boolean }) {
+  const s = generatorDisplayStatus(g);
+  return s === "online" || s === "alerta";
+}`;
+assert.deepEqual(generatorStateContractViolations(fixedDisplay), []);
+console.log(
+  `2b) generatorDisplayStatus/isGeneratorConnected legados rejeitados (${legacyBad.length} violações); corrigidos aceitos: OK`,
+);
 console.log("2) versão corrigida (desconhecido = N/D) aceita: OK");
 
 assert.deepEqual(generatorStateContractViolations("export const x = 1;"), [
