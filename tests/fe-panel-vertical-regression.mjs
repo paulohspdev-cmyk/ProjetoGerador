@@ -90,7 +90,8 @@ const controls = readFileSync(
   "frontend/src/features/generators/vertical-card/VerticalControls.tsx",
   "utf8",
 );
-assert.match(card, /"Indisponível: gerador sem comunicação"/);
+// motivo vem da regra única commandAvailability (textos testados em fe-panel-state-regression)
+assert.match(card, /!availability\.available\s*\?\s*availability\.reason/);
 assert.match(card, /blockReason=\{commandBlockReason\}/);
 assert.match(controls, /disabled=\{!canStart \|\| busy !== null\}/);
 assert.match(controls, /vref-command-blocked/);
@@ -103,3 +104,27 @@ console.log(
   "4) START/STOP/modos desabilitados sem comunicação, esmaecidos e com o motivo escrito: OK",
 );
 console.log("FAB-0126 card vertical: OK");
+
+// R94-F3 (Q01 rev 94, P0): o card usa a regra única de disponibilidade de comando
+{
+  const card = readFileSync("frontend/src/features/generators/PowerFlowCard.tsx", "utf8");
+  assert.match(card, /const availability = commandAvailability\(gen\);/);
+  assert.match(
+    card,
+    /const canOperate = can\("operate"\) && inProgressCooldown === null && availability\.available;/,
+  );
+  // nenhum gate paralelo baseado só em status "online"/"alerta"
+  assert.ok(!/gen\.status === "online" \|\| gen\.status === "alerta"/.test(card), "gate paralelo");
+  // o handler confere o mesmo gate (canAction usa canOperate)
+  assert.match(card, /const canAction = \(action: IndustrialCommandAction\) =>\s*canOperate &&/);
+  assert.match(card, /if \(!canAction\(action\) \|\|/);
+  // desconhecido no cabeçalho: neutro, nunca vermelho
+  assert.match(card, /state === "nd"\s*\?\s*"ESTADO N\/D"/);
+  assert.match(
+    card,
+    /state === "retirado" \|\| state === "nao_configurado" \|\| state === "nd"\s*\?\s*"is-unconfigured"/,
+  );
+  console.log(
+    "5) card Vertical: START/STOP/modos só com comunicação comprovada (alerta+sem comunicação bloqueia, inclusive no handler); N/D neutro no cabeçalho: OK",
+  );
+}

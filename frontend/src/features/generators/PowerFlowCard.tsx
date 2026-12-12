@@ -5,6 +5,7 @@ import { useAuth } from "@/features/auth/AuthProvider";
 import { useCommandGuard } from "@/features/scada/ScadaOpsProvider";
 import {
   generatorDisplayStatus,
+  commandAvailability,
   generatorState,
   generatorStateReason,
   isGeneratorConnected,
@@ -334,19 +335,16 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
 
   const inProgressCooldown = useCommandCooldown(gen.id, runningKnown, running);
 
-  const canOperate =
-    can("operate") &&
-    inProgressCooldown === null &&
-    !gen.telemetryStale &&
-    (gen.status === "online" || gen.status === "alerta");
   const state = generatorState(gen);
+  // R94-F3: comando só com comunicação comprovada (regra única commandAvailability). O mesmo
+  // gate habilita os botões e é conferido no handler (canAction).
+  const availability = commandAvailability(gen);
+  const canOperate = can("operate") && inProgressCooldown === null && availability.available;
   // FAB-0126 (2): motivo explícito quando os comandos estão indisponíveis.
   const commandBlockReason = !can("operate")
     ? "Indisponível: seu perfil não pode comandar"
-    : gen.telemetryStale ||
-        !(gen.status === "online" || gen.status === "alerta") ||
-        state === "sem_comunicacao"
-      ? "Indisponível: gerador sem comunicação"
+    : !availability.available
+      ? availability.reason
       : inProgressCooldown !== null
         ? "Indisponível: comando em andamento"
         : "";
@@ -396,14 +394,18 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
           ? "ONLINE"
           : state === "retirado"
             ? "RETIRADO"
-            : "SEM COMUNICAÇÃO";
+            : state === "nao_configurado"
+              ? "SEM VÍNCULO"
+              : state === "nd"
+                ? "ESTADO N/D"
+                : "SEM COMUNICAÇÃO";
   const statusReason = generatorStateReason(gen);
   const statusClass =
     state === "comunicando_alarme"
       ? "is-alert"
       : state === "online"
         ? "is-online"
-        : state === "retirado"
+        : state === "retirado" || state === "nao_configurado" || state === "nd"
           ? "is-unconfigured"
           : "is-offline";
   const modeLabel = headerMode(gen.mode, modeKnown);
