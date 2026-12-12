@@ -12,6 +12,9 @@ antiga e promove a nova. Sem tráfego não é prova. Uma em espera por porta.
 Q01 rev 82: correlação/barreira RTU = viva (só erro REAL de socket = morta); sem leitura
 conhecida ou Unit RTU bloqueada NÃO recusa: espera a 1ª leitura do Rapid / a liberação dentro de
 RC_BRIDGE_TAKEOVER_WINDOW (120 s); só ao fim da janela sem prova a nova é fechada.
+Q01 rev 83: barreira/correlação RTU que LIMPA a antiga = morta; leituras do próprio Rapid que
+expiram sem nenhum byte contam como prova (mesma regra das 2); a candidata é revalidada antes da
+promoção. Limite aceito: sem autenticação do peer (mitigação = allowlist + sonda).
 
 Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0,2 s:
   A) antiga saudável e OCIOSA (Rapid parado): 1 leitura de sonda, resposta -> nova fechada;
@@ -23,7 +26,9 @@ Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0
      Rapid vira sonda -> saudável fecha a nova / morta promove; sem leitura até o fim da janela ->
      só então a nova é fechada;
   G) RTU: correlação/barreira = viva; SocketSessionLost/RST = morta; ConnectionError genérico com
-     socket aberto não é prova; Unit bloqueada espera a liberação dentro da janela.
+     socket aberto não é prova; Unit bloqueada espera a liberação dentro da janela;
+  H) rev 83: barreira que limpa a antiga = morta; leituras do Rapid sem byte (sem cache e sem
+     sonda possível) promovem; candidata que fecha antes da promoção não derruba a antiga.
 """
 
 import asyncio
@@ -366,6 +371,69 @@ async def main():
     assert verdict == "alive" and time.monotonic() - started >= 0.8 and len(calls) > 2, (verdict, detail, calls)
     print("G) RTU: correlação/barreira = viva; SocketSessionLost/RST/EOF = morta; ConnectionError genérico "
           "e Unit bloqueada não são prova (esperam a janela); Unit liberada é sondada: OK")
+
+    # H1) barreira/correlação que LIMPA a sessão antiga = morta; mantendo a sessão = viva.
+    for exc_type in (rt.RtuSessionBarrier, rt.RtuCorrelationLost):
+        rtu = rt.HardenedRtuBridgePort(16003)
+        old_writer = Modem(0, OLD_IP)
+        rtu.remote_writer = old_writer
+        rtu.rtu_timeout = 0.3
+        rtu._probe_reads = {1: (READ_2, time.monotonic())}
+
+        async def clears(unit, pdu, rtu=rtu, old_writer=old_writer, exc_type=exc_type):
+            rtu.bytes_tx += 8
+            rtu.bytes_rx += 9
+            old_writer.close()  # a própria bridge encerra a sessão (barreira)
+            raise exc_type("Unit voltou a responder após timeout")
+
+        rtu.request_locked = clears
+        verdict, detail = await rtu._probe_protected_session(Modem(0, NEW_IP))
+        assert verdict == "dead", (exc_type.__name__, verdict, detail)
+
+    # H2) sem cache e sem sonda possível: leituras do Rapid que expiram sem byte promovem.
+    port = rt.HardenedBridgePort(16004)
+    old = Modem(0x1111, OLD_IP)
+    old.alive = False
+    port.remote_writer = old
+    port.remote_peer = (OLD_IP, 40000)
+    candidate = Modem(0, NEW_IP)
+    probe_task = asyncio.create_task(port._probe_protected_session(candidate))
+    await asyncio.sleep(0.3)
+    assert not probe_task.done()  # sem prova ainda: espera, não recusa
+    for _ in range(2):  # o Rapid tenta ler na antiga; nenhum byte volta
+        port.bytes_tx += 12
+        port._silent_read_timeouts += 1
+        await asyncio.sleep(0.3)
+    verdict, detail = await asyncio.wait_for(probe_task, 2)
+    assert verdict == "dead" and "do Rapid" in detail, (verdict, detail)
+    h = Harness(16005)  # e de ponta a ponta: leituras reais do Rapid na antiga morta contam
+    await h.start()
+    h.old.alive = False
+    await asyncio.sleep(2 * T + 0.5)
+    silent = h.port._silent_read_timeouts
+    assert silent >= 1, silent
+    await h.finish()
+
+    # H3) candidata fecha entre o veredito e a promoção: nada promovido, antiga intocada.
+    h = Harness(16006)
+    await h.start()
+    h.stop.set()
+    await h.poll_task
+    new = Modem(0x2222, NEW_IP)
+
+    async def dead_but_candidate_left(candidate, candidate_ip=None):
+        candidate.close()
+        return "dead", "simulado"
+
+    h.port._probe_protected_session = dead_but_candidate_left
+    h.connect(new)
+    await asyncio.sleep(0.3)
+    assert h.port.remote_writer is h.old and not h.old.closed
+    assert h.stats()["staleTakeover"] == takeover(probed=1, candidateGone=1), h.stats()
+    assert h.stats()["replaced"] == 0
+    await h.finish()
+    print("H) rev 83: barreira/correlação que limpa a antiga = morta; leituras do Rapid sem byte promovem "
+          "sem cache; candidata fechada antes da promoção não derruba a antiga: OK")
 
 asyncio.run(main())
 print("RC Geradores sessão meio-morta não bloqueia reconexão do modem (FAB-0114): OK")

@@ -46,6 +46,9 @@ REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER"
 #   RC_BRIDGE_TAKEOVER_WINDOW (padrão 120 s) sem prova nenhuma a nova é fechada.
 # Sem tráfego não é prova. Uma conexão em espera por porta: outra do MESMO IP substitui a
 # espera; de outro IP é recusada.
+# Q01 rev 83: barreira/correlação RTU que LIMPA a antiga = morta; leituras do próprio Rapid que
+# expiram sem nenhum byte contam como prova; a candidata é revalidada antes da promoção.
+# Limite aceito (decisão M01): sem autenticação física do peer; mitigação = allowlist + sonda.
 TAKEOVER_PROBE_ATTEMPTS = 2
 TAKEOVER_WINDOW_SECONDS = float(bridge._env_int("RC_BRIDGE_TAKEOVER_WINDOW", 120, 10, 600))
 TAKEOVER_RETRY_SECONDS = 0.25
@@ -907,6 +910,7 @@ class HardenedBridgePort(bridge.BridgePort):
                                                             "candidateGone", "heldReplaced",
                                                             "heldRejected", "inconclusive")}}
         self._probe_reads: dict[int, tuple[bytes, float]] = {}  # Unit -> (PDU de leitura, último OK)
+        self._silent_read_timeouts = 0  # leituras do Rapid enviadas que expiraram sem nenhum byte
         self._takeover_lock = asyncio.Lock()
         self._takeover_held = None  # (ip, writer) da única conexão em espera da porta
         self.m_requests = {k: 0 for k in ("total", "ok", "exception", "timeout", "expired",
@@ -1146,6 +1150,14 @@ class HardenedBridgePort(bridge.BridgePort):
                         )
                         await self._reject(writer, "sessão legítima de outro peer ainda está ativa")
                         return
+                    if writer.is_closing():  # Q01 rev 83: candidata fechou -> não promove nem derruba a antiga
+                        stats["candidateGone"] += 1
+                        bridge.log(
+                            f"porta {self.remote_port}: sessão de {old_peer} morta ({detail}), mas a conexão "
+                            f"em espera de {address} já fechou; nada promovido, antiga intocada"
+                        )
+                        await bridge.close_writer(writer)
+                        return
                     stats["replacedDead"] += 1
                     bridge.log(
                         f"porta {self.remote_port}: sessão de {old_peer} morta ({detail}); fechada e "
@@ -1183,15 +1195,21 @@ class HardenedBridgePort(bridge.BridgePort):
         writer = self.remote_writer
         timeout = self._request_timeout_seconds()
         failures = 0
+        silent0 = self._silent_read_timeouts
         waiting = "aguardando a primeira leitura do Rapid nesta porta"
         while True:
+            rapid_silent = self._silent_read_timeouts - silent0
+            if failures + rapid_silent >= TAKEOVER_PROBE_ATTEMPTS and self.remote_writer is writer:
+                return "dead", (
+                    f"{failures} leitura(s) de sonda e {rapid_silent} do Rapid sem nenhum byte de volta"
+                )
             if candidate.is_closing():
                 return "gone", "o peer novo fechou a conexão durante a espera"
             current = self.remote_writer
             if current is None or current.is_closing():
                 return "dead", "sessão encerrada durante a espera"
             if current is not writer:  # o próprio peer antigo reconectou: sonda a sessão atual
-                writer, failures = current, 0
+                writer, failures, silent0 = current, 0, self._silent_read_timeouts
                 if candidate_ip is not None and not self._active_peer_is_protected(candidate_ip, int(time.time())):
                     return "dead", "sessão trocada por outra não protegida durante a espera"
             if loop.time() >= deadline:
@@ -1205,9 +1223,7 @@ class HardenedBridgePort(bridge.BridgePort):
                 if kind == "noanswer":
                     failures += 1
                     sent = True
-                    if failures >= TAKEOVER_PROBE_ATTEMPTS:
-                        return "dead", f"{failures} leituras de sonda sem resposta em {2 * timeout:g} s cada"
-                    break  # repete a mesma leitura
+                    break  # o topo do laço decide (sonda + leituras do Rapid sem resposta)
                 if kind == "retry":
                     waiting = detail
                     break  # sem prova; pausa e reavalia
@@ -1237,8 +1253,12 @@ class HardenedBridgePort(bridge.BridgePort):
             raise
         except bridge.MbapSessionChanged:  # antes de TimeoutError (é subclasse); o laço reavalia
             return "retry", "sessão mudou durante a sonda"
-        except (RtuCorrelationLost, RtuSessionBarrier) as exc:  # tráfego RTU de volta: enlace vivo
-            return "alive", f"{label}: {type(exc).__name__} (houve tráfego RTU)"
+        except (RtuCorrelationLost, RtuSessionBarrier) as exc:
+            # Q01 rev 83: se a própria bridge LIMPOU a sessão antiga, ela acabou -> morta (promove);
+            # se a sessão segue de pé, houve tráfego RTU de volta -> viva.
+            if writer.is_closing() or self.remote_writer is not writer:
+                return "dead", f"{label}: {type(exc).__name__} encerrou a sessão antiga"
+            return "alive", f"{label}: {type(exc).__name__} (houve tráfego RTU, sessão mantida)"
         except (asyncio.TimeoutError, TimeoutError, ValueError) as exc:
             if self.bytes_rx != rx0:
                 return "alive", f"{label}: {self.bytes_rx - rx0} B de volta ({type(exc).__name__})"
@@ -1369,6 +1389,7 @@ class HardenedBridgePort(bridge.BridgePort):
             return bridge.exception_pdu(function, 11)
 
         writer = self.remote_writer
+        rx_before, tx_before = self.bytes_rx, self.bytes_tx
         try:
             sent_at = time.monotonic()
             response = await self.request_locked(unit, pdu)
@@ -1386,6 +1407,8 @@ class HardenedBridgePort(bridge.BridgePort):
             )
             return bridge.exception_pdu(function, 11)
         except asyncio.TimeoutError:
+            if self.bytes_tx != tx_before and self.bytes_rx == rx_before:
+                self._silent_read_timeouts += 1  # FAB-0114: prova de morte para a sonda da troca
             self.timeouts += 1
             outcome["kind"] = "timeout"
             failures = int(self._unit_consecutive_timeouts.get(unit, 0)) + 1
