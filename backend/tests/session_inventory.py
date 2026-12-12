@@ -113,3 +113,16 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Bloqueio de login sem corrida (FAB-0109 M8): OK")
+
+# RCG-08 F11-01: URL de webhook (token no caminho) não chega ao perfil visualização (processo separado).
+import subprocess as _f11_subprocess  # noqa: E402
+import sys as _f11_sys  # noqa: E402
+from pathlib import Path as _F11Path  # noqa: E402
+
+_f11_hook = _f11_subprocess.run(
+    [_f11_sys.executable, str(_F11Path(__file__).resolve().parent / "webhook_url_not_exposed.py")],
+    cwd=_F11Path(__file__).resolve().parents[1], stdout=_f11_subprocess.PIPE,
+    stderr=_f11_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _f11_hook.returncode == 0, _f11_hook.stdout
+print("URL de webhook protegida para visualização (RCG-08 F11-01): OK")

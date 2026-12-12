@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import os
 import secrets
 import time
@@ -949,11 +950,21 @@ def enqueue_notification(
 
 
 _SENSITIVE_NOTIFICATION_TYPES = {"auth.password_reset"}
+# RCG-08 F11-01: URLs de webhook podem trazer token no caminho ou na query (Slack, Teams...).
+# GET /api/notifications é aberto ao perfil visualização; ali só aparecem esquema, host e porta.
+_URL_WITH_PATH = re.compile(r"(https?://[^/\s?#;,]+)([/?#][^\s;,]*?)?(?=:\s|[\s;,]|:?$)", re.IGNORECASE)
+
+
+def _redact_urls(text: str) -> str:
+    return _URL_WITH_PATH.sub(lambda m: m.group(1) + ("/…" if m.group(2) else ""), text or "")
 
 
 def _public_notification(row) -> dict:
     item = _row(row)
     item.pop("claim_token", None)
+    for key in ("destination", "last_error"):
+        if isinstance(item.get(key), str):
+            item[key] = _redact_urls(item[key])
     if item.get("event_type") in _SENSITIVE_NOTIFICATION_TYPES:
         # Security delivery payloads may contain one-time credentials. They are
         # intentionally never exposed through operational notification APIs.
