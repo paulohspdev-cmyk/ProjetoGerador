@@ -1,3 +1,4 @@
+import { isGeneratorConnected, userMessage } from "@/data/generators";
 import { Bell, RefreshCcw, Settings2 } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 
@@ -30,10 +31,8 @@ export function CommunicationScreen() {
           <div className="grid gap-2 sm:grid-cols-2">
             {generators.map((g) => {
               const rapidSource = g.telemetrySource === "rapid_scada";
-              const live =
-                rapidSource &&
-                !g.telemetryStale &&
-                (g.status === "online" || g.status === "alerta");
+              // R95-01: comunicação pela regra única (sinal negativo prevalece).
+              const live = rapidSource && isGeneratorConnected(g);
               const measured = live && (g.definedMetrics ?? g.availableMetrics ?? []).length > 0;
               const endpoint =
                 g.transport === "reverse_tcp" && g.listenPort != null
@@ -67,7 +66,11 @@ export function CommunicationScreen() {
                   </div>
                   <p className="mt-1 text-[11px] text-muted-foreground">{g.controller}</p>
                   <p className="num mt-1 text-[11px]">{endpoint}</p>
-                  {g.lastError && <p className="mt-1 text-[11px] text-offline">{g.lastError}</p>}
+                  {g.lastError && (
+                    <p className="mt-1 text-[11px] text-offline" title={g.lastError}>
+                      {userMessage(g.lastError)}
+                    </p>
+                  )}
                 </div>
               );
             })}
