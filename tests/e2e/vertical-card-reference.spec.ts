@@ -133,7 +133,12 @@ test("vertical nasce diferente para ComAp e DSE", async ({ page }) => {
     );
     await expect(card.locator(".vref-data-row").nth(4).locator("b")).toHaveCount(3);
     await expect(card.locator(".vref-summary-grid")).toHaveCount(0);
-    await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(0);
+    // FAB-0126 traduziu a linha "Run Hours" do bloco do motor para "Horímetro"; o resumo antigo
+    // (summary-grid) continua fora do card.
+    await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(1);
+    await expect(
+      card.locator(".vref-engine-row").getByText("Horímetro", { exact: true }),
+    ).toHaveCount(1);
     await expect(card.getByText("Energia", { exact: true })).toHaveCount(0);
     await expect(card.getByText("Partidas", { exact: true })).toHaveCount(0);
     await expect(card.getByText(/ALARM LIST/)).toHaveCount(0);
@@ -443,6 +448,9 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
           ? {
               ...gen,
               status: "online",
+              // R95 (RCG-08): comando só com prova positiva de comunicação.
+              communicating: true,
+              communication: "online",
               telemetryStale: false,
               powerTopology: "genset_only",
               metrics: { rpm: simulatedRpm, power_kw: 50, current_l1: 20, voltage_l1: 220 },
@@ -752,4 +760,109 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
   await expect(startBtn).toBeEnabled();
 
   await page.unrouteAll({ behavior: "wait" });
+});
+
+// RCG-08 Q01 rev 105 (P0): o botão de comando, no CARD e no DETALHE, segue commandAvailability.
+// Com status=online e RPM conhecido, qualquer sinal negativo ou ausente de comunicação bloqueia
+// START/STOP; só a prova positiva (communicating=true, communication=online, não stale) habilita.
+test("card e detalhe bloqueiam comando nos conflitos de comunicação com status online", async ({
+  page,
+}) => {
+  await login(page);
+  expect(201).toBe(
+    await createGenerator(page, {
+      tag: "VERTGATE",
+      controller: "DSE DSE8620 MKII",
+      listenPort: 15131,
+      modbusUnit: 95,
+      rapidDeviceNum: 702,
+    }),
+  );
+  const rows = await (await page.request.get("/api/generators")).json();
+  const created = rows.find((gen: Record<string, unknown>) => gen.tag === "VERTGATE") as
+    { id: string } | undefined;
+  expect(created?.id).toBeTruthy();
+
+  let scenario: Record<string, unknown> = {};
+  await page.route("**/api/generators", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({
+      json: rows.map((gen: Record<string, unknown>) => {
+        if (gen.tag !== "VERTGATE") return gen;
+        const merged: Record<string, unknown> = {
+          ...gen,
+          status: "online",
+          telemetryStale: false,
+          powerTopology: "genset_only",
+          metrics: { rpm: 0, power_kw: 0, current_l1: 0, voltage_l1: 0 },
+          definedMetrics: ["rpm", "power_kw", "current_l1", "voltage_l1"],
+          capabilities: { start: true, stop: true },
+          ...scenario,
+        };
+        for (const [key, value] of Object.entries(scenario)) {
+          if (value === undefined) delete merged[key];
+        }
+        return merged;
+      }),
+    });
+  });
+
+  const cases: Array<{ name: string; patch: Record<string, unknown>; enabled: boolean }> = [
+    {
+      name: "communicating=false",
+      patch: { communicating: false, communication: "online" },
+      enabled: false,
+    },
+    {
+      name: "communication=offline",
+      patch: { communicating: true, communication: "offline" },
+      enabled: false,
+    },
+    {
+      name: "communication=degraded",
+      patch: { communicating: true, communication: "degraded" },
+      enabled: false,
+    },
+    {
+      name: "communication=nao_configurado",
+      patch: { communicating: true, communication: "nao_configurado" },
+      enabled: false,
+    },
+    {
+      name: "stale",
+      patch: { communicating: true, communication: "online", telemetryStale: true },
+      enabled: false,
+    },
+    {
+      name: "comunicação ausente",
+      patch: { communicating: undefined, communication: undefined },
+      enabled: false,
+    },
+    {
+      name: "prova positiva",
+      patch: { communicating: true, communication: "online" },
+      enabled: true,
+    },
+  ];
+
+  for (const item of cases) {
+    scenario = item.patch;
+    await page.goto("/p/geradores");
+    await openGeneratorTools(page);
+    await page.locator('input[aria-label="Buscar gerador"]:visible').first().fill("VERTGATE");
+    const card = page.locator('[data-controller-vendor="dse"]').filter({ hasText: "VERTGATE" });
+    await expect(card, item.name).toBeVisible();
+    const cardStart = card.getByRole("button", { name: "START", exact: true });
+    if (item.enabled) await expect(cardStart, `card: ${item.name}`).toBeEnabled();
+    else await expect(cardStart, `card: ${item.name}`).toBeDisabled();
+    await expect(
+      card.getByRole("button", { name: "STOP", exact: true }),
+      `card: ${item.name}`,
+    ).toBeDisabled();
+
+    await page.goto(`/p/geradores/${created!.id}`);
+    const detailStart = page.getByRole("button", { name: "START", exact: true });
+    if (item.enabled) await expect(detailStart, `detalhe: ${item.name}`).toBeEnabled();
+    else await expect(detailStart, `detalhe: ${item.name}`).toBeDisabled();
+  }
 });
