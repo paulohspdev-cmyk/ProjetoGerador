@@ -164,24 +164,44 @@ export const statusLabel: Record<GenStatus, string> = {
 
 export type GeneratorDisplayStatus = GenStatus | "stale";
 
-export function generatorDisplayStatus(generator: {
+type DisplayInput = {
   status: GenStatus;
   telemetryStale?: boolean | undefined;
-}): GeneratorDisplayStatus {
-  if (generator.status === "nao_configurado") return "nao_configurado";
+  communicating?: boolean | null | undefined;
+  communication?: Generator["communication"] | null | undefined;
+};
+
+/**
+ * R95-01 (RCG-08): mesma regra de generatorState. Sinal negativo de comunicação (offline,
+ * communicating=false, communication offline/degraded) prevalece sobre status online/alerta;
+ * online/alerta só com communicating === true; sem essa prova (snapshot ausente) = "offline"
+ * (sem comunicação), pois o vocabulário legado não tem N/D (generatorState distingue "nd").
+ * Telemetria expirada continua "stale".
+ */
+export function generatorDisplayStatus(generator: DisplayInput): GeneratorDisplayStatus {
+  if (generator.status === "nao_configurado" || generator.communication === "nao_configurado")
+    return "nao_configurado";
   if (generator.telemetryStale) return "stale";
+  if (
+    generator.status === "offline" ||
+    generator.communicating === false ||
+    generator.communication === "offline" ||
+    generator.communication === "degraded" ||
+    generator.communicating !== true
+  )
+    return "offline";
   return generator.status;
 }
 
-export function isGeneratorOnline(generator: Pick<Generator, "status" | "telemetryStale">) {
+export function isGeneratorOnline(generator: DisplayInput) {
   return generatorDisplayStatus(generator) === "online";
 }
 
-export function isGeneratorAlert(generator: Pick<Generator, "status" | "telemetryStale">) {
+export function isGeneratorAlert(generator: DisplayInput) {
   return generatorDisplayStatus(generator) === "alerta";
 }
 
-export function isGeneratorConnected(generator: Pick<Generator, "status" | "telemetryStale">) {
+export function isGeneratorConnected(generator: DisplayInput) {
   const status = generatorDisplayStatus(generator);
   return status === "online" || status === "alerta";
 }
