@@ -272,6 +272,18 @@ def _assert_industrial_state_consistent(generator: dict, binding: dict | None) -
         )
 
 
+def pack_refusal(generator: dict) -> str:
+    """FAB-0115 (4): as recusas de Controller Pack do provisionador, para o dry-run da CLI."""
+    from .controller_library import pack_for_model
+
+    pack = pack_for_model(generator.get("controller_model") or "")
+    if not pack or pack.get("lifecycle") != "production":
+        return "somente Controller Pack production pode ser provisionado"
+    if generator.get("transport") not in (pack.get("transports") or []):
+        return "transporte não homologado por este Controller Pack"
+    return ""
+
+
 def _assert_asset_not_legacy_mirror(asset_id: str) -> None:
     item = domain_store.get_asset(asset_id)
     if item and item.get("legacy_generator_id"):

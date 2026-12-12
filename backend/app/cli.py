@@ -3,6 +3,7 @@
     python -m app.cli generator remap --id <gerador|tag> --port <p> --unit <u> --reason <texto>
                                       [--dry-run (padrão) | --confirm] [--timeout 300]
     python -m app.cli generator remap --revert <id_da_auditoria> --reason <texto> [--confirm]
+    python -m app.cli generator provision --id <gerador|tag> --reason <texto> [--dry-run | --confirm]
     python -m app.cli operation show <operationId>
 
 O remapeamento NÃO tem caminho próprio: com ``--confirm`` ele enfileira a MESMA operação
@@ -10,6 +11,12 @@ O remapeamento NÃO tem caminho próprio: com ``--confirm`` ele enfileira a MESM
 lifecycle worker com as mesmas validações, a mesma auditoria e a mesma reprovisão incremental
 do Rapid (retirada + provisionamento pelo serviço privilegiado, com rollback). Transporte, host
 e habilitação ficam como estão; só porta TCP reversa e Unit mudam.
+
+``generator provision`` (FAB-0115 item 4) enfileira a MESMA operação "provision" da API
+(POST /api/generators/{id}/provision): lifecycle worker, uma operação ativa por gerador,
+auditoria e provisionamento incremental do Rapid pelo serviço privilegiado (que restaura o
+backup em falha). Caso: G-113 com cadastro 15031/Unit 12, rapid_device_num NULL e sem
+Line/Device no Rapid depois do remap 1765.
 
 Nenhum comando é enviado a geradores: este módulo não importa bridge nem control.
 
@@ -292,6 +299,103 @@ def remap(args, requester: str, out) -> int:
     return EXIT_PENDING
 
 
+def _provision_checks(generator: dict) -> dict:
+    """Validações do provisionamento sem gravar (as mesmas recusas do fluxo do worker/script)."""
+    from fastapi import HTTPException
+
+    from .domain_routes import _active_binding, _assert_industrial_state_consistent, pack_refusal
+    from .rapid import load_bindings
+
+    if not generator.get("enabled"):
+        raise CliError(EXIT_INVALID, f"{generator['tag']} está desabilitado; provisionamento recusado")
+    try:
+        binding = _active_binding(generator["id"])
+        _assert_industrial_state_consistent(generator, binding)
+    except HTTPException as exc:
+        raise CliError(EXIT_INVALID, str(exc.detail)) from exc
+    if binding:
+        return {"provisioned": True, "binding": binding}
+    refusal = pack_refusal(generator)
+    if refusal:
+        raise CliError(EXIT_INVALID, refusal)
+    current = _identity(generator)
+    if current["transport"] == "reverse_tcp":
+        try:
+            active_bindings = load_bindings()
+        except Exception as exc:  # noqa: BLE001 - bindings corrompidos bloqueiam (como o worker)
+            raise CliError(EXIT_INVALID, f"bindings do Rapid ilegíveis: {exc}") from exc
+        for other in active_bindings:
+            if (str(other.get("generator_id") or "") != generator["id"]
+                    and other.get("transport") == "reverse_tcp"
+                    and int(other.get("listen_port") or 0) == current["listen_port"]
+                    and int(other.get("modbus_unit") or 0) == current["modbus_unit"]):
+                raise CliError(
+                    EXIT_INVALID,
+                    f"porta {current['listen_port']}/Unit {current['modbus_unit']} já provisionada para "
+                    f"{other.get('tag') or other.get('generator_id')}",
+                )
+    return {"provisioned": False, "binding": None}
+
+
+def provision(args, requester: str, out) -> int:
+    from . import db, platform_store
+
+    if not args.id:
+        raise CliError(EXIT_USAGE, "informe --id")
+    generator = db.get_generator(args.id)
+    if not generator:
+        raise CliError(EXIT_INVALID, f"gerador não encontrado: {args.id}")
+    checked = _provision_checks(generator)
+    plan = {
+        "generator": generator["id"], "tag": generator["tag"], "identity": _fmt(_identity(generator)),
+        "rapidDevice": generator.get("rapid_device_num"),
+        "rapid": "provisionamento incremental (serviço privilegiado, rollback por backup)",
+        "mode": "confirm" if args.confirm else "dry-run",
+    }
+    if checked["provisioned"]:
+        _print(out, {**plan, "result": "já provisionado (binding ativo); nada a fazer"})
+        return 0
+    if not args.confirm:
+        _print(out, {**plan, "result": "validações OK; nada gravado (use --confirm --reason ...)"})
+        return 0
+    reason = str(args.reason or "").strip()
+    if len(reason) < 5:
+        raise CliError(EXIT_USAGE, "--confirm exige --reason com ao menos 5 caracteres")
+    alive, age = _worker_alive()
+    if not alive:
+        raise CliError(
+            EXIT_WORKER,
+            f"lifecycle worker sem heartbeat recente ({age if age is not None else 'nunca'} s); nada enfileirado",
+        )
+    actor = f"cli:{requester}"
+    operation_id = f"cli-provision-{uuid.uuid4()}"
+    audit_id = db.add_audit(
+        actor, "cli_provision", "generator", generator["id"],
+        json.dumps({"identity": _identity(generator), "reason": reason, "operation": operation_id},
+                   ensure_ascii=False, sort_keys=True),
+    )
+    try:
+        platform_store.enqueue_lifecycle_operation(
+            operation_id, generator["id"], "provision",
+            {"operationId": operation_id, "confirmation": "PROVISION"}, actor, "administrador",
+        )
+    except ValueError as exc:
+        db.add_audit(actor, "cli_provision_result", "generator", generator["id"],
+                     f"auditoria={audit_id}; não enfileirado: {exc}")
+        raise CliError(EXIT_INVALID, f"não enfileirado: {exc}") from exc
+    operation = _wait(operation_id, args.timeout, args.poll)
+    status = operation.get("status")
+    db.add_audit(actor, "cli_provision_result", "generator", generator["id"],
+                 f"auditoria={audit_id}; operation={operation_id}; status={status}; "
+                 f"erro={operation.get('error') or '-'}")
+    _print(out, {**plan, "auditId": audit_id, "operation": operation})
+    if status == "succeeded":
+        return 0
+    if status == "failed":
+        return EXIT_FAILED
+    return EXIT_PENDING
+
+
 def show_operation(args, out) -> int:
     from . import platform_store
 
@@ -318,6 +422,14 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--reason", default="")
     rm.add_argument("--timeout", type=float, default=300.0, help="espera pela operação (s)")
     rm.add_argument("--poll", type=float, default=1.0, help=argparse.SUPPRESS)
+    pv = gen.add_parser("provision", help="provisiona no Rapid pela fila do worker (dry-run por padrão)")
+    pv.add_argument("--id", required=True, help="id ou tag do gerador")
+    pv_mode = pv.add_mutually_exclusive_group()
+    pv_mode.add_argument("--dry-run", action="store_true", default=True, help="padrão: só valida e mostra")
+    pv_mode.add_argument("--confirm", action="store_true", help="enfileira o provisionamento")
+    pv.add_argument("--reason", default="")
+    pv.add_argument("--timeout", type=float, default=600.0, help="espera pela operação (s)")
+    pv.add_argument("--poll", type=float, default=1.0, help=argparse.SUPPRESS)
     op = sub.add_parser("operation").add_subparsers(dest="command", required=True)
     show = op.add_parser("show")
     show.add_argument("operation_id")
@@ -334,6 +446,8 @@ def run(argv: list[str] | None = None, *, requester: str = "root", out=None) -> 
     try:
         if args.group == "generator" and args.command == "remap":
             return remap(args, requester, out)
+        if args.group == "generator" and args.command == "provision":
+            return provision(args, requester, out)
         return show_operation(args, out)
     except CliError as exc:
         print(f"ERRO: {exc}", file=sys.stderr)
