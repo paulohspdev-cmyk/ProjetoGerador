@@ -74,6 +74,14 @@ status = industrial_store.maintenance_status(live)
 row = next(item for item in status if item["id"] == plan["id"])
 assert row["state"] == "warning"
 assert round(row["hour_remaining"], 1) == 20.0
+
+# RCG-08 F06-02: manutenção desconhecida nunca vira "ok".
+_unknown = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "maintenance_state_unknown.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    text=True, timeout=180, check=False,
+)
+assert _unknown.returncode == 0, _unknown.stdout
 completed = industrial_store.complete_maintenance(plan["id"], "admin@test", 1230, "Executada")
 assert completed and completed["last_service_hours"] == 1230
 assert industrial_store.list_maintenance_history(plan["id"])[0]["serviced_hours"] == 1230
