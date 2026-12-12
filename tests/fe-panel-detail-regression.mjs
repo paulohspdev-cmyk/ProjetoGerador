@@ -154,3 +154,20 @@ console.log("FAB-0126 detalhe: OK");
     "R95) cabeçalho do detalhe: online+communicating=false e online+communication=offline = sem comunicação, comando bloqueado: OK",
   );
 }
+
+// R95-01 (M01, varredura): model.comm do detalhe usa a regra única (sem status === "online" cru)
+{
+  const model = readFileSync(
+    "frontend/src/features/generators/detail/generator-detail-model.ts",
+    "utf8",
+  );
+  assert.ok(
+    !/status === "online" \|\| gen\.status === "alerta"/.test(model),
+    "leitura direta de status online/alerta no modelo do detalhe",
+  );
+  assert.match(
+    model,
+    /comm:\s*gen\.telemetrySource === "rapid_scada" && isGeneratorConnected\(gen\)/,
+  );
+  console.log("R95b) modelo do detalhe: comunicação pela regra única (isGeneratorConnected): OK");
+}

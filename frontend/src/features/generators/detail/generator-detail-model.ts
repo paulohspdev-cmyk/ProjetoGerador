@@ -1,4 +1,9 @@
-import { generatorState, generatorStateLabel, type Generator } from "@/data/generators";
+import {
+  generatorState,
+  generatorStateLabel,
+  isGeneratorConnected,
+  type Generator,
+} from "@/data/generators";
 import type { IndustrialCommandAction } from "@/lib/api";
 
 import { readGeneratorTelemetry } from "../generator-health";
@@ -560,9 +565,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
     parameters,
     ready: statusText(gen, running),
     name: displayGeneratorName(gen),
-    comm:
-      gen.telemetrySource === "rapid_scada" &&
-      !gen.telemetryStale &&
-      (gen.status === "online" || gen.status === "alerta"),
+    // R95-01: comunicação pela regra única (sinal negativo prevalece sobre status online).
+    comm: gen.telemetrySource === "rapid_scada" && isGeneratorConnected(gen),
   };
 }
