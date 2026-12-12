@@ -1,0 +1,68 @@
+import { expect, test, type Browser, type Page } from "@playwright/test";
+
+// RCG-08 Fase 08: texto cortado e sobreposição nas larguras da missão.
+const adminEmail = process.env.E2E_ADMIN_EMAIL || "";
+const adminPassword = process.env.E2E_ADMIN_PASSWORD || "";
+
+async function pageAt(browser: Browser, width: number): Promise<Page> {
+  const context = await browser.newContext({
+    viewport: { width, height: width <= 430 ? 844 : 900 },
+    isMobile: width <= 430,
+    hasTouch: width <= 430,
+  });
+  const page = await context.newPage();
+  await page.goto("/login");
+  await page.getByLabel("E-mail").fill(adminEmail);
+  await page.locator('input[aria-label="Senha"]').fill(adminPassword);
+  await page.getByRole("button", { name: "Entrar" }).click();
+  await expect(page).not.toHaveURL(/\/login$/);
+  return page;
+}
+
+const truncated = (page: Page, selector: string) =>
+  page.locator(selector).evaluateAll((els) =>
+    els
+      .filter((el) => (el as HTMLElement).offsetParent !== null)
+      .filter((el) => (el as HTMLElement).scrollWidth > (el as HTMLElement).clientWidth + 1)
+      .map((el) => (el.textContent || "").trim()),
+  );
+
+for (const width of [1920, 1366, 1024]) {
+  test(`marca e rótulos do Trabalho pendente sem corte em ${width}px`, async ({ browser }) => {
+    const page = await pageAt(browser, width);
+    await page.goto("/", { waitUntil: "networkidle" });
+    expect(await truncated(page, ".rc-sidebar-brand-title, .rc-sidebar-brand-sub")).toEqual([]);
+    expect(await truncated(page, "[data-work-label]")).toEqual([]);
+    await expect(page.locator("[data-work-label]")).toHaveCount(4);
+    await page.context().close();
+  });
+}
+
+for (const width of [1024, 768, 390, 360]) {
+  test(`aviso de falha parcial não cobre os indicadores em ${width}px`, async ({ browser }) => {
+    const page = await pageAt(browser, width);
+    await page.route("**/api/system/health", (route) => route.fulfill({ status: 503, json: {} }));
+    await page.goto("/", { waitUntil: "networkidle" });
+    const toast = page.locator(".rc-decision-toast");
+    await expect(toast).toBeVisible();
+    const box = await toast.boundingBox();
+    const covered = await page
+      .locator(".rc-decision-screen section, .rc-decision-screen article")
+      .evaluateAll(
+        (els, t) =>
+          els
+            .filter((el) => !el.contains(document.querySelector(".rc-decision-toast")))
+            .map((el) => el.getBoundingClientRect())
+            .filter(
+              (r) =>
+                r.width > 0 &&
+                t &&
+                Math.min(r.right, t.x + t.width) - Math.max(r.left, t.x) > 4 &&
+                Math.min(r.bottom, t.y + t.height) - Math.max(r.top, t.y) > 4,
+            ).length,
+        box,
+      );
+    expect(covered, "aviso sobre os indicadores").toBe(0);
+    await page.context().close();
+  });
+}
