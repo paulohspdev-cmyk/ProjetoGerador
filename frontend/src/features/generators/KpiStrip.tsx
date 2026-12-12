@@ -1,19 +1,13 @@
 import { Activity, AlertTriangle, Gauge, PowerOff, Server, XCircle } from "lucide-react";
 
-import { generatorDisplayStatus } from "@/data/generators";
-import { isCommunicatingWithAlarm } from "./dse-alarm-display";
+import { generatorStateCounts, generatorStateLabel } from "@/data/generators";
 import { useGenerators } from "./GeneratorsProvider";
 
 export function KpiStrip() {
   const { generators } = useGenerators();
-  const total = generators.length;
-  const count = (s: "online" | "alerta" | "offline" | "nao_configurado") =>
-    generators.filter((generator) => {
-      const displayStatus = generatorDisplayStatus(generator);
-      return s === "offline"
-        ? displayStatus === "offline" || displayStatus === "stale"
-        : displayStatus === s;
-    }).length;
+  // FAB-0126: uma fonte só para as contagens (as mesmas regras em todas as telas).
+  const counts = generatorStateCounts(generators);
+  const total = counts.total;
   const pct = (n: number) =>
     `${total ? ((n / total) * 100).toFixed(1).replace(".", ",") : "0,0"}% do total`;
   const latencyRows = generators.filter((g) => g.latency != null && Number.isFinite(g.latency));
@@ -31,36 +25,32 @@ export function KpiStrip() {
     },
     {
       icon: Activity,
-      label: "Online",
-      value: count("online"),
-      sub: pct(count("online")),
+      label: generatorStateLabel.online,
+      value: counts.online,
+      sub: pct(counts.online),
       tone: "text-online",
     },
     {
       icon: AlertTriangle,
-      label: "Alerta",
-      value: count("alerta"),
-      // FAB-0123: quantos dos "alerta" seguem comunicando (em alarme, não offline).
-      sub: (() => {
-        const communicating = generators.filter(isCommunicatingWithAlarm).length;
-        return communicating
-          ? `${communicating} comunicando em alarme · ${pct(count("alerta"))}`
-          : pct(count("alerta"));
-      })(),
+      label: generatorStateLabel.comunicando_alarme,
+      value: counts.comunicando_alarme,
+      sub: pct(counts.comunicando_alarme),
       tone: "text-alert",
     },
     {
       icon: XCircle,
-      label: "Offline",
-      value: count("offline"),
-      sub: pct(count("offline")),
+      label: generatorStateLabel.sem_comunicacao,
+      value: counts.sem_comunicacao,
+      sub: counts.sem_comunicacao
+        ? `Modem offline ou gerador sem resposta · ${pct(counts.sem_comunicacao)}`
+        : pct(counts.sem_comunicacao),
       tone: "text-offline",
     },
     {
       icon: PowerOff,
-      label: "Não configurados",
-      value: count("nao_configurado"),
-      sub: pct(count("nao_configurado")),
+      label: generatorStateLabel.retirado,
+      value: counts.retirado,
+      sub: pct(counts.retirado),
       tone: "text-muted-foreground",
     },
     {

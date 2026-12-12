@@ -32,7 +32,7 @@ export function isCommunicatingWithAlarm(gen: AlarmGen): boolean {
 
 /** Rótulo curto do estado (pílula/cabeçalho do card). */
 export function communicationStatusLabel(gen: AlarmGen, fallback: string): string {
-  return isCommunicatingWithAlarm(gen) ? "COMUNICANDO · EM ALARME" : fallback;
+  return isCommunicatingWithAlarm(gen) ? "COMUNICANDO COM ALARME" : fallback;
 }
 
 /** Resumo de uma linha do alarme ativo, ou "" quando não há alarme DSE explicado. */
