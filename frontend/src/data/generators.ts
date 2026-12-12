@@ -219,19 +219,31 @@ type StateInput = {
   enabled?: boolean | undefined;
   telemetryStale?: boolean | undefined;
   communicating?: boolean | null | undefined;
+  communication?: Generator["communication"] | null | undefined;
 };
 
+/**
+ * Estado único do gerador (RCG-08, Q01 rev 94/95). Qualquer sinal negativo de comunicação
+ * (stale, status offline, communicating=false, communication offline/degraded) PREVALECE sobre
+ * status online/alerta: conflito nunca resolve para o lado positivo. Positivo só com prova:
+ * communicating === true, sem stale e sem sinal negativo. Sem prova = "nd".
+ */
 export function generatorState(generator: StateInput): GeneratorState {
   if (generator.enabled === false) return "retirado";
-  if (generator.status === "nao_configurado") return "nao_configurado";
-  if (generator.telemetryStale || generator.status === "offline") return "sem_comunicacao";
+  if (generator.status === "nao_configurado" || generator.communication === "nao_configurado")
+    return "nao_configurado";
+  if (
+    generator.telemetryStale ||
+    generator.status === "offline" ||
+    generator.communicating === false ||
+    generator.communication === "offline" ||
+    generator.communication === "degraded"
+  )
+    return "sem_comunicacao";
+  // Só o backend (FAB-0123) prova que a controladora responde. Campo ausente = não sabemos.
+  if (generator.communicating !== true) return "nd";
   if (generator.status === "online") return "online";
-  if (generator.status === "alerta") {
-    // Só o backend (FAB-0123) prova que a controladora responde. Campo ausente = não sabemos.
-    if (generator.communicating === true) return "comunicando_alarme";
-    if (generator.communicating === false) return "sem_comunicacao";
-    return "nd";
-  }
+  if (generator.status === "alerta") return "comunicando_alarme";
   return "nd";
 }
 
