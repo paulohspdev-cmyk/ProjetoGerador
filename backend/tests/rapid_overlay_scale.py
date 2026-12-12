@@ -20,6 +20,7 @@ tmp = tempfile.TemporaryDirectory(prefix="rc-overlay-scale-")
 os.environ["RC_DATA_DIR"] = tmp.name
 os.environ["RC_DB_FILE"] = str(Path(tmp.name) / "scale.db")
 os.environ["RC_RAPID_BINDINGS"] = str(Path(tmp.name) / "rapid-bindings.json")
+os.environ["RC_IBCOM_WEB_STATUS_FILE"] = str(Path(tmp.name) / "ibcom-web-status.json")  # RCG08-T01
 os.environ.pop("RC_ENVIRONMENT", None)
 os.environ.pop("RC_TELEMETRY_SNAPSHOT_PRODUCER", None)
 # Meta de produto: <= 300 ms (medida e registrada no relatório; aqui só impressa). O assert
@@ -34,6 +35,10 @@ from app import binding_store, db, rapid  # noqa: E402
 
 db.init_db()
 N, CH = 1000, 40
+# RCG08-T01: o status do IB-COM web fica no diretório do teste, nunca em /var/lib (D:/var no Windows).
+assert Path(rapid.ibcom_web._STATUS_FILE).resolve().is_relative_to(Path(tmp.name).resolve()), (
+    rapid.ibcom_web._STATUS_FILE
+)
 BINDINGS_FILE = Path(os.environ["RC_RAPID_BINDINGS"])
 
 
