@@ -1746,3 +1746,12 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Números do ambiente do produto validados (FAB-0109 M16): OK")
+
+# FAB-0126 (14): linhas/devices Rapid parados visíveis no Motor de telemetria (processo separado).
+_fab0126_lines = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rapid_device_states.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0126_lines.returncode == 0, _fab0126_lines.stdout
+print("Linhas/devices Rapid parados visíveis (FAB-0126): OK")

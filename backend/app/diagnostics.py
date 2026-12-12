@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 from . import db, domain_store, platform_store, traffic_store
@@ -742,8 +743,75 @@ def _production_readiness(
     }
 
 
+def _rapid_device_states(bindings=None, *, now=None, log_dir=None):
+    """FAB-0126 (14): estado real de cada linha/device Rapid vinculado (só leitura dos .txt
+    que o ScadaComm escreve). Antes a tela "Motor de telemetria" dizia tudo OK com a linha 118
+    (G-127) parada desde 29/10 com ILLEGAL DATA ADDRESS.
+    """
+    if bindings is None:
+        try:
+            from .rapid import load_bindings
+
+            bindings = load_bindings()
+        except Exception:  # noqa: BLE001 - sem bindings: nada a listar
+            bindings = []
+    root = Path(log_dir or os.environ.get("RC_RAPID_COMM_LOG_DIR", "/var/log/scada/ScadaComm/Log"))
+    now = time.time() if now is None else now
+    try:
+        max_age = float(os.environ.get("RC_RAPID_DEVICE_STALE_SECONDS", "60"))
+    except ValueError:
+        max_age = 60.0
+    try:
+        names = {str(g["id"]): g.get("tag") or g.get("name") or g["id"] for g in db.list_generators()}
+    except Exception:  # noqa: BLE001
+        names = {}
+    rows = []
+    for item in bindings or []:
+        device = int(item.get("rapid_device_num") or 0)
+        if device <= 0:
+            continue
+        row = {
+            "line": int(item.get("rapid_line_num") or 0) or None,
+            "device": device,
+            "generatorId": item.get("generator_id"),
+            "generator": names.get(str(item.get("generator_id") or ""), item.get("generator_id") or ""),
+            "status": "unknown",
+            "rapidStatus": None,
+            "sessionAt": None,
+            "detail": "",
+        }
+        try:
+            with (root / f"device{device:03d}.txt").open(encoding="utf-8-sig") as stream:
+                header = stream.read(1024)
+            fields = {
+                key.strip(): value.strip()
+                for key, value in (line.split(":", 1) for line in header.splitlines() if ":" in line)
+            }
+            row["rapidStatus"] = fields.get("Status")
+            session = fields.get("Session time")
+            at = int(datetime.strptime(session, "%d/%m/%Y %H:%M:%S").timestamp()) if session else None
+            row["sessionAt"] = at
+            if fields.get("Status") != "Normal":
+                row["status"] = "stopped"
+                row["detail"] = f"Device em estado {fields.get('Status') or 'desconhecido'}"
+            elif at is None or not 0 <= now - at <= max_age:
+                row["status"] = "stopped"
+                row["detail"] = "Sem leitura recente do device"
+            else:
+                row["status"] = "running"
+        except FileNotFoundError:
+            row["status"] = "stopped"
+            row["detail"] = "Device sem arquivo de estado (linha parada ou não iniciada)"
+        except (OSError, ValueError):
+            row["detail"] = "Estado do device não comprovado"
+        rows.append(row)
+    rows.sort(key=lambda r: (r["status"] == "running", r["line"] or 0, r["device"]))
+    return rows
+
+
 def system_diagnostics():
     services = [_service(name) for name in _service_names()]
+    rapid_devices = _rapid_device_states()
     usage = shutil.disk_usage("/")
     try:
         load = os.getloadavg()
@@ -823,6 +891,9 @@ def system_diagnostics():
             "bindingsExists": _safe_exists(RAPID_BINDINGS_FILE),
             "readerExists": _safe_exists(RAPID_READER_DLL),
             "commConfigExists": _safe_exists(RAPID_COMM_CONFIG),
+            # FAB-0126 (14): linhas/devices parados aparecem, em vez de "tudo OK".
+            "devices": rapid_devices,
+            "stoppedDevices": sum(1 for row in rapid_devices if row["status"] == "stopped"),
         },
         "bridge": {
             "controlSocket": CONTROL_SOCKET,
