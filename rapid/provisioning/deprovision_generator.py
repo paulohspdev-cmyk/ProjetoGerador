@@ -35,12 +35,17 @@ sys.path.insert(0, str(BASE / "rapid/provisioning"))
 from app import db  # noqa: E402
 from app.binding_store import BindingStoreError, load_runtime_bindings  # noqa: E402
 from rapid_dat import delete_row, read_table, update_row  # noqa: E402
+import provision_generator as _pg  # noqa: E402
+import rollback_journal  # noqa: E402
 from provision_generator import (  # noqa: E402
     _backup,
     _find_line,
     _restore_backup,
     _save_bindings,
+    resume_interrupted_rollback,
 )
+from rapid_apply import xml_bytes  # noqa: E402
+from rapid_dat import _atomic_replace  # noqa: E402
 from service_guard import (  # noqa: E402
     TerminatedBySignal,
     ensure_stopped_for_mutation,
@@ -99,6 +104,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     if os.geteuid() != 0:
         raise PermissionError("Deprovisionamento do Rapid SCADA exige root")
     db.init_db()
+    resume_interrupted_rollback()
     generator = db.get_generator(generator_id)
     if not generator:
         raise ValueError("Gerador não encontrado")
@@ -137,10 +143,25 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     mutation_failed = False
     terminated = False
     changes: list[str] = []
+    restore_targets = [
+        ("commline.dat", DAT / "commline.dat"),
+        ("device.dat", DAT / "device.dat"),
+        ("cnl.dat", DAT / "cnl.dat"),
+        ("ScadaCommConfig.xml", CFG),
+        (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
+        (RETIRED_BINDINGS.name, RETIRED_BINDINGS),
+    ]
+    # FAB-0115 (Q01 rev 86): journal ANTES de parar/escrever; um SIGKILL no meio é retomado.
+    rollback_journal.begin(
+        _pg.STATE, operation="deprovision", generator_id=generator["id"], backup=backup, restore=restore_targets,
+        delete=[p for p, existed in ((RUNTIME_BINDINGS, runtime_existed), (RETIRED_BINDINGS, retired_existed))
+                if not existed],
+    )
 
     try:
         if restart:
             service_state = stop_for_mutation()
+            rollback_journal.note_service_state(_pg.STATE, service_state)
         else:
             ensure_stopped_for_mutation()
 
@@ -187,8 +208,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
             if line_result["status"] == "deleted":
                 changes.append(f"commline.dat.removed:{line_num}")
 
-        ET.indent(tree, space="  ")
-        tree.write(CFG, encoding="utf-8", xml_declaration=True)
+        _atomic_replace(str(CFG), xml_bytes(tree))  # atômico: um corte não deixa XML pela metade
         ET.parse(CFG)
         read_table(str(DAT / "commline.dat"))
         read_table(str(DAT / "device.dat"))
@@ -206,6 +226,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
         _save_bindings(active)
         _save_retired(retired)
         _clear_generator_rapid_device(generator["id"])
+        rollback_journal.commit(_pg.STATE)  # consolidado: um corte daqui em diante só religa serviços
         db.add_audit(
             "rapid-provisioner",
             "deprovision",
@@ -216,20 +237,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     except Exception as exc:
         mutation_failed = True
         terminated = isinstance(exc, TerminatedBySignal)
-        _restore_backup(
-            backup,
-            [
-                ("commline.dat", DAT / "commline.dat"),
-                ("device.dat", DAT / "device.dat"),
-                ("cnl.dat", DAT / "cnl.dat"),
-                ("ScadaCommConfig.xml", CFG),
-                (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
-                (RETIRED_BINDINGS.name, RETIRED_BINDINGS),
-            ],
-            runtime_existed,
-            True,
-            CFG,
-        )
+        _restore_backup(backup, restore_targets, runtime_existed, True, CFG)
         if not retired_existed:
             RETIRED_BINDINGS.unlink(missing_ok=True)
         raise
@@ -255,6 +263,8 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
                     ),
                     file=sys.stderr,
                 )
+        # Chegou aqui sem exceção no finally: rollback (ou commit) concluído e serviços religados.
+        rollback_journal.finish(_pg.STATE)
 
     return {
         "ok": True,

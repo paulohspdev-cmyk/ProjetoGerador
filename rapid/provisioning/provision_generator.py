@@ -52,6 +52,7 @@ from app.controller_library import pack_for_model  # noqa: E402
 from app.transport_store import get_transport_config, validate_for_transport  # noqa: E402
 from rapid_apply import (  # noqa: E402
     SCOPE_NONE,
+    SCOPE_SERVER_COMM,
     apply_with_minimal_restart,
     copy_if_changed,
     mutation_window,
@@ -60,7 +61,13 @@ from rapid_apply import (  # noqa: E402
     write_xml_if_changed,
 )
 from rapid_dat import append_row, read_table, update_row  # noqa: E402
-from service_guard import TerminatedBySignal, ensure_stopped_for_mutation, install_signal_handlers  # noqa: E402
+from service_guard import (  # noqa: E402
+    TerminatedBySignal,
+    ensure_stopped_for_mutation,
+    install_signal_handlers,
+    restore_after_mutation,
+)
+import rollback_journal  # noqa: E402
 
 
 LINE_OPTION_DEFAULTS = {
@@ -677,6 +684,25 @@ def _reload_after_rollback(applied: dict | None, generator_id: str, *, no_block:
         )
 
 
+def resume_interrupted_rollback() -> dict | None:
+    """FAB-0115 (Q01 rev 86): antes de qualquer mutação, termina o rollback que um SIGKILL cortou."""
+
+    def restart_all() -> None:
+        with mutation_window("journal", "rollback", SCOPE_SERVER_COMM):
+            restart_services(SCOPE_SERVER_COMM)
+
+    return rollback_journal.resume_pending(
+        STATE, restore_services=restore_after_mutation, restart_all=restart_all
+    )
+
+
+def _journal_begin(operation, generator_id, backup, restore_targets, runtime_existed, template_existed, template_dst):
+    rollback_journal.begin(
+        STATE, operation=operation, generator_id=generator_id, backup=backup, restore=restore_targets,
+        delete=[p for p, existed in ((RUNTIME_BINDINGS, runtime_existed), (template_dst, template_existed)) if not existed],
+    )
+
+
 def _reconcile_existing(
     binding: dict,
     bindings: list[dict],
@@ -708,6 +734,7 @@ def _reconcile_existing(
     def restore():
         _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
 
+    _journal_begin("reconcile", generator["id"], backup, restore_targets, runtime_existed, template_existed, template_dst)
     try:
         # FAB-0097 R1: sem --no-restart, os serviços NÃO param para a escrita (arquivos
         # atômicos); só o escopo que mudou reinicia, depois, dentro da janela anunciada.
@@ -840,6 +867,7 @@ def _reconcile_existing(
         db.update_generator(
             generator["id"], {"rapid_device_num": device_num}, actor="rapid-provisioner"
         )
+        rollback_journal.commit(STATE)  # consolidado: um corte daqui em diante não volta arquivos
         db.add_audit(
             "rapid-provisioner",
             "reconcile",
@@ -851,7 +879,9 @@ def _reconcile_existing(
     except Exception as exc:
         restore()
         _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
+        rollback_journal.finish(STATE)
         raise
+    rollback_journal.finish(STATE)
 
     return {
         "ok": True,
@@ -868,6 +898,7 @@ def provision(generator_id: str, restart: bool = True):
     if os.geteuid() != 0:
         raise PermissionError("Provisionamento do Rapid SCADA exige root")
     db.init_db()
+    resume_interrupted_rollback()
     generator = db.get_generator(generator_id)
     if not generator:
         raise ValueError("Gerador não encontrado")
@@ -999,6 +1030,7 @@ def provision(generator_id: str, restart: bool = True):
     def restore():
         _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
 
+    _journal_begin("provision", generator["id"], backup, restore_targets, runtime_existed, template_existed, template_dst)
     try:
         # FAB-0097 R1: escrita atômica com o Rapid rodando; reinício mínimo depois.
         if not restart:
@@ -1097,6 +1129,7 @@ def provision(generator_id: str, restart: bool = True):
         db.update_generator(
             generator["id"], {"rapid_device_num": device_num}, actor="rapid-provisioner"
         )
+        rollback_journal.commit(STATE)  # consolidado: um corte daqui em diante não volta arquivos
         db.add_audit(
             "rapid-provisioner",
             "provision",
@@ -1108,7 +1141,9 @@ def provision(generator_id: str, restart: bool = True):
     except Exception as exc:
         restore()
         _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
+        rollback_journal.finish(STATE)
         raise
+    rollback_journal.finish(STATE)
 
     return {
         "ok": True,
