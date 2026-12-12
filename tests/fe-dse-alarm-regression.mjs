@@ -9,8 +9,20 @@ const src = readFileSync("frontend/src/features/generators/dse-alarm-display.ts"
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 });
+// R95-01: o módulo usa a regra única de estado (data/generators.ts real, transpilada)
+const semantics = { exports: {} };
+vm.runInNewContext(
+  ts.transpileModule(readFileSync("frontend/src/data/generators.ts", "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText,
+  { module: semantics, exports: semantics.exports, require: () => ({}) },
+);
 const mod = { exports: {} };
-vm.runInNewContext(outputText, { module: mod, exports: mod.exports, require: () => ({}) });
+vm.runInNewContext(outputText, {
+  module: mod,
+  exports: mod.exports,
+  require: (name) => (name === "@/data/generators" ? semantics.exports : {}),
+});
 const { communicationStatusLabel, dseAlarmSummary, isCommunicatingWithAlarm } = mod.exports;
 // arrays do contexto vm têm outro protótipo: normaliza para comparar por valor
 const dseAlarmRows = (...args) => JSON.parse(JSON.stringify(mod.exports.dseAlarmRows(...args)));

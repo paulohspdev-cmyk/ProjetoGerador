@@ -82,3 +82,39 @@ console.log("R94-F2 pílula/KPIs: OK");
     "R95) tela de detalhe: online+communicating=false e online+communication=offline = sem comunicação, comando bloqueado: OK",
   );
 }
+
+// R95-01 (M01, varredura): leituras diretas de status nos helpers compartilhados
+{
+  const { default: ts } = await import("typescript");
+  const { default: vm } = await import("node:vm");
+  const load = (path, deps = {}) => {
+    const { outputText } = ts.transpileModule(readFileSync(path, "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const m = { exports: {} };
+    vm.runInNewContext(outputText, {
+      module: m,
+      exports: m.exports,
+      require: (name) => deps[name] ?? {},
+    });
+    return m.exports;
+  };
+  const semantics = load("frontend/src/data/generators.ts");
+  const alarm = load("frontend/src/features/generators/dse-alarm-display.ts", {
+    "@/data/generators": semantics,
+  });
+  assert.equal(
+    alarm.isCommunicatingWithAlarm({
+      id: "g",
+      status: "alerta",
+      communicating: true,
+      communication: "offline",
+    }),
+    false,
+  );
+  assert.equal(
+    alarm.isCommunicatingWithAlarm({ id: "g", status: "alerta", communicating: true }),
+    true,
+  );
+  console.log("5) R95: isCommunicatingWithAlarm respeita communication offline (regra única): OK");
+}
