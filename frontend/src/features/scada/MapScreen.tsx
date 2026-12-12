@@ -329,6 +329,7 @@ export function MapScreen() {
                       <StatusPill
                         status={generator.status}
                         telemetryStale={generator.telemetryStale}
+                        communicating={generator.communicating}
                       />
                       <span className="num min-w-16 text-right text-muted-foreground">
                         {(() => {
