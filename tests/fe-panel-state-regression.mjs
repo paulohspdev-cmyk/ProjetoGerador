@@ -119,3 +119,32 @@ console.log(
   "4) mensagens técnicas viram texto do operador (COMM_LOSS, sessão Rapid, amostra expirada, causa nativa, derived.communication): OK",
 );
 console.log("FAB-0126 estado/contagem/texto: OK");
+
+// R94-F3 (Q01 rev 94, P0): comando só com comunicação COMPROVADA (mesma regra no card e no detalhe)
+{
+  const { commandAvailability } = mod.exports;
+  const plain = (g) => JSON.parse(JSON.stringify(commandAvailability(g)));
+  // caso reproduzido pelo Q01: alerta, communicating=false, telemetria não stale
+  assert.deepEqual(plain({ status: "alerta", communicating: false, telemetryStale: false }), {
+    available: false,
+    reason: "Indisponível: gerador sem comunicação",
+  });
+  assert.equal(commandAvailability({ status: "alerta" }).available, false); // comunicação não informada
+  assert.equal(
+    commandAvailability({ status: "alerta" }).reason,
+    "Indisponível: comunicação com o gerador não comprovada",
+  );
+  assert.equal(commandAvailability({ status: "online", telemetryStale: true }).available, false);
+  assert.equal(commandAvailability({ status: "offline" }).available, false);
+  assert.equal(commandAvailability({ status: "nao_configurado" }).available, false);
+  assert.equal(commandAvailability({ status: "online", enabled: false }).available, false);
+  assert.equal(commandAvailability({ status: "manutencao" }).available, false);
+  assert.deepEqual(plain({ status: "online" }), { available: true, reason: "" });
+  assert.deepEqual(plain({ status: "alerta", communicating: true }), {
+    available: true,
+    reason: "",
+  });
+  console.log(
+    "5) comandos: disponíveis só com comunicação comprovada (online / comunicando com alarme); sem comunicação, N/D, sem vínculo e retirado bloqueiam com motivo: OK",
+  );
+}
