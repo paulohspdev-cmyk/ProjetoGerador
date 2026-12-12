@@ -1178,6 +1178,14 @@ class HardenedBridgePort(bridge.BridgePort):
                 pass
         await super().accept_remote(reader, writer)
 
+    def _rx_arrived(self, reader) -> int:
+        """FAB-0114 (Q01 rev 84): bytes que CHEGARAM na sessão: consumidos (bytes_rx), descartados
+        (não solicitados no MBAP, drenagem no RTU) e ainda no buffer (frame MBAP/RTU parcial que readexactly não
+        consumiu). Só cresce com chegada; consumir move do buffer para bytes_rx."""
+        buffered = len(getattr(reader, "_buffer", b"") or b"") if reader is not None else 0
+        discarded = int(getattr(self, "unsolicited_bytes", 0) or 0) + int(getattr(self, "rtu_drained_bytes", 0) or 0)
+        return int(self.bytes_rx) + discarded + buffered
+
     def _request_timeout_seconds(self) -> float:
         return float(getattr(self, "rtu_timeout", None) or bridge.TIMEOUT)
 
@@ -1196,8 +1204,15 @@ class HardenedBridgePort(bridge.BridgePort):
         timeout = self._request_timeout_seconds()
         failures = 0
         silent0 = self._silent_read_timeouts
+        reader0 = self.remote_reader
+        arrived0 = self._rx_arrived(reader0)
         waiting = "aguardando a primeira leitura do Rapid nesta porta"
         while True:
+            # Q01 rev 84: QUALQUER byte na sessão antiga desde a chegada da candidata (parcial,
+            # de qualquer Unit) = viva. A prova de morta (abaixo) só vale com zero bytes na sessão
+            # inteira desde então: os timeouts contados são necessariamente consecutivos.
+            if self.remote_writer is writer and self._rx_arrived(reader0) > arrived0:
+                return "alive", f"{self._rx_arrived(reader0) - arrived0} B chegaram na sessão antiga durante a espera"
             rapid_silent = self._silent_read_timeouts - silent0
             if failures + rapid_silent >= TAKEOVER_PROBE_ATTEMPTS and self.remote_writer is writer:
                 return "dead", (
@@ -1210,6 +1225,8 @@ class HardenedBridgePort(bridge.BridgePort):
                 return "dead", "sessão encerrada durante a espera"
             if current is not writer:  # o próprio peer antigo reconectou: sonda a sessão atual
                 writer, failures, silent0 = current, 0, self._silent_read_timeouts
+                reader0 = self.remote_reader
+                arrived0 = self._rx_arrived(reader0)
                 if candidate_ip is not None and not self._active_peer_is_protected(candidate_ip, int(time.time())):
                     return "dead", "sessão trocada por outra não protegida durante a espera"
             if loop.time() >= deadline:
@@ -1243,7 +1260,8 @@ class HardenedBridgePort(bridge.BridgePort):
             await asyncio.wait_for(self.remote_lock.acquire(), max(0.1, deadline - loop.time()))
         except asyncio.TimeoutError:
             return "unsent", "fila da porta ocupada"
-        rx0, tx0 = self.bytes_rx, self.bytes_tx
+        reader = self.remote_reader
+        rx0, tx0 = self._rx_arrived(reader), self.bytes_tx
         try:
             if self.remote_writer is not writer or writer.is_closing():
                 return "retry", "sessão mudou antes da sonda"
@@ -1260,8 +1278,8 @@ class HardenedBridgePort(bridge.BridgePort):
                 return "dead", f"{label}: {type(exc).__name__} encerrou a sessão antiga"
             return "alive", f"{label}: {type(exc).__name__} (houve tráfego RTU, sessão mantida)"
         except (asyncio.TimeoutError, TimeoutError, ValueError) as exc:
-            if self.bytes_rx != rx0:
-                return "alive", f"{label}: {self.bytes_rx - rx0} B de volta ({type(exc).__name__})"
+            if self._rx_arrived(reader) > rx0:
+                return "alive", f"{label}: {self._rx_arrived(reader) - rx0} B de volta ({type(exc).__name__})"
             if self.bytes_tx == tx0:
                 return "unsent", f"{label} não enviada ({type(exc).__name__}); aguardando liberação"
             return "noanswer", f"{label} sem resposta"
@@ -1271,8 +1289,8 @@ class HardenedBridgePort(bridge.BridgePort):
         except ConnectionError as exc:  # genérico: só é morte se o socket de fato acabou
             if writer.is_closing() or self.remote_writer is not writer:
                 return "dead", f"sessão encerrada na sonda ({exc})"
-            if self.bytes_rx != rx0:
-                return "alive", f"{label}: {self.bytes_rx - rx0} B de volta ({type(exc).__name__})"
+            if self._rx_arrived(reader) > rx0:
+                return "alive", f"{label}: {self._rx_arrived(reader) - rx0} B de volta ({type(exc).__name__})"
             return "retry", f"{type(exc).__name__}: {exc}"
         except OSError as exc:  # erro de transporte do kernel (EHOSTUNREACH, ETIMEDOUT com errno...)
             return "dead", f"erro de transporte na sonda: {type(exc).__name__}"
@@ -1389,7 +1407,8 @@ class HardenedBridgePort(bridge.BridgePort):
             return bridge.exception_pdu(function, 11)
 
         writer = self.remote_writer
-        rx_before, tx_before = self.bytes_rx, self.bytes_tx
+        rx_reader = self.remote_reader
+        rx_before, tx_before = self._rx_arrived(rx_reader), self.bytes_tx
         try:
             sent_at = time.monotonic()
             response = await self.request_locked(unit, pdu)
@@ -1407,7 +1426,7 @@ class HardenedBridgePort(bridge.BridgePort):
             )
             return bridge.exception_pdu(function, 11)
         except asyncio.TimeoutError:
-            if self.bytes_tx != tx_before and self.bytes_rx == rx_before:
+            if self.bytes_tx != tx_before and self._rx_arrived(rx_reader) <= rx_before:
                 self._silent_read_timeouts += 1  # FAB-0114: prova de morte para a sonda da troca
             self.timeouts += 1
             outcome["kind"] = "timeout"

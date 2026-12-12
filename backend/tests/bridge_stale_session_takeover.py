@@ -15,6 +15,8 @@ RC_BRIDGE_TAKEOVER_WINDOW (120 s); só ao fim da janela sem prova a nova é fech
 Q01 rev 83: barreira/correlação RTU que LIMPA a antiga = morta; leituras do próprio Rapid que
 expiram sem nenhum byte contam como prova (mesma regra das 2); a candidata é revalidada antes da
 promoção. Limite aceito: sem autenticação do peer (mitigação = allowlist + sonda).
+Q01 rev 84: QUALQUER byte que chegue na sessão antiga desde a chegada da candidata (parcial, de
+qualquer Unit) = viva; a prova de morta exige timeouts consecutivos com zero bytes na sessão.
 
 Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0,2 s:
   A) antiga saudável e OCIOSA (Rapid parado): 1 leitura de sonda, resposta -> nova fechada;
@@ -28,7 +30,9 @@ Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0
   G) RTU: correlação/barreira = viva; SocketSessionLost/RST = morta; ConnectionError genérico com
      socket aberto não é prova; Unit bloqueada espera a liberação dentro da janela;
   H) rev 83: barreira que limpa a antiga = morta; leituras do Rapid sem byte (sem cache e sem
-     sonda possível) promovem; candidata que fecha antes da promoção não derruba a antiga.
+     sonda possível) promovem; candidata que fecha antes da promoção não derruba a antiga;
+  I) rev 84: Unit A morta + Unit B respondendo = viva (2 timeouts da A não derrubam); MBAP
+     parcial (bytes no buffer sem frame completo) = viva.
 """
 
 import asyncio
@@ -434,6 +438,69 @@ async def main():
     await h.finish()
     print("H) rev 83: barreira/correlação que limpa a antiga = morta; leituras do Rapid sem byte promovem "
           "sem cache; candidata fechada antes da promoção não derruba a antiga: OK")
+
+    # I1) Unit A morta (controlador desligado) + Unit B respondendo: sessão viva, candidata fechada.
+    h = Harness(16007)
+    await h.start()
+    h.stop.set()
+    await h.poll_task
+    unit_a = bridge.read_holding_pdu(100, 2)
+    h.port._probe_reads = {9: (unit_a, time.monotonic())}  # a sonda insiste na Unit A (morta)
+    real_write = h.old.write
+
+    def write_dead_unit_9(data, real_write=real_write):
+        if data[6] == 9:
+            h.old.frames.append(bytes(data))  # Unit 9 morta: nada volta
+            return
+        real_write(data)
+
+    h.old.write = write_dead_unit_9
+    new = Modem(0x2222, NEW_IP)
+    h.connect(new)
+
+    async def rapid_reads_unit_b():
+        for _ in range(12):  # o Rapid segue lendo a Unit 1 (B), que responde
+            await h.port.transact(1, 1, READ_2)
+            await asyncio.sleep(0.15)
+
+    rapid = asyncio.create_task(rapid_reads_unit_b())
+    took = await h.wait(lambda: new.closed or h.port.remote_writer is new, 4 * T + 2)
+    rapid.cancel()
+    await asyncio.gather(rapid, return_exceptions=True)
+    assert took is not None and new.closed and h.port.remote_writer is h.old and not h.old.closed, \
+        (took, new.closed, h.port.remote_writer is new)
+    assert h.stats()["staleTakeover"]["keptAlive"] == 1 and h.stats()["replaced"] == 0, h.stats()
+    await h.finish()
+
+    # I1b) contador do Rapid: timeouts da Unit A intercalados com RX da B não são "silenciosos".
+    port = rt.HardenedBridgePort(16008)
+    old = Modem(0x1111, OLD_IP)
+    port.remote_writer, port.remote_peer = old, (OLD_IP, 40000)
+    port._probe_reads = {}
+    candidate = Modem(0, NEW_IP)
+    probe_task = asyncio.create_task(port._probe_protected_session(candidate))
+    await asyncio.sleep(0.2)
+    port.bytes_tx += 12
+    port._silent_read_timeouts += 1  # Unit A: timeout sem byte
+    await asyncio.sleep(0.2)
+    port.bytes_tx += 12
+    port.bytes_rx += 9               # Unit B: resposta no meio
+    verdict, detail = await asyncio.wait_for(probe_task, 2)
+    assert verdict == "alive", (verdict, detail)
+
+    # I2) MBAP parcial: bytes no buffer do reader sem frame completo = viva.
+    port = rt.HardenedBridgePort(16009)
+    old = Modem(0x1111, OLD_IP)
+    port.remote_reader, port.remote_writer, port.remote_peer = old.reader, old, (OLD_IP, 40000)
+    port._probe_reads = {}
+    probe_task = asyncio.create_task(port._probe_protected_session(Modem(0, NEW_IP)))
+    await asyncio.sleep(0.2)
+    old.reader.feed_data(b"\x00\x07\x00")  # 3 de 7 bytes do cabeçalho MBAP
+    verdict, detail = await asyncio.wait_for(probe_task, 2)
+    assert verdict == "alive" and "3 B" in detail, (verdict, detail)
+    assert port.bytes_rx == 0  # não consumido: só o marcador de chegada viu
+    print("I) rev 84: Unit A morta + Unit B respondendo = viva (timeouts não consecutivos); MBAP parcial "
+          "(3 B no buffer) = viva: OK")
 
 asyncio.run(main())
 print("RC Geradores sessão meio-morta não bloqueia reconexão do modem (FAB-0114): OK")
