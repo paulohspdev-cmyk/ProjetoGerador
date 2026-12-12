@@ -292,3 +292,12 @@ _fab0109m7 = _subprocess.run(
 )
 assert _fab0109m7.returncode == 0, _fab0109m7.stdout
 print("Retirada do Rapid resistente a SIGTERM (FAB-0109 M7): OK")
+
+# FAB-0123: DSE comunicando com alarme não é offline; alarme ativo explicado (processo separado).
+_fab0123 = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "dse_alarm_state.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _fab0123.returncode == 0, _fab0123.stdout
+print("DSE comunicando com alarme explicado (FAB-0123): OK")
