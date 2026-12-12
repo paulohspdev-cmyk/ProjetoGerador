@@ -40,8 +40,10 @@ import rollback_journal  # noqa: E402
 from provision_generator import (  # noqa: E402
     _backup,
     _find_line,
+    _db_entry,
     _restore_backup,
     _save_bindings,
+    restore_generator_rapid_device,
     resume_interrupted_rollback,
 )
 from rapid_apply import xml_bytes  # noqa: E402
@@ -156,6 +158,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
         _pg.STATE, operation="deprovision", generator_id=generator["id"], backup=backup, restore=restore_targets,
         delete=[p for p, existed in ((RUNTIME_BINDINGS, runtime_existed), (RETIRED_BINDINGS, retired_existed))
                 if not existed],
+        db_restore=_db_entry(generator),
     )
 
     try:
@@ -238,6 +241,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
         mutation_failed = True
         terminated = isinstance(exc, TerminatedBySignal)
         _restore_backup(backup, restore_targets, runtime_existed, True, CFG)
+        restore_generator_rapid_device(_db_entry(generator))  # o clear do banco pode já ter ocorrido
         if not retired_existed:
             RETIRED_BINDINGS.unlink(missing_ok=True)
         raise

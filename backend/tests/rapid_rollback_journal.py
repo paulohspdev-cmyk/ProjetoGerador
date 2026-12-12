@@ -94,15 +94,17 @@ print("J1) SIGKILL dentro da restauração: cada arquivo inteiro (antigo ou novo
 
 # J2) journal consolidado: só religa serviços.
 backup, live, restore = scenario("j2", {"cnl.dat": 500})
-rj.begin(STATE, operation="deprovision", generator_id="g2", backup=backup, restore=restore, delete=[])
+rj.begin(STATE, operation="deprovision", generator_id="g2", backup=backup, restore=restore, delete=[],
+         db_restore={"generatorId": "g2", "rapidDeviceNum": 210})
 rj.note_service_state(STATE, {"scadacomm6.service": True})
 rj.commit(STATE)
 calls.clear()
 report = rj.resume_pending(STATE, restore_services=lambda s: calls.append(("services", s)),
-                           restart_all=lambda: calls.append(("restart_all",)))
+                           restart_all=lambda: calls.append(("restart_all",)),
+                           restore_db=lambda d: calls.append(("db", d)))
 assert report["committed"] and report["files"] == [] and calls == [("services", {"scadacomm6.service": True})], (report, calls)
 assert (live / "cnl.dat").read_bytes() == b"N" * 500
-print("J2) mutação consolidada (commit) cortada depois: arquivos mantidos, só religa os serviços parados: OK")
+print("J2) mutação consolidada (commit) cortada depois: arquivos e cadastro mantidos, só religa os serviços parados: OK")
 
 # J3) provision() e deprovision() retomam ANTES de qualquer outra coisa.
 import deprovision_generator as dg  # noqa: E402

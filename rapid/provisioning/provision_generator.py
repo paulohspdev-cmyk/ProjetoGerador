@@ -684,6 +684,23 @@ def _reload_after_rollback(applied: dict | None, generator_id: str, *, no_block:
         )
 
 
+def restore_generator_rapid_device(db_entry: dict) -> None:
+    """Devolve ao cadastro o rapid_device_num de antes da mutação (rollback em processo ou retomado).
+
+    SQL direto, como a retirada faz ao limpar: update_generator recusa mexer na identidade Rapid
+    de gerador provisionado, e aqui é exatamente voltar ao estado anterior."""
+    previous = db_entry.get("rapidDeviceNum")
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE generators SET rapid_device_num=?, updated_at=? WHERE id=?",
+            (int(previous) if previous else None, int(time.time()), db_entry["generatorId"]),
+        )
+
+
+def _db_entry(generator: dict) -> dict:
+    return {"generatorId": generator["id"], "rapidDeviceNum": generator.get("rapid_device_num") or None}
+
+
 def resume_interrupted_rollback() -> dict | None:
     """FAB-0115 (Q01 rev 86): antes de qualquer mutação, termina o rollback que um SIGKILL cortou."""
 
@@ -692,14 +709,16 @@ def resume_interrupted_rollback() -> dict | None:
             restart_services(SCOPE_SERVER_COMM)
 
     return rollback_journal.resume_pending(
-        STATE, restore_services=restore_after_mutation, restart_all=restart_all
+        STATE, restore_services=restore_after_mutation, restart_all=restart_all,
+        restore_db=restore_generator_rapid_device,
     )
 
 
-def _journal_begin(operation, generator_id, backup, restore_targets, runtime_existed, template_existed, template_dst):
+def _journal_begin(operation, generator, backup, restore_targets, runtime_existed, template_existed, template_dst):
     rollback_journal.begin(
-        STATE, operation=operation, generator_id=generator_id, backup=backup, restore=restore_targets,
+        STATE, operation=operation, generator_id=generator["id"], backup=backup, restore=restore_targets,
         delete=[p for p, existed in ((RUNTIME_BINDINGS, runtime_existed), (template_dst, template_existed)) if not existed],
+        db_restore=_db_entry(generator),
     )
 
 
@@ -734,7 +753,7 @@ def _reconcile_existing(
     def restore():
         _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
 
-    _journal_begin("reconcile", generator["id"], backup, restore_targets, runtime_existed, template_existed, template_dst)
+    _journal_begin("reconcile", generator, backup, restore_targets, runtime_existed, template_existed, template_dst)
     try:
         # FAB-0097 R1: sem --no-restart, os serviços NÃO param para a escrita (arquivos
         # atômicos); só o escopo que mudou reinicia, depois, dentro da janela anunciada.
@@ -878,6 +897,7 @@ def _reconcile_existing(
         )
     except Exception as exc:
         restore()
+        restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
         _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
         rollback_journal.finish(STATE)
         raise
@@ -1030,7 +1050,7 @@ def provision(generator_id: str, restart: bool = True):
     def restore():
         _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
 
-    _journal_begin("provision", generator["id"], backup, restore_targets, runtime_existed, template_existed, template_dst)
+    _journal_begin("provision", generator, backup, restore_targets, runtime_existed, template_existed, template_dst)
     try:
         # FAB-0097 R1: escrita atômica com o Rapid rodando; reinício mínimo depois.
         if not restart:
@@ -1140,6 +1160,7 @@ def provision(generator_id: str, restart: bool = True):
         )
     except Exception as exc:
         restore()
+        restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
         _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
         rollback_journal.finish(STATE)
         raise

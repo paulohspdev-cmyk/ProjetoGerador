@@ -7,8 +7,10 @@ misturados (parte nova, parte restaurada) sem ninguém para terminar. Agora:
 - cada arquivo é restaurado de forma atômica (rapid_dat._atomic_replace: temp, fsync, rename,
   fsync do diretório). Um corte deixa o arquivo inteiro antigo ou inteiro novo, nunca meio escrito;
 - ANTES da primeira escrita, o journal ``<STATE>/rollback-journal.json`` registra o backup, os
-  pares (arquivo do backup -> alvo), os alvos que não existiam (apagar no rollback) e o estado
-  dos serviços. É removido só quando a operação se consolida (commit) ou o rollback termina;
+  pares (arquivo do backup -> alvo), os alvos que não existiam (apagar no rollback), o estado
+  dos serviços e o rapid_device_num ANTERIOR do cadastro (Q01 rev 88: um corte depois do
+  update/clear no banco e antes do commit deixava o cadastro com o valor novo e os arquivos
+  antigos). É removido só quando a operação se consolida (commit) ou o rollback termina;
 - a próxima provisão ou retirada começa por ``resume_pending``: se o journal ficou (processo
   morto no meio da mutação ou do rollback), refaz o rollback inteiro, de forma idempotente, e
   religa o Rapid antes de qualquer outra coisa.
@@ -49,6 +51,7 @@ def begin(
     restore: list[tuple[str, Path]],
     delete: list[Path],
     service_state: dict | None = None,
+    db_restore: dict | None = None,
 ) -> Path:
     """Grava o journal ANTES da primeira escrita da mutação."""
     path = journal_path(state_dir)
@@ -61,6 +64,7 @@ def begin(
         "restore": [[name, str(target)] for name, target in restore],
         "delete": [str(target) for target in delete],
         "serviceState": service_state,
+        "db": db_restore,
     })
     return path
 
@@ -113,9 +117,10 @@ def apply_rollback(entry: dict) -> list[str]:
     return done
 
 
-def resume_pending(state_dir: Path, *, restore_services, restart_all) -> dict | None:
+def resume_pending(state_dir: Path, *, restore_services, restart_all, restore_db=None) -> dict | None:
     """Retoma o rollback deixado por um processo morto. Sem journal, não faz nada.
 
+    ``restore_db(db)`` devolve ao cadastro o rapid_device_num anterior (mutação não consolidada).
     ``restore_services(state)`` religa o que a mutação tinha parado. ``restart_all()`` recarrega
     server+comm com os arquivos restaurados, porque o corte pode ter vindo depois do reinício
     que carregou a configuração nova.
@@ -126,6 +131,9 @@ def resume_pending(state_dir: Path, *, restore_services, restart_all) -> dict | 
     entry = json.loads(path.read_text(encoding="utf-8"))
     committed = bool(entry.get("committed"))
     done = [] if committed else apply_rollback(entry)
+    if not committed and entry.get("db") and restore_db is not None:
+        restore_db(entry["db"])
+        done.append(f"db:rapid_device_num={entry['db'].get('rapidDeviceNum')}")
     if entry.get("serviceState"):
         restore_services(entry["serviceState"])
     elif not committed:
