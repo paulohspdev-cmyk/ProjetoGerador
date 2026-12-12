@@ -338,10 +338,18 @@ if (!deleteButton.includes("industrialApi.lifecycle.retire")) {
 }
 
 const registerGenerator = read("frontend/src/features/generators/RegisterGeneratorButton.tsx");
-const generatorIdentityFields = read(
-  "frontend/src/features/generators/GeneratorIdentityFields.tsx",
+// RCG-08 F09-01: o seletor de controladora do cadastro é GeneratorEquipmentFields (importado por
+// RegisterGeneratorButton). GeneratorIdentityFields não era usado: ler os marcadores de lá dava
+// cobertura falsa.
+const generatorEquipmentFields = read(
+  "frontend/src/features/generators/GeneratorEquipmentFields.tsx",
 );
-const registerGeneratorFlow = registerGenerator + generatorIdentityFields;
+if (!registerGenerator.includes('from "./GeneratorEquipmentFields"')) {
+  failures.push(
+    "cadastro de gerador não usa GeneratorEquipmentFields (contrato LAB sem cobertura)",
+  );
+}
+const registerGeneratorFlow = registerGenerator + generatorEquipmentFields;
 for (const marker of [
   'onboardingMode === "lab_read_only"',
   "selectedController?.registerable",
