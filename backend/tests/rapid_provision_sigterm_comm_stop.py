@@ -59,19 +59,19 @@ import provision_generator as pg, rapid_dat
 from app import db
 if os.environ.get("RC_TEST_FAIL_ROLLBACK"):
     # Q01 rev 89: restauração que "termina" sem restaurar nada (falha silenciosa de disco).
-    pg.restore_file = lambda src, dst: None
+    pg.rollback_journal._restore_one = lambda src, dst: None
 if os.environ.get("RC_TEST_CUT_AT_COMMIT"):
     # Q01 rev 88: SIGKILL depois do update de rapid_device_num no banco e antes do commit do journal.
     pg.rollback_journal.commit = lambda *a, **k: os._exit(137)
 if os.environ.get("RC_TEST_CUT_ROLLBACK"):
     # Q01 rev 86: SIGKILL externo no MEIO do rollback (depois do 1º arquivo restaurado).
-    _real_restore, _restored = pg.restore_file, [0]
+    _real_restore, _restored = pg.rollback_journal._restore_one, [0]
     def _cut_restore(src, dst):
         _restored[0] += 1
         if _restored[0] == 2:
             os._exit(137)
         _real_restore(src, dst)
-    pg.restore_file = _cut_restore
+    pg.rollback_journal._restore_one = _cut_restore
 INT, BOOL, STR = rapid_dat.TYPE_INTEGER, rapid_dat.TYPE_BOOLEAN, rapid_dat.TYPE_STRING
 def field_def(name, t, nul):
     b = bytearray(60); b[0] = len(name); b[1:1+len(name)] = name.encode(); b[51] = t; b[52] = 1 if nul else 0
@@ -116,72 +116,6 @@ except BaseException as exc:
 dump_after()
 '''
 
-with tempfile.TemporaryDirectory(prefix="rc-115-sig-", ignore_cleanup_errors=True) as tmp:
-    root = Path(tmp)
-    proc = subprocess.run([sys.executable, "-c", CHILD, str(root), str(REPO)], cwd=REPO / "backend",
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
-                          check=False, env={**os.environ, "PYTHONPATH": str(REPO / "backend")})
-    log = (root / "systemctl.log").read_text(encoding="utf-8").splitlines() if (root / "systemctl.log").exists() else []
-    assert proc.returncode == 2 and "sinal" in proc.stdout, (proc.returncode, proc.stdout[-1500:], log)
-    before = json.loads((root / "before.json").read_text(encoding="utf-8"))
-    after = json.loads((root / "after.json").read_text(encoding="utf-8"))
-    changed = sorted(k for k in before if before[k] != after.get(k))
-    assert not changed, f"arquivos do Rapid alterados após o SIGTERM (Line/Device órfão): {changed}"
-    assert after["_bindings"] in ("", "[]") and after["_device"] in (None, 0), after
-    assert "--no-block try-restart scadaserver6.service" in log and "--no-block try-restart scadacomm6.service" in log, log
-    assert not (root / "state" / "rollback-journal.json").exists(), "journal ficou após rollback concluído"
-print("(2) SIGTERM no reinício do Comm durante a provisão: rc 2, BaseDAT/XML idênticos (nenhuma Line/Device "
-      "órfão), sem binding, reinício com a config anterior só enfileirado: OK")
-
-# (2b) Q01 rev 86: SIGKILL no meio do rollback; a próxima operação retoma pelo journal.
-RESUME = r'''
-import json, os, subprocess, sys
-from pathlib import Path
-root = Path(sys.argv[1]); log = root / "systemctl.log"
-os.environ.update({"RC_DATA_DIR": str(root / "data"), "RC_DB_FILE": str(root / "data" / "d.db"),
-                   "RC_PROJECT_ROOT": sys.argv[2], "RC_RAPID_BINDINGS": str(root / "data" / "b.json"),
-                   "RC_RAPID_MUTATION_FILE": str(root / "run" / "m.json"), "RC_RAPID_SERVER_SETTLE_SECONDS": "0"})
-os.environ.pop("RC_ENVIRONMENT", None)
-sys.path.insert(0, str(Path(sys.argv[2]) / "rapid" / "provisioning"))
-os.geteuid = lambda: 0
-for _name in ("fchown", "chown", "fchmod"):
-    if not hasattr(os, _name):
-        setattr(os, _name, lambda *a, **k: None)
-def fake_run(cmd, *a, **k):
-    with log.open("a", encoding="utf-8") as fh:
-        fh.write("RESUME " + " ".join(cmd[1:]) + "\\n")
-    return subprocess.CompletedProcess(cmd, 0, "active\\n", "")
-subprocess.run = fake_run
-import provision_generator as pg
-pg.STATE = root / "state"
-report = pg.resume_interrupted_rollback()
-print(json.dumps(report))
-'''
-with tempfile.TemporaryDirectory(prefix="rc-115-cut-", ignore_cleanup_errors=True) as tmp:
-    root = Path(tmp)
-    env = {**os.environ, "PYTHONPATH": str(REPO / "backend"), "RC_TEST_CUT_ROLLBACK": "1"}
-    proc = subprocess.run([sys.executable, "-c", CHILD, str(root), str(REPO)], cwd=REPO / "backend",
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180, check=False, env=env)
-    assert proc.returncode == 137, (proc.returncode, proc.stdout[-1500:])
-    before = json.loads((root / "before.json").read_text(encoding="utf-8"))
-    dat, cfg = root / "scada" / "BaseDAT", root / "scada" / "ScadaComm" / "Config" / "ScadaCommConfig.xml"
-    paths = [dat / "commline.dat", dat / "device.dat", dat / "cnl.dat", cfg]
-    mixed = sorted(p.name for p in paths if p.read_bytes().hex() != before[p.name])
-    assert mixed and (root / "state" / "rollback-journal.json").exists(), (mixed, list((root / "state").iterdir()))
-    env.pop("RC_TEST_CUT_ROLLBACK")
-    proc = subprocess.run([sys.executable, "-c", RESUME, str(root), str(REPO)], cwd=REPO / "backend",
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, check=False, env=env)
-    assert proc.returncode == 0 and "rollback interrompido retomado" in proc.stdout, proc.stdout[-1500:]
-    changed = sorted(p.name for p in paths if p.read_bytes().hex() != before[p.name])
-    assert not changed, f"retomada não restaurou: {changed}"
-    assert not (root / "data" / "b.json").exists() or (root / "data" / "b.json").read_text(encoding="utf-8") in ("", "[]")
-    assert not (root / "state" / "rollback-journal.json").exists()
-    resumed = [line for line in (root / "systemctl.log").read_text(encoding="utf-8").splitlines() if line.startswith("RESUME")]
-    assert any("scadaserver6" in line for line in resumed) and any("scadacomm6" in line for line in resumed), resumed
-print(f"(2b) SIGKILL no meio do rollback da provisão: arquivos misturados ({', '.join(mixed)}) e journal "
-      "presente; a retomada restaura tudo byte a byte, religa server+comm e apaga o journal: OK")
-
-
 def _resume(root):
     script = r'''
 import json, os, subprocess, sys
@@ -196,11 +130,18 @@ os.geteuid = lambda: 0
 for _name in ("fchown", "chown", "fchmod"):
     if not hasattr(os, _name):
         setattr(os, _name, lambda *a, **k: None)
+state = {}
 def fake_run(cmd, *a, **k):
-    if cmd[1] == "is-active":
-        return subprocess.CompletedProcess(cmd, 3, "inactive\\n", "")
+    args = [x for x in cmd[1:] if x != "--no-block"]
+    if args[0] == "is-active":
+        on = state.get(args[1], False)
+        return subprocess.CompletedProcess(cmd, 0 if on else 3, "active" if on else "inactive", "")
     with log.open("a", encoding="utf-8") as fh:
         fh.write("RESUME " + " ".join(cmd[1:]) + "\\n")
+    if args[0] in ("start", "restart", "try-restart"):
+        state[args[1]] = True
+    elif args[0] == "stop":
+        state[args[1]] = False
     return subprocess.CompletedProcess(cmd, 0, "", "")
 subprocess.run = fake_run
 import service_guard; service_guard.time.sleep = lambda s: None
@@ -217,6 +158,54 @@ def _device_num(root):
     import sqlite3
     with sqlite3.connect(root / "data" / "d.db") as conn:
         return conn.execute("SELECT rapid_device_num FROM generators").fetchone()[0]
+
+
+with tempfile.TemporaryDirectory(prefix="rc-115-sig-", ignore_cleanup_errors=True) as tmp:
+    root = Path(tmp)
+    proc = subprocess.run([sys.executable, "-c", CHILD, str(root), str(REPO)], cwd=REPO / "backend",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+                          check=False, env={**os.environ, "PYTHONPATH": str(REPO / "backend")})
+    log = (root / "systemctl.log").read_text(encoding="utf-8").splitlines() if (root / "systemctl.log").exists() else []
+    assert proc.returncode == 2 and "sinal" in proc.stdout, (proc.returncode, proc.stdout[-1500:], log)
+    before = json.loads((root / "before.json").read_text(encoding="utf-8"))
+    after = json.loads((root / "after.json").read_text(encoding="utf-8"))
+    changed = sorted(k for k in before if before[k] != after.get(k))
+    assert not changed, f"arquivos do Rapid alterados após o SIGTERM (Line/Device órfão): {changed}"
+    assert after["_bindings"] in ("", "[]") and after["_device"] in (None, 0), after
+    assert "--no-block restart scadaserver6.service" in log and "--no-block restart scadacomm6.service" in log, log
+    # Q01 rev 90: recarga só enfileirada (sinal) não é confirmada -> journal fica; a próxima operação confirma.
+    assert "rollback incompleto" in proc.stdout and "enfileirada (sinal)" in proc.stdout, proc.stdout[-1500:]
+    assert (root / "state" / "rollback-journal.json").exists()
+    resumed = _resume(root)
+    assert resumed.returncode == 0 and not (root / "state" / "rollback-journal.json").exists(), resumed.stdout[-1500:]
+print("(2) SIGTERM no reinício do Comm durante a provisão: rc 2, BaseDAT/XML idênticos (nenhuma Line/Device "
+      "órfão), sem binding; recarga só enfileirada = não confirmada, journal mantido e a próxima operação confirma: OK")
+
+# (2b) Q01 rev 86: SIGKILL no meio do rollback; a próxima operação retoma pelo journal.
+# (2b) usa o mesmo processo de retomada (_resume) da próxima operação.
+with tempfile.TemporaryDirectory(prefix="rc-115-cut-", ignore_cleanup_errors=True) as tmp:
+    root = Path(tmp)
+    env = {**os.environ, "PYTHONPATH": str(REPO / "backend"), "RC_TEST_CUT_ROLLBACK": "1"}
+    proc = subprocess.run([sys.executable, "-c", CHILD, str(root), str(REPO)], cwd=REPO / "backend",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180, check=False, env=env)
+    assert proc.returncode == 137, (proc.returncode, proc.stdout[-1500:])
+    before = json.loads((root / "before.json").read_text(encoding="utf-8"))
+    dat, cfg = root / "scada" / "BaseDAT", root / "scada" / "ScadaComm" / "Config" / "ScadaCommConfig.xml"
+    paths = [dat / "commline.dat", dat / "device.dat", dat / "cnl.dat", cfg]
+    mixed = sorted(p.name for p in paths if p.read_bytes().hex() != before[p.name])
+    assert mixed and (root / "state" / "rollback-journal.json").exists(), (mixed, list((root / "state").iterdir()))
+    env.pop("RC_TEST_CUT_ROLLBACK")
+    proc = _resume(root)
+    assert proc.returncode == 0 and "rollback interrompido retomado" in proc.stdout, proc.stdout[-1500:]
+    changed = sorted(p.name for p in paths if p.read_bytes().hex() != before[p.name])
+    assert not changed, f"retomada não restaurou: {changed}"
+    assert not (root / "data" / "b.json").exists() or (root / "data" / "b.json").read_text(encoding="utf-8") in ("", "[]")
+    assert not (root / "state" / "rollback-journal.json").exists()
+    resumed = [line for line in (root / "systemctl.log").read_text(encoding="utf-8").splitlines() if line.startswith("RESUME")]
+    assert any("scadaserver6" in line for line in resumed) and any("scadacomm6" in line for line in resumed), resumed
+print(f"(2b) SIGKILL no meio do rollback da provisão: arquivos misturados ({', '.join(mixed)}) e journal "
+      "presente; a retomada restaura tudo byte a byte, religa server+comm e apaga o journal: OK")
+
 
 
 # (2c) Q01 rev 88: corte entre o update do banco e o commit; a retomada devolve rapid_device_num.

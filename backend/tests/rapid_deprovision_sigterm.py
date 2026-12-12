@@ -101,7 +101,8 @@ if os.environ.get("RC_TEST_FAIL_ROLLBACK"):
     # Q01 rev 89: a restauração dos arquivos falha (disco cheio) durante o rollback do SIGTERM.
     def _restore_fails(*a, **k):
         raise OSError("disco cheio (simulado)")
-    dg._restore_backup = _restore_fails
+    import rollback_journal
+    rollback_journal._restore_one = _restore_fails
 if os.environ.get("RC_TEST_CUT_AT_COMMIT"):
     # Q01 rev 88: SIGKILL depois do clear de rapid_device_num no banco e antes do commit do journal.
     import rollback_journal
@@ -152,11 +153,18 @@ os.geteuid = lambda: 0
 for _name in ("fchown", "chown", "fchmod"):
     if not hasattr(os, _name):
         setattr(os, _name, lambda *a, **k: None)
+state = {}
 def fake_run(cmd, *a, **k):
-    if cmd[1] == "is-active":
-        return subprocess.CompletedProcess(cmd, 3, "inactive\\n", "")
+    args = [x for x in cmd[1:] if x != "--no-block"]
+    if args[0] == "is-active":
+        on = state.get(args[1], False)
+        return subprocess.CompletedProcess(cmd, 0 if on else 3, "active" if on else "inactive", "")
     with log.open("a", encoding="utf-8") as fh:
         fh.write("RESUME " + " ".join(cmd[1:]) + "\\n")
+    if args[0] in ("start", "restart", "try-restart"):
+        state[args[1]] = True
+    elif args[0] == "stop":
+        state[args[1]] = False
     return subprocess.CompletedProcess(cmd, 0, "", "")
 subprocess.run = fake_run
 import service_guard; service_guard.time.sleep = lambda s: None

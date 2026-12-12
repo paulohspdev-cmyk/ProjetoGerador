@@ -30,7 +30,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from rapid_dat import _atomic_replace
-from service_guard import COMM_SERVICE, SERVER_SERVICE, TerminatedBySignal, run_comm_bounded
+from service_guard import COMM_SERVICE, SERVER_SERVICE, TerminatedBySignal, _active_state, run_comm_bounded
 
 SCOPE_NONE = "none"
 SCOPE_COMM = "comm"
@@ -140,6 +140,37 @@ def restart_services(scope: str, *, no_block: bool = False) -> list[str]:
     return done
 
 
+def active_services(scope: str) -> dict[str, bool]:
+    return {service: _active_state(service) == "active" for service in _SCOPE_SERVICES[scope]}
+
+
+def reload_previous(scope: str, pre_active: dict, *, no_block: bool = False) -> bool:
+    """Rollback (FAB-0115, Q01 rev 90): recarrega a configuração anterior nos serviços do escopo que
+    estavam ativos antes da mutação e CONFIRMA que voltaram ativos.
+
+    ``restart`` (não try-restart): um serviço que caiu com a configuração nova também volta.
+    Falha de reinício ou serviço não ativo depois -> exceção. ``no_block`` (limpeza após sinal) só
+    enfileira e devolve False: recarga NÃO confirmada (o journal fica e a retomada confirma)."""
+    services = [service for service in _SCOPE_SERVICES[scope] if pre_active.get(service)]
+    for service in services:
+        if no_block:
+            subprocess.run(["systemctl", "--no-block", "restart", service], check=False,
+                           capture_output=True, text=True)
+            continue
+        if service == COMM_SERVICE:
+            run_comm_bounded("restart")
+        else:
+            _systemctl("restart", service)
+        if service == SERVER_SERVICE and len(services) > 1:
+            time.sleep(SERVER_SETTLE_SECONDS)
+    if no_block:
+        return False
+    down = [service for service in services if _active_state(service) != "active"]
+    if down:
+        raise RuntimeError(f"configuração anterior recarregada, mas serviço não ativo: {', '.join(down)}")
+    return True
+
+
 class mutation_window:
     """Janela de mutação anunciada ao overlay (arquivo JSON, gravação atômica, com prazo)."""
 
@@ -177,19 +208,33 @@ def apply_with_minimal_restart(
     dat_files: list[Path],
     comm_files: list[Path],
     restore,
-    verified=None,
+    on_restart=None,
 ) -> dict:
     """Reinicia o mínimo para aplicar o que mudou. ``restore()`` repõe os arquivos do backup.
 
     Falha no reinício: repõe os arquivos, reinicia o mesmo escopo para recarregar a configuração
     anterior (melhor esforço) e propaga a falha original.
 
-    ``verified()`` (FAB-0115, Q01 rev 89): depois do restore, só recarrega o Rapid se o rollback
-    conferir; senão não recarrega com arquivos errados e deixa a retomada pelo journal fazer isso.
+    ``on_restart(scope, pre_active)`` (FAB-0115, modo journal): chamado ANTES do reinício com o escopo
+    e quem estava ativo. Nesse modo, uma falha NÃO restaura nem reinicia aqui: propaga com
+    ``rapid_scope`` e o chamador faz o rollback verificado e a recarga confirmada.
     """
     scope = restart_scope(backup, dat_files, comm_files)
     if scope == SCOPE_NONE:
         return {"scope": scope, "restarted": []}
+    if on_restart is not None:
+        on_restart(scope, active_services(scope))
+        with mutation_window(generator_id, operation, scope):
+            try:
+                restarted = restart_services(scope)
+            except TerminatedBySignal as exc:
+                exc.rapid_scope = scope
+                raise
+            except Exception as exc:
+                failure = RuntimeError(f"Falha ao reiniciar {scope}: {exc}")
+                failure.rapid_scope = scope
+                raise failure from exc
+        return {"scope": scope, "restarted": restarted}
     with mutation_window(generator_id, operation, scope):
         try:
             restarted = restart_services(scope)
@@ -197,16 +242,10 @@ def apply_with_minimal_restart(
             # FAB-0115 (2): sinal no meio do reinício: arquivos de volta já e só enfileira o
             # reinício com a configuração anterior (sem esperar; SIGKILL vem em 5 s).
             restore()
-            if verified is None or verified():
-                restart_services(scope, no_block=True)
+            restart_services(scope, no_block=True)
             raise
         except Exception as exc:
             restore()
-            if verified is not None and not verified():
-                raise RuntimeError(
-                    f"Falha ao reiniciar {scope}: {exc}; o rollback dos arquivos não conferiu, então o Rapid "
-                    "não foi recarregado (a retomada pelo journal restaura e recarrega)"
-                ) from exc
             try:
                 restart_services(scope)
             except Exception as again:  # noqa: BLE001 - registra e propaga a falha original

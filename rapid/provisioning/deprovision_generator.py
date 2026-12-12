@@ -40,8 +40,8 @@ import rollback_journal  # noqa: E402
 from provision_generator import (  # noqa: E402
     _backup,
     _find_line,
+    _confirm_services,
     _db_entry,
-    _restore_backup,
     generator_rapid_device_matches,
     _save_bindings,
     restore_generator_rapid_device,
@@ -245,42 +245,46 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
         terminated = isinstance(exc, TerminatedBySignal)
         original_error = exc
         try:
-            _restore_backup(backup, restore_targets, runtime_existed, True, CFG)
+            # Q01 rev 90: pelo journal (estrito: backup ausente de alvo que existia = falha). Os retirados
+            # que não existiam constam como "não existia" e são apagados.
+            rollback_journal.apply_rollback(rollback_journal.load(_pg.STATE))
             restore_generator_rapid_device(_db_entry(generator))  # o clear do banco pode já ter ocorrido
-            if not retired_existed:
-                RETIRED_BINDINGS.unlink(missing_ok=True)
         except Exception as rb_exc:  # noqa: BLE001 - vira RollbackIncomplete no finally, journal mantido
             rollback_error = rb_exc
         raise
     finally:
+        reload_error: BaseException | None = None
         if restart and service_state is not None:
             try:
                 try:
                     restore_after_mutation(service_state, no_block=terminated)
                 except TerminatedBySignal:
-                    # Sinal durante a restauração normal: só enfileira, sem esperar.
+                    # Sinal durante a restauração normal: só enfileira, sem esperar; o journal fica.
                     terminated = mutation_failed = True
                     restore_after_mutation(service_state, no_block=True)
                     raise
+                if terminated:
+                    reload_error = RuntimeError("serviços só enfileirados para religar (sinal); não confirmado")
+                else:
+                    _confirm_services(service_state)
             except TerminatedBySignal:
                 raise
-            except Exception as restore_exc:
-                if not mutation_failed:
-                    raise
-                rollback_error = rollback_error or restore_exc  # serviços não religados: retomada religa
-                print(
-                    json.dumps(
-                        {"warning": "falha ao restaurar serviços após rollback", "error": str(restore_exc)},
-                        ensure_ascii=False,
-                    ),
-                    file=sys.stderr,
-                )
-        # Q01 rev 89: sucesso -> commit concluído, apaga. Falha -> só apaga com rollback completo e
-        # verificado (arquivos, banco e serviços); senão o journal fica e sai RollbackIncomplete (rc 2).
+            except Exception as restore_exc:  # noqa: BLE001 - religar que falha nunca é engolido
+                reload_error = restore_exc
+        # Q01 rev 89/90: qualquer exceção ou verificação negativa no rollback/religar = journal fica.
         if mutation_failed:
+            if rollback_error is not None and reload_error is not None:
+                combined: BaseException | None = RuntimeError(f"{rollback_error}; {reload_error}")
+            else:
+                combined = rollback_error or reload_error
             rollback_journal.finish_after_rollback(
-                _pg.STATE, check_db=generator_rapid_device_matches, error=rollback_error, original=original_error
+                _pg.STATE, check_db=generator_rapid_device_matches, error=combined, original=original_error
             )
+        elif reload_error is not None:
+            raise RuntimeError(
+                f"retirada consolidada, mas os serviços não confirmaram ({reload_error}); journal mantido em "
+                f"{rollback_journal.journal_path(_pg.STATE)} para a próxima operação religar"
+            ) from reload_error
         else:
             rollback_journal.finish(_pg.STATE)
 
