@@ -182,3 +182,41 @@ console.log("FAB-0126 estado/contagem/texto: OK");
     "5) comandos: disponíveis só com comunicação comprovada (online / comunicando com alarme); sem comunicação, N/D, sem vínculo e retirado bloqueiam com motivo: OK",
   );
 }
+
+// R95-01 (M01): generatorDisplayStatus/isGenerator* (usados por ~20 telas) seguem a mesma regra
+{
+  const { generatorDisplayStatus, isGeneratorOnline, isGeneratorAlert, isGeneratorConnected } =
+    mod.exports;
+  const cases = [
+    [{ status: "online", communicating: false }, "offline"],
+    [{ status: "online", communication: "offline" }, "offline"],
+    [{ status: "online", communicating: true, communication: "degraded" }, "offline"],
+    [{ status: "alerta", communicating: false }, "offline"],
+    [{ status: "online", communicating: true, telemetryStale: true }, "stale"],
+    [{ status: "online" }, "offline"], // snapshot ausente = sem comunicação
+    [{ status: "alerta" }, "offline"],
+    [
+      { status: "online", communicating: true, communication: "nao_configurado" },
+      "nao_configurado",
+    ],
+    [{ status: "online", communicating: true }, "online"],
+    [{ status: "alerta", communicating: true }, "alerta"],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(generatorDisplayStatus(input), expected, JSON.stringify(input));
+  }
+  for (const conflict of [
+    { status: "online", communicating: false },
+    { status: "online", communication: "offline" },
+    { status: "online" },
+  ]) {
+    assert.equal(isGeneratorOnline(conflict), false, JSON.stringify(conflict));
+    assert.equal(isGeneratorConnected(conflict), false, JSON.stringify(conflict));
+  }
+  assert.equal(isGeneratorAlert({ status: "alerta", communicating: false }), false);
+  assert.equal(isGeneratorOnline({ status: "online", communicating: true }), true);
+  assert.equal(isGeneratorConnected({ status: "alerta", communicating: true }), true);
+  console.log(
+    "6) R95: generatorDisplayStatus/isGeneratorOnline/Connected — conflito com status online = offline, sem prova = sem comunicação: OK",
+  );
+}
