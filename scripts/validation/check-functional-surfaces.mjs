@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
+import { generatorStateContractViolations } from "./generator-state-contract.mjs";
 
 const root = process.cwd();
 const failures = [];
@@ -284,11 +285,17 @@ const compactCard = read("frontend/src/features/generators/CompactCard.tsx");
 const generatorSemantics = read("frontend/src/data/generators.ts");
 const kpiUsesLegacyStale =
   kpiStrip.includes("generatorDisplayStatus") && kpiStrip.includes('displayStatus === "stale"');
-const kpiUsesStateSource =
-  kpiStrip.includes("generatorStateCounts") &&
-  /export function generatorState\([\s\S]*?telemetryStale[\s\S]*?"sem_comunicacao"/.test(generatorSemantics);
+// R94-F0: a fonte única só vale se cumprir o contrato executável (desconhecido = N/D,
+// stale/offline = sem comunicação), não basta citar telemetryStale no texto.
+const stateContractViolations = kpiStrip.includes("generatorStateCounts")
+  ? generatorStateContractViolations(generatorSemantics)
+  : null;
+const kpiUsesStateSource = stateContractViolations !== null && stateContractViolations.length === 0;
 if (!kpiUsesLegacyStale && !kpiUsesStateSource) {
   failures.push("KPIs voltaram a contar telemetria stale como online/alerta");
+}
+for (const violation of stateContractViolations ?? []) {
+  failures.push(`Estado do gerador viola o contrato RCG-08: ${violation}`);
 }
 if (
   !compactCard.includes("generatorDisplayStatus") ||
