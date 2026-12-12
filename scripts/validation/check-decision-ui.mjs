@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { generatorStateContractViolations } from "./generator-state-contract.mjs";
 
 const root = process.cwd();
 const read = (path) => readFileSync(join(root, path), "utf8");
@@ -135,10 +136,21 @@ const detailControlSurface = `${detail}
 ${detailTop}
 ${detailLower}
 ${detailModel}`;
+// R94-F3: o gate de comunicação pode ser a regra única commandAvailability (data/generators.ts),
+// cujo contrato executável (generator-state-contract.mjs) prova que stale/offline/N/D bloqueiam.
+// Nesse caso, exige-se a regra no gate e o contrato cumprido, em vez dos marcadores literais.
+const detailUsesAvailability =
+  detail.includes("commandAvailability(gen)") &&
+  /can\("operate"\) && availability\.available && gen\.capabilities\?\.\[action\] === true/.test(
+    detail,
+  ) &&
+  generatorStateContractViolations(read("frontend/src/data/generators.ts")).length === 0;
+const commGateMarkers = detailUsesAvailability
+  ? []
+  : ["!gen.telemetryStale", 'gen.status !== "offline"'];
 for (const marker of [
   "gen.capabilities?.[action] === true",
-  "!gen.telemetryStale",
-  'gen.status !== "offline"',
+  ...commGateMarkers,
   "data-command={item.action ?? undefined}",
   'commandAction("manual")',
   'commandAction("auto")',

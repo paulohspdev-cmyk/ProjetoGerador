@@ -1,4 +1,4 @@
-import type { GenStatus, GeneratorState } from "@/data/generators";
+import type { GenStatus, Generator, GeneratorState } from "@/data/generators";
 import { generatorState } from "@/data/generators";
 import { cn } from "@/lib/utils";
 
@@ -27,6 +27,7 @@ export function StatusPill({
   status,
   telemetryStale,
   communicating,
+  communication,
   enabled,
   reason,
   className,
@@ -35,12 +36,14 @@ export function StatusPill({
   telemetryStale?: boolean | undefined;
   /** FAB-0123: em alarme mas respondendo -> "Comunicando com alarme". */
   communicating?: boolean | null | undefined;
+  /** R95-01: comunicação "offline"/"degraded" prevalece sobre status online. */
+  communication?: Generator["communication"] | null | undefined;
   enabled?: boolean | undefined;
   /** Motivo do estado (generatorStateReason), mostrado na dica. */
   reason?: string | undefined;
   className?: string;
 }) {
-  const state = generatorState({ status, telemetryStale, communicating, enabled });
+  const state = generatorState({ status, telemetryStale, communicating, communication, enabled });
   return (
     <span
       title={reason || undefined}
