@@ -283,3 +283,14 @@ for forbidden in ("import bridge", "from .bridge", "from . import bridge", "cont
     assert forbidden not in source.split('"""', 2)[2], forbidden
 print("Não root: 77; env lido sem shell; módulo sem bridge/control (nenhum comando a gerador): OK")
 print("RC Geradores CLI generator remap (FAB-0110): OK")
+
+# FAB-0115 (4): "generator provision" pela mesma fila do worker (processo separado).
+import subprocess as _fab0115_subprocess  # noqa: E402
+
+_fab0115 = _fab0115_subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "cli_generator_provision.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0115_subprocess.PIPE,
+    stderr=_fab0115_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0115.returncode == 0, _fab0115.stdout
+print("CLI generator provision (FAB-0115): OK")
