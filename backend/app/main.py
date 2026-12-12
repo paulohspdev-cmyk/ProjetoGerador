@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import gzip
 import logging
+import re
 import sqlite3
 import time
 import uuid
@@ -156,7 +157,8 @@ class JsonGetGZipMiddleware:
         if b"range" in headers:
             return False
         accept = headers.get(b"accept-encoding", b"").decode("latin-1").lower()
-        return any(part.split(";", 1)[0].strip() == "gzip" for part in accept.split(","))
+        # gzip com q=0 (q=0, q=0.0, q=0.000) é recusa explícita do cliente (RFC 9110, 12.4.2).
+        return any(p.split(";", 1)[0].strip() == "gzip" and not re.search(r";\s*q=0(?:\.0{0,3})?\s*$", p) for p in accept.split(","))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._eligible_request(scope):

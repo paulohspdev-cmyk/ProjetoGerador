@@ -139,4 +139,11 @@ with TestClient(app) as client:
         assert r.status_code == 200 and enc(r) == "identity", (path, dict(r.headers))
     print("10) rotas de backup/download/artefato nunca comprimidas, mesmo com JSON: OK")
 
+    for refused in ("gzip;q=0", "gzip; q=0.0", "gzip;q=0.000, identity"):
+        r = client.get("/api/__test__/json200", headers={"Accept-Encoding": refused})
+        assert enc(r) == "identity", (refused, dict(r.headers))
+    r = client.get("/api/__test__/json200", headers={"Accept-Encoding": "gzip;q=0.5"})
+    assert enc(r) == "gzip", dict(r.headers)
+    print("11) Accept-Encoding gzip;q=0 (recusado) não comprime; q=0.5 comprime: OK")
+
 print("RCG-08 F10-01 compressão GET da API: OK")
