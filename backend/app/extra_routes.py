@@ -1,17 +1,16 @@
 import ipaddress
 import json
-import time
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import db, ops_store, platform_store, traffic_store, transport_store
-from .auth import current_user, hash_password, request_remote_ip, require_admin, require_operate, require_view
+from .auth import current_user, request_remote_ip, require_admin, require_view
 from .automation_engine import approve_rule, set_rule_enabled
 from .backup_manager import safe_archive_path
 from .command_outcome import command_dispatch_failure, finalize_command
 from .completion_routes import router as completion_router
-from .config import DATA_DIR, LOGIN_LOCK_SECONDS, LOGIN_MAX_FAILURES
+from .config import DATA_DIR
 from .controller_library import channel_catalog, library_summary
 from .control import send_homologated_command
 from .diagnostics import system_diagnostics, version_info

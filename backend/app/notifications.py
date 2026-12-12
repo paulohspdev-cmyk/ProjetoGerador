@@ -64,14 +64,6 @@ def _resolve_http_target(url: str) -> tuple[urllib.parse.ParseResult, int, str]:
     return parsed, port, approved[0]
 
 
-def _url_allowed(url: str) -> bool:
-    try:
-        _resolve_http_target(url)
-        return True
-    except ValueError:
-        return False
-
-
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, hostname: str, connect_ip: str, port: int, timeout: float):
         super().__init__(hostname, port=port, timeout=timeout, context=ssl.create_default_context())

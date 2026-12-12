@@ -6,7 +6,6 @@ de assets, catálogo técnico explicitamente marcado e canais realmente provisio
 """
 
 import json
-import os
 import threading
 import time
 
