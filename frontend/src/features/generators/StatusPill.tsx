@@ -2,6 +2,8 @@ import type { GeneratorDisplayStatus, GenStatus } from "@/data/generators";
 import { generatorDisplayStatus, statusLabel } from "@/data/generators";
 import { cn } from "@/lib/utils";
 
+import { communicationStatusLabel } from "./dse-alarm-display";
+
 const styles: Record<GeneratorDisplayStatus, string> = {
   online: "bg-online/15 text-online border-online/40",
   alerta: "bg-alert/15 text-alert border-alert/40",
@@ -13,14 +15,23 @@ const styles: Record<GeneratorDisplayStatus, string> = {
 export function StatusPill({
   status,
   telemetryStale,
+  communicating,
   className,
 }: {
   status: GenStatus;
   telemetryStale?: boolean | undefined;
+  /** FAB-0123: em alarme mas respondendo -> "COMUNICANDO · EM ALARME". */
+  communicating?: boolean | undefined;
   className?: string;
 }) {
   const displayStatus = generatorDisplayStatus({ status, telemetryStale });
-  const label = displayStatus === "stale" ? "SEM COMUNICAÇÃO" : statusLabel[displayStatus];
+  const label =
+    displayStatus === "stale"
+      ? "SEM COMUNICAÇÃO"
+      : communicationStatusLabel(
+          { id: "", status, telemetryStale, communicating },
+          statusLabel[displayStatus],
+        );
   return (
     <span
       className={cn(
