@@ -19,6 +19,7 @@ import type { EventItemApi } from "@/lib/api";
 import type { MaintenancePlan } from "@/lib/industrial-api";
 import { cn } from "@/lib/utils";
 
+import { dseAlarmRows } from "../dse-alarm-display";
 import type { GeneratorDetailModel } from "./generator-detail-model";
 import { NeedleGauge } from "./GeneratorDetailProfessionalPrimitives";
 import {
@@ -102,24 +103,14 @@ export function GeneratorDetailProfessionalLower({
           : ("info" as const),
   }));
 
-  const dseStatusFlags =
-    model.controllerStatusFlagsRaw != null && Number.isFinite(model.controllerStatusFlagsRaw)
-      ? Math.trunc(model.controllerStatusFlagsRaw)
-      : 0;
-  const dseStatusRows = [
-    dseStatusFlags & 0x2000
-      ? { time: "ATIVO", message: "DSE Control Unit Failure ativo", tone: "err" as const }
-      : null,
-    dseStatusFlags & 0x1000
-      ? { time: "ATIVO", message: "DSE Shutdown ativo", tone: "err" as const }
-      : null,
-    dseStatusFlags & 0x0800
-      ? { time: "ATIVO", message: "DSE Electrical Trip ativo", tone: "err" as const }
-      : null,
-    dseStatusFlags & 0x0400
-      ? { time: "ATIVO", message: "DSE Warning ativo (0x0400)", tone: "warn" as const }
-      : null,
-  ].filter((row): row is NonNullable<typeof row> => row != null);
+  // FAB-0123: alarme DSE explicado pelo backend (page 154 quando lida; senão a classe do bitfield).
+  const dseStatusRows = dseAlarmRows(model.alarmGen, model.controllerStatusFlagsRaw, "dse").map(
+    (row) => ({
+      time: "ATIVO",
+      message: row.message,
+      tone: row.severity === "warning" ? ("warn" as const) : ("err" as const),
+    }),
+  );
   const alarmRows = [...dseStatusRows, ...eventRows].slice(0, 3);
   const alarmsOk = !alarmRows.length && (model.alarms == null || model.alarms <= 0);
 
