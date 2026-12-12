@@ -22,6 +22,24 @@ const CASES = [
   ],
   [{ status: "manutencao" }, ["nd"], "status não reconhecido deve ser N/D"],
   [{ status: "online", enabled: false }, ["retirado"], "desativado no cadastro"],
+  // R95-01: sinal negativo prevalece sobre status=online; online só com communicating=true
+  [
+    { status: "online", communicating: false },
+    ["sem_comunicacao"],
+    "online com communicating=false",
+  ],
+  [
+    { status: "online", communication: "offline" },
+    ["sem_comunicacao"],
+    "online com communication=offline",
+  ],
+  [
+    { status: "online", communicating: true, communication: "offline" },
+    ["sem_comunicacao"],
+    "conflito communicating=true × communication=offline",
+  ],
+  [{ status: "online" }, ["nd", "sem_comunicacao"], "online sem prova de comunicação"],
+  [{ status: "online", communicating: true }, ["online"], "online comprovado"],
 ];
 
 /** Devolve a lista de violações do contrato para o código-fonte de data/generators.ts. */
