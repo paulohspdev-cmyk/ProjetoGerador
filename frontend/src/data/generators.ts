@@ -92,6 +92,37 @@ export type Generator = {
   dataAgeSeconds?: number | null;
   rapidDeviceNum?: number | null;
   lastError?: string;
+  /** FAB-0123: controladora respondendo com telemetria atual, mesmo com alarme ativo. */
+  communicating?: boolean;
+  communication?: "online" | "degraded" | "offline" | "nao_configurado";
+  /** FAB-0123: alarme DSE decodificado pelo backend (só leitura, FC03). */
+  alarmState?: GeneratorAlarmState | null;
+};
+
+export type GeneratorAlarmFlag = {
+  code: string;
+  kind: "control_unit_failure" | "shutdown" | "electrical_trip" | "warning" | string;
+  severity: "fault" | "alarm" | "warning" | string;
+  text: string;
+};
+
+export type GeneratorNamedAlarm = {
+  name: string;
+  condition: string;
+  conditionCode: number;
+  severity: "fault" | "alarm" | "warning" | string;
+  text: string;
+  registerOffset: number;
+};
+
+export type GeneratorAlarmState = {
+  active: boolean;
+  source: "dse_status_flags" | "dse_page154" | string;
+  flags: GeneratorAlarmFlag[];
+  /** null = page 154 não lida neste perfil; [] = lida, sem alarme nomeado ativo. */
+  named: GeneratorNamedAlarm[] | null;
+  text: string;
+  acknowledgeLocally: boolean;
 };
 
 // Estes arrays servem apenas como opções de formulário. Dados operacionais nunca são
