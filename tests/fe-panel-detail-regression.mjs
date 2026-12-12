@@ -70,7 +70,7 @@ const top = readFileSync(
   "frontend/src/features/generators/detail/GeneratorDetailProfessionalTop.tsx",
   "utf8",
 );
-assert.match(top, /"Indisponível: gerador sem comunicação"/);
+assert.match(top, /commandAvailability\(gen\)\.reason/); // R94-F3: texto vem da regra única
 assert.match(top, /generatorStateLabel\[state\]/);
 assert.match(top, /generatorStateReason\(gen\)/);
 assert.ok(!top.includes('"Em alerta"') && !top.includes('"Offline"'));
@@ -104,4 +104,20 @@ console.log("FAB-0126 detalhe: OK");
   console.log(
     "5) G-127/G-204 (IB-COM web): gráficos dizem 'Histórico não disponível ... (coleta via IB-COM web)': OK",
   );
+}
+
+// R94-F3 (Q01 rev 94): cabeçalho do detalhe usa a regra única e não pinta desconhecido de vermelho
+{
+  const { readFileSync: rf } = await import("node:fs");
+  const top = rf(
+    "frontend/src/features/generators/detail/GeneratorDetailProfessionalTop.tsx",
+    "utf8",
+  );
+  if (!/const commandBlockReason = commandAvailability\(gen\)\.reason;/.test(top))
+    throw new Error("detalhe: motivo de bloqueio fora da regra única");
+  if (!/state === "sem_comunicacao"\s*\?\s*"offline"\s*:\s*"neutro"/.test(top))
+    throw new Error("detalhe: N/D/sem vínculo/retirado devem ser neutros");
+  if (!/"border-border bg-muted text-muted-foreground"/.test(top))
+    throw new Error("detalhe: falta estilo neutro");
+  console.log("R94-F3) detalhe: motivo pela regra única; N/D/sem vínculo/retirado neutros: OK");
 }

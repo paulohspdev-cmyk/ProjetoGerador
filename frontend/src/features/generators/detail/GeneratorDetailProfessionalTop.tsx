@@ -2,6 +2,7 @@ import { Activity, Cog, Pencil, Play, Power, Zap } from "lucide-react";
 
 import { CONTROLLER_IMAGE_FALLBACK, controllerImageSrc } from "@/assets";
 import {
+  commandAvailability,
   generatorState,
   generatorStateLabel,
   generatorStateReason,
@@ -238,17 +239,20 @@ export function GeneratorDetailProfessionalTop({
             : "Origem N/D";
   // FAB-0126 (8): vocabulário único de estado + motivo.
   const state = generatorState(gen);
+  // R94-F3: N/D, sem vínculo e retirado ficam neutros; vermelho só para sem comunicação.
   const displayStatus =
-    state === "online" ? "online" : state === "comunicando_alarme" ? "alerta" : "offline";
+    state === "online"
+      ? "online"
+      : state === "comunicando_alarme"
+        ? "alerta"
+        : state === "sem_comunicacao"
+          ? "offline"
+          : "neutro";
   const statusLabel = generatorStateLabel[state];
   const statusReason = generatorStateReason(gen);
   // FAB-0126 (2): comando indisponível sempre diz o motivo.
-  const commandBlockReason =
-    state === "sem_comunicacao"
-      ? "Indisponível: gerador sem comunicação"
-      : state === "retirado"
-        ? "Indisponível: gerador retirado/desativado"
-        : "";
+  // R94-F3: mesma regra única do card Vertical (comunicação comprovada).
+  const commandBlockReason = commandAvailability(gen).reason;
 
   return (
     <div className="gen-detail-top flex shrink-0 flex-col gap-1.5 overflow-hidden">
@@ -263,7 +267,9 @@ export function GeneratorDetailProfessionalTop({
                   ? "border-online/40 bg-online/10 text-online"
                   : displayStatus === "alerta"
                     ? "border-alert/40 bg-alert/10 text-alert"
-                    : "border-offline/40 bg-offline/10 text-offline",
+                    : displayStatus === "offline"
+                      ? "border-offline/40 bg-offline/10 text-offline"
+                      : "border-border bg-muted text-muted-foreground",
               )}
             >
               <i className="size-1.5 rounded-full bg-current" />
