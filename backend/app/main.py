@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import gzip
 import logging
 import sqlite3
 import time
@@ -6,7 +7,6 @@ import uuid
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import db, domain_store, ibcom_web, ops_store, platform_store, transport_store
@@ -121,29 +121,91 @@ app = FastAPI(
 _api_log = logging.getLogger("rc-geradores.api")
 
 
-class GetOnlyGZipMiddleware:
-    """RCG-08 F10-01: comprime respostas GET da API (>= 1 KiB, cliente com Accept-Encoding gzip).
+class JsonGetGZipMiddleware:
+    """RCG-08 F10-01: comprime só JSON de GET 200 >= 1 KiB, para cliente com Accept-Encoding gzip.
 
-    O painel consulta /api/generators a cada 15 s; com 100 geradores são ~165 KB por consulta
-    sem compressão. POST/PUT/PATCH/DELETE nunca são comprimidos, porque podem trazer segredo de uso
-    único (token de API, segredo 2FA), o que evita BREACH. Arquivos já comprimidos (gzip/zip)
-    e respostas parciais ficam de fora pela própria lista do GZipMiddleware.
+    O painel consulta /api/generators a cada 15 s; com 100 geradores são ~165 KB por consulta sem
+    compressão. Implementação própria, sem depender do comportamento de cada versão do Starlette.
+    Nunca comprime:
+    - método diferente de GET: POST pode trazer segredo de uso único (token de API, segredo 2FA),
+      o que evita BREACH;
+    - requisição com Range, ou status diferente de 200 (206 inclusive);
+    - Content-Type diferente de application/json (gzip, zip, octet-stream, arquivos);
+    - resposta que já tem Content-Encoding;
+    - rotas de backup e download/artefato;
+    - corpo em vários pedaços (streaming/arquivo) ou menor que 1 KiB.
     """
+
+    MINIMUM_SIZE = 1024
+    _EXCLUDED_PATH_PREFIXES = ("/api/backups",)
+    _EXCLUDED_PATH_SUFFIXES = ("/download", "/artifact")
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self.gzip = GZipMiddleware(app, minimum_size=1024, compresslevel=5)
+
+    def _eligible_request(self, scope: Scope) -> bool:
+        if scope["type"] != "http" or scope.get("method") != "GET":
+            return False
+        path = scope.get("path") or ""
+        trimmed = path.rstrip("/")
+        if any(trimmed == p or trimmed.startswith(p + "/") for p in self._EXCLUDED_PATH_PREFIXES):
+            return False
+        if trimmed.endswith(self._EXCLUDED_PATH_SUFFIXES):
+            return False
+        headers = {k.lower(): v for k, v in scope.get("headers") or []}
+        if b"range" in headers:
+            return False
+        accept = headers.get(b"accept-encoding", b"").decode("latin-1").lower()
+        return any(part.split(";", 1)[0].strip() == "gzip" for part in accept.split(","))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("method") == "GET":
-            await self.gzip(scope, receive, send)
+        if not self._eligible_request(scope):
+            await self.app(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        start: dict | None = None
+        passthrough = False
+
+        async def wrapped_send(message: dict) -> None:
+            nonlocal start, passthrough
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            if message["type"] != "http.response.body" or start is None:
+                await send(message)
+                return
+            if passthrough:
+                await send(message)
+                return
+            body = message.get("body", b"")
+            headers = [(k.lower(), v) for k, v in start.get("headers") or []]
+            content_type = next((v for k, v in headers if k == b"content-type"), b"").decode("latin-1").lower()
+            compress = (
+                start.get("status") == 200
+                and content_type.split(";", 1)[0].strip() == "application/json"
+                and not any(k == b"content-encoding" for k, _ in headers)
+                and not message.get("more_body", False)
+                and len(body) >= self.MINIMUM_SIZE
+            )
+            if not compress:
+                passthrough = True
+                await send(start)
+                await send(message)
+                return
+            payload = gzip.compress(body, compresslevel=5)
+            kept = [(k, v) for k, v in headers if k not in (b"content-length", b"vary")]
+            vary = next((v for k, v in headers if k == b"vary"), b"")
+            vary = (vary + b", Accept-Encoding") if vary else b"Accept-Encoding"
+            start = {**start, "headers": kept + [(b"content-encoding", b"gzip"), (b"content-length", str(len(payload)).encode()), (b"vary", vary)]}
+            passthrough = True
+            await send(start)
+            await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+        await self.app(scope, receive, wrapped_send)
 
 
 # Registrado ANTES do middleware de observabilidade (fica por dentro dele): o BaseHTTPMiddleware
-# reenvia o corpo em pedaços e impediria o GZip de ver o tamanho total (minimum_size).
-app.add_middleware(GetOnlyGZipMiddleware)
+# reenvia o corpo em pedaços; por dentro dele, a resposta JSON chega inteira em uma mensagem.
+app.add_middleware(JsonGetGZipMiddleware)
 
 
 @app.middleware("http")
