@@ -39,6 +39,7 @@ def device_file(num, status, at):
 device_file(209, "Normal", now - 9)  # G-191 lendo
 device_file(223, "Error", datetime(2026, 10, 29, 19, 43, 57).timestamp())  # G-127 parado desde 29/10
 device_file(230, "Normal", now - 3600)  # Normal mas sem sessão há 1 h
+device_file(280, "Error", now - 5)  # Error com sessão fresca: parada comprovada
 (log / "device250.txt").write_text("Device [250]\nSession time : 99/99/9999\n", encoding="utf-8")
 (log / "device260.txt").write_text("Device [260]\nSession time : x\n", encoding="utf-8")
 bindings = [
@@ -48,17 +49,22 @@ bindings = [
     {"generator_id": "g400", "rapid_line_num": 121, "rapid_device_num": 240},  # sem arquivo
     {"generator_id": "g450", "rapid_line_num": 122, "rapid_device_num": 250},  # sem Status, data inválida
     {"generator_id": "g460", "rapid_line_num": 123, "rapid_device_num": 260},  # sem Status
+    {"generator_id": "g280", "rapid_line_num": 125, "rapid_device_num": 280},
     {"generator_id": "g500", "rapid_device_num": 0},  # sem device: ignorado
 ]
 rows = diagnostics._rapid_device_states(bindings, now=now, log_dir=log)
 by_device = {row["device"]: row for row in rows}
-assert set(by_device) == {209, 223, 230, 240, 250, 260}
+assert set(by_device) == {209, 223, 230, 240, 250, 260, 280}
 assert by_device[209]["status"] == "running"
-# Status explícito do Rapid diferente de Normal é evidência real de parada
-assert by_device[223]["status"] == "stopped" and by_device[223]["line"] == 118
-assert by_device[223]["rapidStatus"] == "Error" and "Error" in by_device[223]["detail"]
+# "stopped" só com Status explícito do Rapid E sessão fresca
+assert by_device[280]["status"] == "stopped" and "Error" in by_device[280]["detail"], by_device[280]
+# R98 (Q01 rev 98): sessão expirada prevalece sobre qualquer Status -> unknown (sem prova atual).
+# Linha 118/device 223: último Status=Error em 29/10; hoje não há sessão que comprove a parada.
+assert by_device[223]["status"] == "unknown" and by_device[223]["line"] == 118, by_device[223]
+assert by_device[223]["rapidStatus"] == "Error" and "Error" in by_device[223]["detail"], by_device[223]
+assert "expirad" in by_device[223]["detail"] or "recente" in by_device[223]["detail"], by_device[223]
 assert by_device[223]["sessionAt"] == int(datetime(2026, 10, 29, 19, 43, 57).timestamp())
-print("1) linha 118/device 223 em Error desde 29/10 = parada (com a data); lendo = running: OK")
+print("1) Error com sessão fresca = parada; Error com sessão de 29/10 (expirada) = unknown com último Status e data; lendo = running: OK")
 
 # R94-B2 (Q01 rev 94): ausente/stale/não interpretável = desconhecido, nunca "stopped"/"running"
 assert by_device[230]["status"] == "unknown" and "recente" in by_device[230]["detail"], by_device[230]

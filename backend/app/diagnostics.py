@@ -748,7 +748,8 @@ def _rapid_device_states(bindings=None, *, now=None, log_dir=None):
     que o ScadaComm escreve). Antes a tela "Motor de telemetria" dizia tudo OK com a linha 118
     (G-127) parada desde 29/10 com ILLEGAL DATA ADDRESS.
 
-    R94-B2 (Q01 rev 94): "stopped" só com Status explícito do Rapid diferente de Normal. Arquivo
+    R94-B2 (Q01 rev 94/98): "stopped" só com Status explícito do Rapid diferente de Normal E sessão
+    fresca; sessão expirada prevalece sobre qualquer Status. Arquivo
     ausente, sessão expirada ou cabeçalho não interpretável = "unknown" (estado não comprovado),
     nunca "stopped"/"running". O prazo usa a mesma regra finita e limitada do caminho da
     telemetria (_env_seconds). Bindings corrompidos e falha do banco propagam (erro real).
@@ -786,13 +787,17 @@ def _rapid_device_states(bindings=None, *, now=None, log_dir=None):
             session = fields.get("Session time")
             at = int(datetime.strptime(session, "%d/%m/%Y %H:%M:%S").timestamp()) if session else None
             row["sessionAt"] = at
+            fresh = at is not None and 0 <= now - at <= max_age
+            # R98 (Q01 rev 98): sessão expirada prevalece sobre qualquer Status (sem prova atual).
             if rapid_status is None:
                 row["detail"] = "Estado do device não informado pelo Rapid (não comprovado)"
+            elif not fresh:
+                row["detail"] = (
+                    f"Sem leitura recente do device (sessão expirada); último estado: {rapid_status} (não comprovado)"
+                )
             elif rapid_status != "Normal":
                 row["status"] = "stopped"
                 row["detail"] = f"Device em estado {rapid_status}"
-            elif at is None or not 0 <= now - at <= max_age:
-                row["detail"] = "Sem leitura recente do device (estado não comprovado)"
             else:
                 row["status"] = "running"
         except FileNotFoundError:
