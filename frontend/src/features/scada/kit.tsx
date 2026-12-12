@@ -11,7 +11,6 @@ import {
 } from "recharts";
 
 import { cn } from "@/lib/utils";
-import { useScadaOps } from "./ScadaOpsProvider";
 
 export function ScreenBody({
   children,
@@ -271,41 +270,6 @@ export function Trend({
         </AreaChart>
       </ResponsiveContainer>
     </div>
-  );
-}
-
-export function SwitchRow({
-  id,
-  label,
-  desc,
-  on = true,
-}: {
-  id: string;
-  label: string;
-  desc?: string | undefined;
-  on?: boolean | undefined;
-}) {
-  const { switchOn, toggleSwitch } = useScadaOps();
-  const checked = switchOn(id, on);
-  return (
-    <button
-      type="button"
-      onClick={() => toggleSwitch(id, on)}
-      className="flex w-full min-w-0 items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5 text-left hover:bg-secondary/40"
-    >
-      <div className="min-w-0">
-        <p className="break-words text-sm font-semibold">{label}</p>
-        {desc && <p className="break-words text-xs text-muted-foreground">{desc}</p>}
-      </div>
-      <span
-        className={cn(
-          "num shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold",
-          checked ? "bg-online/20 text-online" : "bg-secondary text-muted-foreground",
-        )}
-      >
-        {checked ? "ON" : "OFF"}
-      </span>
-    </button>
   );
 }
 

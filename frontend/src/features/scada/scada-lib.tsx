@@ -3,7 +3,6 @@ import { Cable, FlaskConical, Info, Layers, Library, Package, Settings, Tags } f
 
 import { isGeneratorConnected } from "@/data/generators";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
-import { useTheme } from "@/layout/ThemeProvider";
 import { channelAccessLabel, lifecycleLabel, metricLabel } from "./system-labels";
 import {
   rcApi,
@@ -11,8 +10,7 @@ import {
   type ControllerLibrary,
   type SystemDiagnostics,
 } from "@/lib/api";
-import { useScadaOps } from "./ScadaOpsProvider";
-import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats, Tone } from "./kit";
+import { Panel, Pill, ScadaTable, ScreenBody, Stats, Tone } from "./kit";
 
 type CatalogController = {
   catalogId: string;
