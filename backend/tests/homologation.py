@@ -186,3 +186,15 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Prazos float de rapid.py validados (FAB-0109 M16): OK")
+
+# RCG-08 F10-01: respostas GET grandes comprimidas; POST com segredo nunca (processo separado).
+import subprocess as _f10_subprocess  # noqa: E402
+import sys as _f10_sys  # noqa: E402
+
+_f10_gzip = _f10_subprocess.run(
+    [_f10_sys.executable, str(Path(__file__).resolve().parent / "api_gzip_get_only.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_f10_subprocess.PIPE,
+    stderr=_f10_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _f10_gzip.returncode == 0, _f10_gzip.stdout
+print("Compressão GET da API (RCG-08 F10-01): OK")

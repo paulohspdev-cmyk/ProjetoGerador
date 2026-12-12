@@ -5,6 +5,8 @@ import uuid
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import db, domain_store, ibcom_web, ops_store, platform_store, transport_store
 from .local_time import format_local
@@ -117,6 +119,31 @@ app = FastAPI(
 )
 
 _api_log = logging.getLogger("rc-geradores.api")
+
+
+class GetOnlyGZipMiddleware:
+    """RCG-08 F10-01: comprime respostas GET da API (>= 1 KiB, cliente com Accept-Encoding gzip).
+
+    O painel consulta /api/generators a cada 15 s; com 100 geradores são ~165 KB por consulta
+    sem compressão. POST/PUT/PATCH/DELETE nunca são comprimidos, porque podem trazer segredo de uso
+    único (token de API, segredo 2FA), o que evita BREACH. Arquivos já comprimidos (gzip/zip)
+    e respostas parciais ficam de fora pela própria lista do GZipMiddleware.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1024, compresslevel=5)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("method") == "GET":
+            await self.gzip(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# Registrado ANTES do middleware de observabilidade (fica por dentro dele): o BaseHTTPMiddleware
+# reenvia o corpo em pedaços e impediria o GZip de ver o tamanho total (minimum_size).
+app.add_middleware(GetOnlyGZipMiddleware)
 
 
 @app.middleware("http")
