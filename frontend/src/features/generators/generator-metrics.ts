@@ -12,9 +12,19 @@ export function displayGeneratorName(generator: Generator | string) {
   return n ? `Gerador ${String(Number(n)).padStart(2, "0")}` : tag;
 }
 
-export function isTelemetryUnavailable(gen: Pick<Generator, "status" | "telemetryStale">): boolean {
+// R95-01: sinal negativo explícito de comunicação também torna a telemetria indisponível.
+// Ausência do campo não esconde medições (cada métrica tem frescor próprio).
+export function isTelemetryUnavailable(
+  gen: Pick<Generator, "status" | "telemetryStale" | "communicating" | "communication">,
+): boolean {
   return (
-    Boolean(gen.telemetryStale) || gen.status === "offline" || gen.status === "nao_configurado"
+    Boolean(gen.telemetryStale) ||
+    gen.status === "offline" ||
+    gen.status === "nao_configurado" ||
+    gen.communicating === false ||
+    gen.communication === "offline" ||
+    gen.communication === "degraded" ||
+    gen.communication === "nao_configurado"
   );
 }
 
