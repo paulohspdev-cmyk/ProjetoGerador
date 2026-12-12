@@ -509,7 +509,9 @@ def maintenance_status(generators: list[dict]) -> list[dict]:
             base = int(plan.get("last_service_at") or plan.get("created_at") or now)
             day_remaining = (base + int(plan["interval_days"]) * 86400 - now) / 86400
             states.append("due" if day_remaining <= 0 else "warning" if day_remaining <= int(plan.get("warning_days") or 0) else "ok")
-        state = "due" if "due" in states else "warning" if "warning" in states else "unknown" if states and all(x == "unknown" for x in states) else "ok"
+        # RCG-08 F06-02: "ok" só com todos os critérios comprovados; um critério não
+        # comprovado (ou nenhum critério) deixa o plano em "unknown", nunca em "ok".
+        state = "due" if "due" in states else "warning" if "warning" in states else "unknown" if not states or "unknown" in states else "ok"
         result.append({
             **plan,
             "current_hours": current_hours,
