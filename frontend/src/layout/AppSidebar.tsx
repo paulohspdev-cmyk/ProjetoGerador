@@ -105,7 +105,7 @@ function SidebarNav({ collapsed, onNavigate, onToggle, onClose, touchFriendly }:
             <p className="rc-sidebar-brand-title truncate text-[15px] font-black tracking-normal text-white">
               RC GERADORES
             </p>
-            <p className="rc-sidebar-brand-sub mt-0.5 truncate text-[10px] font-bold uppercase tracking-[0.06em] text-slate-500">
+            <p className="rc-sidebar-brand-sub mt-0.5 truncate text-[10px] font-bold uppercase tracking-[0.02em] text-slate-500">
               SCADA industrial
             </p>
           </div>
