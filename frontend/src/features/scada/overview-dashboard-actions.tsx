@@ -250,7 +250,10 @@ export function WorkPanel({ work }: { work: WorkSummary }) {
           >
             <span className="inline-flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
               <item.icon className={cn("size-4 shrink-0", item.tone)} />
-              <span className="truncate">{item.label}</span>
+              {/* RCG-08 F08-02: rótulo quebra em 2 linhas em vez de cortar ("OS abe…"). */}
+              <span data-work-label className="break-words leading-4">
+                {item.label}
+              </span>
             </span>
             <b className={cn("num text-xl", item.tone)}>{work.error ? "N/D" : item.value}</b>
           </div>
