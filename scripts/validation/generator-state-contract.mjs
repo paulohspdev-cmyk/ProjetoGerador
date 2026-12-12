@@ -42,10 +42,20 @@ const CASES = [
   [{ status: "online", communicating: true }, ["online"], "online comprovado"],
 ];
 
+// R95-01 (M01): generatorDisplayStatus/isGeneratorConnected (vocabulário legado de ~20 telas)
+// seguem a mesma regra quando existem: conflito com status online nunca é online/conectado.
+const DISPLAY_CASES = [
+  [{ status: "online", communicating: false }, "online com communicating=false"],
+  [{ status: "online", communication: "offline" }, "online com communication=offline"],
+  [{ status: "online" }, "online sem prova de comunicação"],
+  [{ status: "alerta", communicating: false }, "alerta com communicating=false"],
+];
+
 /** Devolve a lista de violações do contrato para o código-fonte de data/generators.ts. */
 export function generatorStateContractViolations(source) {
   if (!/export function generatorState\(/.test(source)) return ["generatorState ausente"];
   let generatorState;
+  let exportsOf = {};
   try {
     const { outputText } = ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -53,6 +63,7 @@ export function generatorStateContractViolations(source) {
     const mod = { exports: {} };
     vm.runInNewContext(outputText, { module: mod, exports: mod.exports, require: () => ({}) });
     generatorState = mod.exports.generatorState;
+    exportsOf = mod.exports;
   } catch (error) {
     return [`generatorState não executável: ${error instanceof Error ? error.message : error}`];
   }
@@ -63,6 +74,20 @@ export function generatorStateContractViolations(source) {
       violations.push(
         `${reason}: ${JSON.stringify(input)} -> "${got}" (esperado ${allowed.join(" ou ")})`,
       );
+    }
+  }
+  const { generatorDisplayStatus, isGeneratorConnected } = exportsOf;
+  for (const [input, reason] of DISPLAY_CASES) {
+    if (typeof generatorDisplayStatus === "function") {
+      const shown = generatorDisplayStatus(input);
+      if (shown === "online" || shown === "alerta") {
+        violations.push(
+          `generatorDisplayStatus: ${reason}: ${JSON.stringify(input)} -> "${shown}"`,
+        );
+      }
+    }
+    if (typeof isGeneratorConnected === "function" && isGeneratorConnected(input) === true) {
+      violations.push(`isGeneratorConnected: ${reason}: ${JSON.stringify(input)} -> true`);
     }
   }
   return violations;
