@@ -94,3 +94,17 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Timeout do Rapid contra o pior caso da bridge (FAB-0109 M4): OK")
+
+# RCG-08 F10-02: status IB-COM segue RC_DATA_DIR (processo separado, sem variável explícita).
+import subprocess as _f10_subprocess  # noqa: E402
+import sys as _f10_sys  # noqa: E402
+from pathlib import Path as _F10Path  # noqa: E402
+
+_f10_env = {k: v for k, v in os.environ.items() if k != "RC_IBCOM_WEB_STATUS_FILE"}
+_f10_iso = _f10_subprocess.run(
+    [_f10_sys.executable, str(_F10Path(__file__).resolve().parent / "ibcom_status_file_isolated.py")],
+    cwd=_F10Path(__file__).resolve().parents[1], env=_f10_env, stdout=_f10_subprocess.PIPE,
+    stderr=_f10_subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _f10_iso.returncode == 0, _f10_iso.stdout
+print("Status IB-COM isolado por RC_DATA_DIR (RCG-08 F10-02): OK")
