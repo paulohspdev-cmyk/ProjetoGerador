@@ -131,3 +131,12 @@ _fab0110 = _fab0110_subprocess.run(
 )
 assert _fab0110.returncode == 0, _fab0110.stdout
 print("CLI generator remap e --revert (FAB-0110): OK")
+
+# FAB-0115 (1): lifecycle nunca termina succeeded sem todos os passos (processo separado).
+_fab0115 = _fab0110_subprocess.run(
+    [_fab0110_sys.executable, str(Path(__file__).resolve().parent / "lifecycle_no_false_success.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0110_subprocess.PIPE,
+    stderr=_fab0110_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0115.returncode == 0, _fab0115.stdout
+print("Lifecycle sem sucesso falso (FAB-0115): OK")
