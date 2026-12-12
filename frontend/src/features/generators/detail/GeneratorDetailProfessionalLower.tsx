@@ -21,6 +21,7 @@ import { userMessage } from "@/data/generators";
 import { cn } from "@/lib/utils";
 
 import { dseAlarmRows } from "../dse-alarm-display";
+import { detailAlarmPanel, maintenancePlanBadge } from "./detail-status-badges";
 import { detailAlarmEvents, type GeneratorDetailModel } from "./generator-detail-model";
 import { NeedleGauge } from "./GeneratorDetailProfessionalPrimitives";
 import {
@@ -87,7 +88,7 @@ export function GeneratorDetailProfessionalLower({
       ]
         .filter(Boolean)
         .join(" · ") || "N/D",
-    ok: plan.state === "ok" || plan.state == null,
+    badge: maintenancePlanBadge(plan.state),
   }));
 
   // FAB-0126 (1): o quadro ALARMES mostra só eventos DESTE gerador e só de nível de alarme
@@ -120,7 +121,8 @@ export function GeneratorDetailProfessionalLower({
     }),
   );
   const alarmRows = [...dseStatusRows, ...eventRows].slice(0, 3);
-  const alarmsOk = !alarmRows.length && (model.alarms == null || model.alarms <= 0);
+  const alarmPanel = detailAlarmPanel(alarmRows.length, model.alarms);
+  const alarmsOk = alarmPanel === "ok";
 
   const paramSkip = new Set([
     "modo de operação",
@@ -415,6 +417,14 @@ export function GeneratorDetailProfessionalLower({
           ) : null}
           {alarmsOk ? (
             <p className="text-[11px] text-muted-foreground">Sem alarmes ativos</p>
+          ) : alarmPanel === "nd" ? (
+            <p className="text-[11px] text-muted-foreground">
+              Alarmes: N/D (sem leitura comprovada)
+            </p>
+          ) : alarmPanel === "count" ? (
+            <p className="text-[11px] text-alert">
+              {model.alarms} alarme(s) ativo(s) na controladora, sem detalhe
+            </p>
           ) : (
             <ul className="space-y-0.5 overflow-hidden">
               {alarmRows.map((event) => (
@@ -462,7 +472,7 @@ export function GeneratorDetailProfessionalLower({
                 >
                   <span className="min-w-0 truncate font-semibold">{plan.name}</span>
                   <span className="shrink-0 text-muted-foreground">{plan.next}</span>
-                  <Pill tone={plan.ok ? "ok" : "warn"}>{plan.ok ? "OK" : "Próx."}</Pill>
+                  <Pill tone={plan.badge.tone}>{plan.badge.label}</Pill>
                 </div>
               ))}
             </div>
