@@ -8,7 +8,8 @@ Prova:
    severidade; 0x0200 (telemetry alarm) e bits fora da máscara não são alarme;
    valor não inteiro ou fora de 16 bits não afirma nada (bitfield não tem sentinela);
 2. page 154 (DSE61xx MKII): palavra com 4 condições de 4 bits decodifica o alarme exato
-   (ex.: "Emergency stop (parada)"), alarm_count = quantidade real; página incompleta ou
+   (ex.: "Emergency stop (parada)"), alarm_count = quantidade real; condição 5 (reservada)
+   ignorada e 10 (indicação) só informativa, nunca alarme (Q01 rev 92); página incompleta ou
    modelo sem mapa não decodifica por nome (nada inventado);
 3. card do G-191: status "alerta", communicating=True, communication="online",
    alarmState com o texto do Shutdown; sem a page 154 diz que o alarme específico não foi lido;
@@ -84,6 +85,25 @@ assert rapid._derive_dse_status(G191, values) == ["alarm_active", "alarm_count"]
 assert values["alarm_active"] == 1 and values["alarm_count"] == 1
 state = dse_alarms.dse_alarm_state(G191, values)
 assert state["source"] == "dse_page154" and state["text"] == "Emergency stop (parada)", state
+# Q01 rev 92: condição 5 é RESERVADA (ignorada) e 10 é INDICAÇÃO (só informativa, não é alarme).
+reserved_and_indication = page154(dse_named_alarm_1=0x5111, dse_named_alarm_9=0x111A)  # Emergency stop=5, Maintenance=10
+assert dse_alarms.dse_named_alarms(G191, reserved_and_indication) == []
+indications = dse_alarms.dse_named_indications(G191, reserved_and_indication)
+assert [(i["name"], i["condition"], i["severity"]) for i in indications] == [
+    ("Maintenance alarm", "active_indication", "info")
+], indications
+values = {"controller_status_flags_raw": 0, **reserved_and_indication}
+rapid._derive_dse_status(G191, values)
+assert values["alarm_active"] == 0 and values["alarm_count"] == 0, values
+state = dse_alarms.dse_alarm_state(G191, values)
+assert not state["active"] and state["named"] == [] and state["text"] == "", state
+assert state["indications"][0]["text"] == "Maintenance alarm (indicação)"
+values = {"controller_status_flags_raw": 0, **page154(dse_named_alarm_1=0x5311, dse_named_alarm_9=0x111A)}
+rapid._derive_dse_status(G191, values)  # só o Low oil pressure (3) conta: 1 alarme, não 3
+assert values["alarm_active"] == 1 and values["alarm_count"] == 1, values
+assert [a["name"] for a in dse_alarms.dse_named_alarms(G191, values)] == ["Low oil pressure"]
+print("2b) page 154: condição 5 (reservada) ignorada e 10 (indicação) só informativa, fora de "
+      "alarm_active/alarm_count/texto do alarme: OK")
 print("2) page 154 (DSE61xx MKII): alarme exato por nome e condição, alarm_count real; página "
       "incompleta, palavra inválida ou modelo sem mapa não decodifica por nome: OK")
 

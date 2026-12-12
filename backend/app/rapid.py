@@ -1079,14 +1079,15 @@ DSE61XX_MKII_NAMED_ALARMS = {
     15: ("Generator Negative VAr", "LCD Heater Low Voltage", "LCD Heater High Voltage", "DEF Level Low"),
 }
 
-# Código de condição (4 bits) da page 154. Ativos: 2, 3, 4, 5 e 10.
+# Código de condição (4 bits) da page 154, conforme GenComm (Q01 rev 92):
+# 2/3/4 = alarme ativo (warning, shutdown, electrical trip). 10 = indicação ativa: só
+# informativa, nunca conta como alarme. 5 e demais códigos reservados/inativos são ignorados.
 _DSE_NAMED_ALARM_CONDITIONS = {
     2: ("warning", "warning", "aviso"),
     3: ("shutdown", "fault", "parada"),
     4: ("electrical_trip", "alarm", "desarme elétrico"),
-    5: ("controlled_shutdown", "fault", "parada controlada"),
-    10: ("active_indication", "warning", "indicação ativa"),
 }
+_DSE_NAMED_INDICATION_CODE = 10
 
 _DSE61XX_MKII_MODELS = {"DSE6110MKII", "DSE6120MKII", "6110MKII", "6120MKII"}
 
@@ -1122,20 +1123,20 @@ def dse_status_flag_alarms(raw):
     ]
 
 
-def dse_named_alarms(generator, values):
-    """Alarmes nomeados ativos da page 154, ou None se a página não está disponível."""
+def _dse_page154(generator, values):
+    """(alarmes, indicações) ativos da page 154, ou None se a página não está disponível."""
     if not _is_dse(generator) or not _dse_has_named_alarm_map(generator):
         return None
     words = {offset: _dse_word(values.get(key)) for offset, key in enumerate(DSE_NAMED_ALARM_WORD_KEYS, start=1)}
     if any(word is None for word in words.values()):
         return None  # página incompleta: não afirma ausência de alarme
-    active = []
+    alarms, indications = [], []
     for offset, word in words.items():
         states = ((word >> 12) & 0xF, (word >> 8) & 0xF, (word >> 4) & 0xF, word & 0xF)
         for name, state in zip(DSE61XX_MKII_NAMED_ALARMS[offset], states):
             if state in _DSE_NAMED_ALARM_CONDITIONS:
                 kind, severity, label = _DSE_NAMED_ALARM_CONDITIONS[state]
-                active.append(
+                alarms.append(
                     {
                         "name": name,
                         "condition": kind,
@@ -1145,7 +1146,30 @@ def dse_named_alarms(generator, values):
                         "registerOffset": offset,
                     }
                 )
-    return active
+            elif state == _DSE_NAMED_INDICATION_CODE:
+                indications.append(
+                    {
+                        "name": name,
+                        "condition": "active_indication",
+                        "conditionCode": state,
+                        "severity": "info",
+                        "text": f"{name} (indicação)",
+                        "registerOffset": offset,
+                    }
+                )
+    return alarms, indications
+
+
+def dse_named_alarms(generator, values):
+    """Alarmes nomeados ativos da page 154 (sem indicações), ou None se a página não está disponível."""
+    page = _dse_page154(generator, values)
+    return None if page is None else page[0]
+
+
+def dse_named_indications(generator, values):
+    """Indicações ativas da page 154 (só informativas), ou None se a página não está disponível."""
+    page = _dse_page154(generator, values)
+    return None if page is None else page[1]
 
 
 def dse_alarm_state(generator, values):
@@ -1177,6 +1201,8 @@ def dse_alarm_state(generator, values):
         "source": source,
         "flags": flags,
         "named": named,
+        # indicações da page 154: só informativas, nunca contam como alarme
+        "indications": dse_named_indications(generator, values),
         "text": text,
         "acknowledgeLocally": active,  # reconhecimento/reset só no display da controladora
     }
