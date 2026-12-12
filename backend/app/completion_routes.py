@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
-from . import db, ops_store
+from . import db
 from .auth import require_admin, require_edit
 from .config import DATA_DIR
 
