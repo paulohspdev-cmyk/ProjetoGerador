@@ -1,10 +1,9 @@
 import json
 import time
 import uuid
-from pathlib import Path
 
 from . import db
-from .config import DATA_DIR, DB_FILE
+from .config import DATA_DIR
 
 
 def _id(prefix: str) -> str:
