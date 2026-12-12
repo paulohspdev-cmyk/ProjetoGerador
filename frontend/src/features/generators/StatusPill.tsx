@@ -8,14 +8,19 @@ const PILL_LABEL: Record<GeneratorState, string> = {
   online: "ONLINE",
   comunicando_alarme: "COMUNICANDO COM ALARME",
   sem_comunicacao: "SEM COMUNICAÇÃO",
+  nao_configurado: "SEM VÍNCULO",
   retirado: "RETIRADO",
+  // R94-F2: desconhecido fica neutro e diz N/D (nunca cor operacional forte)
+  nd: "ESTADO N/D",
 };
 
 const styles: Record<GeneratorState, string> = {
   online: "bg-online/15 text-online border-online/40",
   comunicando_alarme: "bg-alert/15 text-alert border-alert/40",
   sem_comunicacao: "bg-offline/15 text-offline border-offline/40",
+  nao_configurado: "bg-muted text-muted-foreground border-border",
   retirado: "bg-muted text-muted-foreground border-border",
+  nd: "bg-muted text-muted-foreground border-border",
 };
 
 export function StatusPill({
@@ -29,7 +34,7 @@ export function StatusPill({
   status: GenStatus;
   telemetryStale?: boolean | undefined;
   /** FAB-0123: em alarme mas respondendo -> "Comunicando com alarme". */
-  communicating?: boolean | undefined;
+  communicating?: boolean | null | undefined;
   enabled?: boolean | undefined;
   /** Motivo do estado (generatorStateReason), mostrado na dica. */
   reason?: string | undefined;
