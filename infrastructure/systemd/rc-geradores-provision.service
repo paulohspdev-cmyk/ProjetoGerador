@@ -16,6 +16,12 @@ RuntimeDirectoryPreserve=yes
 ExecStart=/opt/rc-geradores/backend/.venv/bin/python -m app.provision_service
 Restart=on-failure
 RestartSec=3
+# FAB-0115 (Q01 rev 86): no stop, o systemd manda SIGTERM a todo o cgroup (KillMode=control-group
+# padrão); um script do Rapid em andamento faz rollback de vários arquivos e precisa terminar antes
+# do SIGKILL. 60 s >= folga do helper (RC_PROVISION_TERMINATE_GRACE 30 s) + orçamento do rollback
+# (10 s), com sobra. Não reduzir sem rever os dois.
+TimeoutStopSec=60
+KillMode=control-group
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
