@@ -359,6 +359,7 @@ export function GeneratorDetailProfessionalLower({
             configuredTrendMetrics={configuredTrendMetrics}
             trendErrors={trendErrors}
             loading={trendsLoading}
+            unavailableReason={model.historyUnavailable}
           />
         ))}
       </div>

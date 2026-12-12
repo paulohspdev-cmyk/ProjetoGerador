@@ -113,6 +113,17 @@ function statusText(gen: Generator, rotating: boolean | null) {
   return "Online";
 }
 
+/**
+ * FAB-0126 (9) / FAB-0125b: geradores coletados pelo IB-COM web não têm série histórica (só o
+ * snapshot ao vivo vai ao banco; os gráficos leem o arquivo do Rapid). Em vez de "Sem pontos",
+ * explicar o motivo até existir o histórico IB-COM.
+ */
+export function historyUnavailableReason(gen: Pick<Generator, "telemetrySource">) {
+  return gen.telemetrySource === "ibcom_web"
+    ? "Histórico não disponível para este gerador (coleta via IB-COM web)"
+    : undefined;
+}
+
 export function buildGeneratorDetailModel(gen: Generator) {
   const rpm = metricNumber(gen, "rpm", gen.rpm);
   const frequency = metricNumber(gen, "frequency", gen.frequency);
@@ -460,6 +471,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
     parameters.push({ label: "Partidas totais", value: String(Math.round(numberStarts)) });
 
   return {
+    historyUnavailable: historyUnavailableReason(gen),
     // FAB-0123: estado de comunicação/alarme para a tabela de alarmes do detalhe.
     alarmGen: {
       id: gen.id,

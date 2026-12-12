@@ -76,3 +76,32 @@ assert.match(top, /generatorStateReason\(gen\)/);
 assert.ok(!top.includes('"Em alerta"') && !top.includes('"Offline"'));
 console.log("4) cabeçalho com estado único + motivo; comandos indisponíveis dizem o motivo: OK");
 console.log("FAB-0126 detalhe: OK");
+
+// FAB-0126 (9): IB-COM web sem série histórica -> motivo explícito, não "Sem pontos".
+{
+  const start = modelSrc.indexOf("export function historyUnavailableReason");
+  const end = modelSrc.indexOf("export function buildGeneratorDetailModel");
+  const out = ts.transpileModule(modelSrc.slice(start, end), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const m = { exports: {} };
+  vm.runInNewContext(out, { module: m, exports: m.exports });
+  assert.equal(
+    m.exports.historyUnavailableReason({ telemetrySource: "ibcom_web" }),
+    "Histórico não disponível para este gerador (coleta via IB-COM web)",
+  );
+  assert.equal(m.exports.historyUnavailableReason({ telemetrySource: "rapid_scada" }), undefined);
+  const panels = readFileSync(
+    "frontend/src/features/generators/detail/GeneratorDetailTrendPanels.tsx",
+    "utf8",
+  );
+  assert.match(panels, /\{unavailableReason\s*\?\s*unavailableReason/);
+  const lowerSrc = readFileSync(
+    "frontend/src/features/generators/detail/GeneratorDetailProfessionalLower.tsx",
+    "utf8",
+  );
+  assert.match(lowerSrc, /unavailableReason=\{model\.historyUnavailable\}/);
+  console.log(
+    "5) G-127/G-204 (IB-COM web): gráficos dizem 'Histórico não disponível ... (coleta via IB-COM web)': OK",
+  );
+}
