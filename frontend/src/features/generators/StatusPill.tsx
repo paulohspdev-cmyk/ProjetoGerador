@@ -1,50 +1,54 @@
-import type { GeneratorDisplayStatus, GenStatus } from "@/data/generators";
-import { generatorDisplayStatus, statusLabel } from "@/data/generators";
+import type { GenStatus, GeneratorState } from "@/data/generators";
+import { generatorState } from "@/data/generators";
 import { cn } from "@/lib/utils";
 
-import { communicationStatusLabel } from "./dse-alarm-display";
+// FAB-0126: a pílula usa o vocabulário único de estado (mesmo nome em todas as telas).
+// Rótulo da pílula (caixa alta) = generatorStateLabel; stale entra em "SEM COMUNICAÇÃO".
+const PILL_LABEL: Record<GeneratorState, string> = {
+  online: "ONLINE",
+  comunicando_alarme: "COMUNICANDO COM ALARME",
+  sem_comunicacao: "SEM COMUNICAÇÃO",
+  retirado: "RETIRADO",
+};
 
-const styles: Record<GeneratorDisplayStatus, string> = {
+const styles: Record<GeneratorState, string> = {
   online: "bg-online/15 text-online border-online/40",
-  alerta: "bg-alert/15 text-alert border-alert/40",
-  offline: "bg-offline/15 text-offline border-offline/40",
-  nao_configurado: "bg-muted text-muted-foreground border-border",
-  stale: "bg-offline/15 text-offline border-offline/40",
+  comunicando_alarme: "bg-alert/15 text-alert border-alert/40",
+  sem_comunicacao: "bg-offline/15 text-offline border-offline/40",
+  retirado: "bg-muted text-muted-foreground border-border",
 };
 
 export function StatusPill({
   status,
   telemetryStale,
   communicating,
+  enabled,
+  reason,
   className,
 }: {
   status: GenStatus;
   telemetryStale?: boolean | undefined;
-  /** FAB-0123: em alarme mas respondendo -> "COMUNICANDO · EM ALARME". */
+  /** FAB-0123: em alarme mas respondendo -> "Comunicando com alarme". */
   communicating?: boolean | undefined;
+  enabled?: boolean | undefined;
+  /** Motivo do estado (generatorStateReason), mostrado na dica. */
+  reason?: string | undefined;
   className?: string;
 }) {
-  const displayStatus = generatorDisplayStatus({ status, telemetryStale });
-  const label =
-    displayStatus === "stale"
-      ? "SEM COMUNICAÇÃO"
-      : communicationStatusLabel(
-          { id: "", status, telemetryStale, communicating },
-          statusLabel[displayStatus],
-        );
+  const state = generatorState({ status, telemetryStale, communicating, enabled });
   return (
     <span
+      title={reason || undefined}
       className={cn(
         "num rounded-sm border px-1.5 py-0.5 text-[9px] font-bold tracking-wider",
-        styles[displayStatus],
+        styles[state],
         className,
       )}
     >
-      {label}
+      {PILL_LABEL[state]}
     </span>
   );
 }
-
 export function StatusDot({ status }: { status: GenStatus }) {
   const color =
     status === "online"

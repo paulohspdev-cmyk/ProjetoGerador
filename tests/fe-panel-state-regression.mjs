@@ -1,0 +1,100 @@
+// FAB-0126: vocabulário único de estado, contagens e texto para o usuário
+// (frontend/src/data/generators.ts, lógica real transpilada).
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import ts from "typescript";
+
+const src = readFileSync("frontend/src/data/generators.ts", "utf8");
+const { outputText } = ts.transpileModule(src, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const mod = { exports: {} };
+vm.runInNewContext(outputText, { module: mod, exports: mod.exports, require: () => ({}) });
+const { generatorState, generatorStateLabel, generatorStateReason, userMessage } = mod.exports;
+const counts = (list) => JSON.parse(JSON.stringify(mod.exports.generatorStateCounts(list)));
+
+// (8) quatro estados, um nome cada
+const fleet = [
+  { tag: "G-204", status: "online", enabled: true },
+  {
+    tag: "G-191",
+    status: "alerta",
+    enabled: true,
+    communicating: true,
+    alarmState: { active: true, flags: [{ text: "Parada por alarme (Shutdown)" }], named: null },
+  },
+  { tag: "G-113", status: "online", enabled: true, telemetryStale: true, dataAgeSeconds: 276 },
+  { tag: "G-152", status: "offline", enabled: true },
+  { tag: "G-PARC", status: "alerta", enabled: true, communicating: false, lastError: "x" },
+  { tag: "G-OLD", status: "nao_configurado", enabled: false },
+];
+assert.deepEqual(
+  fleet.map((g) => generatorState(g)),
+  [
+    "online",
+    "comunicando_alarme",
+    "sem_comunicacao",
+    "sem_comunicacao",
+    "sem_comunicacao",
+    "retirado",
+  ],
+);
+assert.equal(generatorStateLabel.comunicando_alarme, "Comunicando com alarme");
+assert.equal(generatorStateLabel.sem_comunicacao, "Sem comunicação");
+// backend antigo (sem communicating): alerta continua sendo controlador em alarme
+assert.equal(generatorState({ status: "alerta" }), "comunicando_alarme");
+console.log(
+  "1) estados: Online / Comunicando com alarme / Sem comunicação (inclui stale e alerta sem resposta) / Retirado: OK",
+);
+
+// (4) uma fonte só para as contagens
+assert.deepEqual(counts(fleet), {
+  total: 6,
+  online: 1,
+  comunicando_alarme: 1,
+  sem_comunicacao: 3,
+  retirado: 1,
+});
+const c = counts(fleet);
+assert.equal(c.online + c.comunicando_alarme + c.sem_comunicacao + c.retirado, c.total);
+console.log("2) contagens: cada gerador em exatamente um estado, soma = total: OK");
+
+// motivo junto do estado
+assert.equal(generatorStateReason(fleet[1]), "Parada por alarme (Shutdown)");
+assert.equal(
+  generatorStateReason(fleet[2]),
+  "Modem offline ou gerador sem resposta · última leitura há 5 min",
+);
+assert.equal(generatorStateReason(fleet[5]), "Desativado no cadastro");
+assert.equal(generatorStateReason(fleet[0]), "");
+console.log("3) motivo: alarme decodificado, sem comunicação com idade da leitura, retirado: OK");
+
+// (5) mensagens técnicas -> texto do operador (lista do FAB-0125 C6)
+const cases = [
+  [
+    "Sessão do device Rapid não está Normal",
+    "Sem comunicação com o gerador (modem offline ou sem sinal)",
+  ],
+  ["COMM_LOSS", "Sem comunicação com o gerador (modem offline ou sem sinal)"],
+  [
+    "Amostra do motor de telemetria expirada (276s); valores em cache não comprovam leitura atual",
+    "Última leitura há 5 min — dados podem estar desatualizados",
+  ],
+  [
+    "Controlador reporta estado de alerta; causa nativa ainda não homologada",
+    "Controlador em alarme — verificar no local",
+  ],
+  [
+    "Telemetria expirada · última leitura não é atual",
+    "Última leitura não é atual — dados podem estar desatualizados",
+  ],
+  ["derived.communication", "Comunicação"],
+  ["Mensagem já legível", "Mensagem já legível"],
+  ["", ""],
+];
+for (const [input, expected] of cases) assert.equal(userMessage(input), expected, input);
+console.log(
+  "4) mensagens técnicas viram texto do operador (COMM_LOSS, sessão Rapid, amostra expirada, causa nativa, derived.communication): OK",
+);
+console.log("FAB-0126 estado/contagem/texto: OK");
