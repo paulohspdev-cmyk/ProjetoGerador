@@ -1,3 +1,4 @@
+import { userMessage } from "@/data/generators";
 import { useEffect, useMemo, useState } from "react";
 import { Activity, BellRing, CalendarDays, CirclePlay, Radio, Search } from "lucide-react";
 
@@ -59,7 +60,7 @@ export function AlarmsScreen() {
                   <Pill tone={r.severity === "falha" ? "err" : "warn"}>{r.severity}</Pill>
                 ),
               },
-              { label: "Mensagem", render: (r) => r.message },
+              { label: "Mensagem", render: (r) => userMessage(r.message) },
               { label: "Desde", render: (r) => <span className="num">{r.since}</span> },
               {
                 label: "ACK",
@@ -247,7 +248,9 @@ export function EventsScreen() {
                       <td className="border-b border-border/45 px-3 py-2.5">
                         <Pill tone={levelTone(row.level)}>{row.level}</Pill>
                       </td>
-                      <td className="border-b border-border/45 px-3 py-2.5">{row.message}</td>
+                      <td className="border-b border-border/45 px-3 py-2.5">
+                        {userMessage(row.message)}
+                      </td>
                       <td className="border-b border-border/45 px-3 py-2.5 text-muted-foreground">
                         {row.site || "—"}
                       </td>
@@ -396,7 +399,7 @@ export function EventsScreen() {
                     <Pill tone="err">{row.level}</Pill>
                   </div>
                   <p className="mt-1 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
-                    {row.message}
+                    {userMessage(row.message)}
                   </p>
                 </div>
               ))}

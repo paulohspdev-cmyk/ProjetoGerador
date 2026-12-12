@@ -37,3 +37,21 @@ assert.ok(!alarms.includes("getHours()"), "agrupamento por hora no fuso do naveg
 assert.match(alarms, /Math\.floor\(\(row\.created_at \* 1000\) \/ 3600_000\)/);
 console.log("4) alarmes por hora agrupados no fuso da operação, não do navegador: OK");
 console.log("FAB-0126 scada: OK");
+
+// FAB-0126 (5): Alarmes / Comunicação / Centro de Operações mostram texto para o operador.
+{
+  const helpers = read("operation-helpers.ts");
+  assert.equal(helpers.match(/message: userMessage\(/g)?.length, 2);
+  const auto = read("equip-auto.tsx");
+  assert.match(auto, /\{userMessage\(g\.lastError\)\}/);
+  const alarmsSrc = read("AlarmEventsScreens.tsx");
+  assert.equal(alarmsSrc.match(/userMessage\((r|row)\.message\)/g)?.length, 3);
+  assert.match(
+    alarmsSrc,
+    /\/partida\|start\/i\.test\(row\.message\)/,
+    "filtros seguem no texto original",
+  );
+  console.log(
+    "5) mensagens técnicas (COMM_LOSS, sessão Rapid, causa nativa...) viram texto do operador nas telas scada: OK",
+  );
+}
