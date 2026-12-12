@@ -73,3 +73,27 @@ for (const path of [
 console.log(
   "R95) mapa e central de operação: pílula recebe communicating, communication e enabled: OK",
 );
+
+// R95-01 (M01, varredura): nenhuma tela scada lê status online/alerta/offline cru; tudo passa
+// pela regra única (generatorState / generatorDisplayStatus / isGenerator*).
+{
+  const { readdirSync } = await import("node:fs");
+  const dir = "frontend/src/features/scada";
+  const offenders = [];
+  for (const name of readdirSync(dir)) {
+    if (!/\.(ts|tsx)$/.test(name)) continue;
+    const text = readFileSync(`${dir}/${name}`, "utf8");
+    const hits = text.match(
+      /\b(?:g|gen|generator)\.status (?:===|!==) "(?:online|alerta|offline)"/g,
+    );
+    if (hits) offenders.push(`${name}: ${hits.join(", ")}`);
+  }
+  assert.deepEqual(offenders, [], offenders.join("\n"));
+  const units = readFileSync(`${dir}/ManagementClientsUnitsScreens.tsx`, "utf8");
+  assert.match(units, /online: gens\.filter\(\(g\) => isGeneratorOnline\(g\)\)\.length/);
+  const equip = readFileSync(`${dir}/equip-auto.tsx`, "utf8");
+  assert.match(equip, /const live = rapidSource && isGeneratorConnected\(g\);/);
+  console.log(
+    "R95b) telas scada sem leitura crua de status; unidades e equipamentos pela regra única: OK",
+  );
+}
