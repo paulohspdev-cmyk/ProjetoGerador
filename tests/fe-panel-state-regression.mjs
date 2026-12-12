@@ -28,6 +28,10 @@ const fleet = [
   { tag: "G-152", status: "offline", enabled: true },
   { tag: "G-PARC", status: "alerta", enabled: true, communicating: false, lastError: "x" },
   { tag: "G-OLD", status: "nao_configurado", enabled: false },
+  // Q01 rev 94 (R94-F1): desconhecido nunca vira estado positivo
+  { tag: "G-NOCOMM", status: "alerta", enabled: true }, // backend sem `communicating`
+  { tag: "G-NOBIND", status: "nao_configurado", enabled: true }, // ativo, sem vínculo de telemetria
+  { tag: "G-WEIRD", status: "manutencao", enabled: true }, // status não reconhecido
 ];
 assert.deepEqual(
   fleet.map((g) => generatorState(g)),
@@ -38,45 +42,62 @@ assert.deepEqual(
     "sem_comunicacao",
     "sem_comunicacao",
     "retirado",
+    "nd",
+    "nao_configurado",
+    "nd",
   ],
 );
 assert.equal(generatorStateLabel.comunicando_alarme, "Comunicando com alarme");
 assert.equal(generatorStateLabel.sem_comunicacao, "Sem comunicação");
-// backend antigo (sem communicating): alerta continua sendo controlador em alarme
-assert.equal(generatorState({ status: "alerta" }), "comunicando_alarme");
+assert.equal(generatorStateLabel.nd, "Estado N/D");
+assert.equal(generatorStateLabel.nao_configurado, "Sem vínculo de telemetria");
+// R94-F1: alerta sem `communicating` NÃO é "comunicando com alarme": não sabemos se responde
+assert.equal(generatorState({ status: "alerta" }), "nd");
+assert.equal(generatorState({ status: "alerta", communicating: null }), "nd");
+// stale/offline continuam "Sem comunicação" mesmo sem `communicating`
+assert.equal(generatorState({ status: "alerta", telemetryStale: true }), "sem_comunicacao");
+// não configurado ≠ retirado; retirado = desativado no cadastro
+assert.equal(generatorState({ status: "nao_configurado" }), "nao_configurado");
+assert.equal(generatorState({ status: "online", enabled: false }), "retirado");
 console.log(
-  "1) estados: Online / Comunicando com alarme / Sem comunicação (inclui stale e alerta sem resposta) / Retirado: OK",
+  "1) estados: Online / Comunicando com alarme (só com communicating=true) / Sem comunicação / Sem vínculo de telemetria / Retirado / Estado N/D (desconhecido nunca vira positivo): OK",
 );
 
 // (4) uma fonte só para as contagens
 assert.deepEqual(counts(fleet), {
-  total: 6,
+  total: 9,
   online: 1,
   comunicando_alarme: 1,
   sem_comunicacao: 3,
+  nao_configurado: 1,
   retirado: 1,
+  nd: 2,
 });
 const c = counts(fleet);
-assert.equal(c.online + c.comunicando_alarme + c.sem_comunicacao + c.retirado, c.total);
+assert.equal(
+  c.online + c.comunicando_alarme + c.sem_comunicacao + c.nao_configurado + c.retirado + c.nd,
+  c.total,
+);
 console.log("2) contagens: cada gerador em exatamente um estado, soma = total: OK");
 
 // motivo junto do estado
 assert.equal(generatorStateReason(fleet[1]), "Parada por alarme (Shutdown)");
-assert.equal(
-  generatorStateReason(fleet[2]),
-  "Modem offline ou gerador sem resposta · última leitura há 5 min",
-);
+// R94-F7: sem causa especulativa (nada de "modem offline")
+assert.equal(generatorStateReason(fleet[2]), "Sem comunicação · última leitura há 5 min");
+assert.equal(generatorStateReason(fleet[3]), "Sem comunicação");
 assert.equal(generatorStateReason(fleet[5]), "Desativado no cadastro");
+assert.equal(generatorStateReason(fleet[6]), "Comunicação com a controladora não informada");
+assert.equal(generatorStateReason(fleet[7]), "Sem vínculo de telemetria");
 assert.equal(generatorStateReason(fleet[0]), "");
-console.log("3) motivo: alarme decodificado, sem comunicação com idade da leitura, retirado: OK");
+assert.ok(!/modem/i.test(JSON.stringify(fleet.map((g) => generatorStateReason(g)))));
+console.log(
+  "3) motivo: alarme decodificado, sem comunicação com idade da leitura (sem causa inventada), retirado, N/D: OK",
+);
 
 // (5) mensagens técnicas -> texto do operador (lista do FAB-0125 C6)
 const cases = [
-  [
-    "Sessão do device Rapid não está Normal",
-    "Sem comunicação com o gerador (modem offline ou sem sinal)",
-  ],
-  ["COMM_LOSS", "Sem comunicação com o gerador (modem offline ou sem sinal)"],
+  ["Sessão do device Rapid não está Normal", "Sem comunicação com o gerador"],
+  ["COMM_LOSS", "Sem comunicação com o gerador"],
   [
     "Amostra do motor de telemetria expirada (276s); valores em cache não comprovam leitura atual",
     "Última leitura há 5 min — dados podem estar desatualizados",

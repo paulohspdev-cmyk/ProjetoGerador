@@ -41,16 +41,16 @@ export function KpiStrip() {
       icon: XCircle,
       label: generatorStateLabel.sem_comunicacao,
       value: counts.sem_comunicacao,
-      sub: counts.sem_comunicacao
-        ? `Modem offline ou gerador sem resposta · ${pct(counts.sem_comunicacao)}`
-        : pct(counts.sem_comunicacao),
+      sub: pct(counts.sem_comunicacao),
       tone: "text-offline",
     },
     {
       icon: PowerOff,
-      label: generatorStateLabel.retirado,
-      value: counts.retirado,
-      sub: pct(counts.retirado),
+      // R94-F2: desconhecido e sem vínculo não são contados como alarme nem como retirado;
+      // ficam neste cartão neutro, discriminados, para a soma bater com o total.
+      label: "Retirado / sem vínculo / N/D",
+      value: counts.retirado + counts.nao_configurado + counts.nd,
+      sub: `${counts.retirado} ${generatorStateLabel.retirado.toLowerCase()} · ${counts.nao_configurado} sem vínculo · ${counts.nd} N/D`,
       tone: "text-muted-foreground",
     },
     {
