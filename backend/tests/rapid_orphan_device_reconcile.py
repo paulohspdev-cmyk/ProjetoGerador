@@ -248,3 +248,14 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Lote DSE com janela de mutação única (FAB-0109 M6): OK")
+
+# FAB-0115 (5): remoção de Line/Device órfão específico (processo separado).
+import subprocess as _fab0115_subprocess  # noqa: E402
+
+_fab0115 = _fab0115_subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rapid_remove_orphan_line.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0115_subprocess.PIPE,
+    stderr=_fab0115_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0115.returncode == 0, _fab0115.stdout
+print("Remoção de Line/Device órfão do Rapid (FAB-0115): OK")
