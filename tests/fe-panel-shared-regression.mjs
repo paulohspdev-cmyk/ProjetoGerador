@@ -40,3 +40,45 @@ console.log("R94-F2 pílula/KPIs: OK");
     "3) detalhe: comando e motivo pela regra única (alerta sem comunicação bloqueia, também no handler): OK",
   );
 }
+
+// R95-01: pílula recebe os sinais de comunicação (conflito com status online -> sem comunicação)
+{
+  const pillSrc = readFileSync("frontend/src/features/generators/StatusPill.tsx", "utf8");
+  assert.match(
+    pillSrc,
+    /generatorState\(\{ status, telemetryStale, communicating, communication, enabled \}\)/,
+  );
+  console.log(
+    "4) R95: pílula repassa communicating/communication à regra única (online com comunicação negada = SEM COMUNICAÇÃO): OK",
+  );
+}
+
+// R95-01 (Q01 rev 95): os 2 casos de conflito, pela regra real usada por esta tela
+{
+  const { default: ts } = await import("typescript");
+  const { default: vm } = await import("node:vm");
+  const helperSrc = readFileSync("frontend/src/data/generators.ts", "utf8");
+  const { outputText } = ts.transpileModule(helperSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const helper = { exports: {} };
+  vm.runInNewContext(outputText, { module: helper, exports: helper.exports, require: () => ({}) });
+  for (const conflict of [
+    { status: "online", communicating: false, telemetryStale: false },
+    { status: "online", communication: "offline", telemetryStale: false },
+  ]) {
+    const got = helper.exports.commandAvailability(conflict);
+    assert.equal(got.available, false, JSON.stringify(conflict));
+    assert.equal(got.reason, "Indisponível: gerador sem comunicação");
+    assert.equal(helper.exports.generatorState(conflict), "sem_comunicacao");
+  }
+  const screenSrc = readFileSync(
+    "frontend/src/features/generators/GeneratorDetailScreen.tsx",
+    "utf8",
+  );
+  // a tela entrega o objeto completo do gerador (com communicating/communication) à regra
+  assert.match(screenSrc, /const availability = commandAvailability\(gen\);/);
+  console.log(
+    "R95) tela de detalhe: online+communicating=false e online+communication=offline = sem comunicação, comando bloqueado: OK",
+  );
+}
