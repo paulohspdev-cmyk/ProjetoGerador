@@ -17,6 +17,7 @@ import {
 import { readGeneratorTelemetry } from "./generator-health";
 import { displayGeneratorName, hasFreshMetric, metricNumber } from "./generator-metrics";
 import { hasPositiveMeasurement, isPositiveMeasurement } from "./generator-presence";
+import { communicationStatusLabel, dseAlarmRows } from "./dse-alarm-display";
 import { useActiveIndustrialAlarmsState } from "./use-active-alarms";
 import { VerticalControls, headerMode } from "./vertical-card/VerticalControls";
 import {
@@ -55,49 +56,11 @@ function controllerVendor(gen: Generator) {
 }
 
 function dseStatusAlarmRows(gen: Generator): GeneratorAlarmRow[] {
-  if (controllerVendor(gen) !== "dse") return [];
-  const raw = metricNumber(gen, "controller_status_flags_raw", undefined);
-  if (raw == null || !Number.isFinite(raw)) return [];
-  const flags = Math.trunc(raw);
-  const rows: GeneratorAlarmRow[] = [];
-  const definitions = [
-    {
-      mask: 0x2000,
-      severity: "fault",
-      message:
-        "DSE Control Unit Failure ativo; causa individual não disponível neste canal GenComm",
-      code: "0x2000",
-    },
-    {
-      mask: 0x1000,
-      severity: "fault",
-      message: "DSE Shutdown ativo; causa individual não disponível neste canal GenComm",
-      code: "0x1000",
-    },
-    {
-      mask: 0x0800,
-      severity: "alarm",
-      message: "DSE Electrical Trip ativo; causa individual não disponível neste canal GenComm",
-      code: "0x0800",
-    },
-    {
-      mask: 0x0400,
-      severity: "warning",
-      message: "DSE Warning ativo; causa individual não disponível neste canal GenComm",
-      code: "0x0400",
-    },
-  ] as const;
-  for (const definition of definitions) {
-    if (flags & definition.mask) {
-      rows.push({
-        key: `${gen.id}-dse-${definition.code}`,
-        severity: definition.severity,
-        message: definition.message,
-        code: definition.code,
-      });
-    }
-  }
-  return rows;
+  return dseAlarmRows(
+    gen,
+    metricNumber(gen, "controller_status_flags_raw", undefined),
+    controllerVendor(gen),
+  );
 }
 
 function alarmsForGenerator(gen: Generator, all: IndustrialAlarm[]): GeneratorAlarmRow[] {
@@ -409,7 +372,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
     displayStatus === "stale"
       ? "SEM COMUNICAÇÃO"
       : displayStatus === "alerta"
-        ? "ALARME"
+        ? communicationStatusLabel(gen, "ALARME")
         : displayStatus === "online"
           ? "COMUNICAÇÃO OK"
           : displayStatus === "nao_configurado"
