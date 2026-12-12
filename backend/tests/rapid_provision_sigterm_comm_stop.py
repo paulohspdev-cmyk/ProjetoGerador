@@ -57,6 +57,9 @@ def fake_run(cmd, *a, **k):
 subprocess.run = fake_run
 import provision_generator as pg, rapid_dat
 from app import db
+if os.environ.get("RC_TEST_FAIL_ROLLBACK"):
+    # Q01 rev 89: restauração que "termina" sem restaurar nada (falha silenciosa de disco).
+    pg.restore_file = lambda src, dst: None
 if os.environ.get("RC_TEST_CUT_AT_COMMIT"):
     # Q01 rev 88: SIGKILL depois do update de rapid_device_num no banco e antes do commit do journal.
     pg.rollback_journal.commit = lambda *a, **k: os._exit(137)
@@ -236,6 +239,28 @@ with tempfile.TemporaryDirectory(prefix="rc-115-db-", ignore_cleanup_errors=True
     assert not (root / "state" / "rollback-journal.json").exists()
 print(f"(2c) SIGKILL depois do update do banco (rapid_device_num={cut_device}) e antes do commit: a retomada "
       "devolve o cadastro a NULL e os arquivos ao estado anterior: OK")
+
+# (2d) Q01 rev 89: rollback que não confere mantém o journal, sai com erro explícito e é retomado.
+with tempfile.TemporaryDirectory(prefix="rc-115-fail-", ignore_cleanup_errors=True) as tmp:
+    root = Path(tmp)
+    env = {**os.environ, "PYTHONPATH": str(REPO / "backend"), "RC_TEST_FAIL_ROLLBACK": "1"}
+    proc = subprocess.run([sys.executable, "-c", CHILD, str(root), str(REPO)], cwd=REPO / "backend",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180, check=False, env=env)
+    assert proc.returncode == 2 and "rollback incompleto" in proc.stdout and "journal mantido" in proc.stdout, proc.stdout[-1500:]
+    assert (root / "state" / "rollback-journal.json").exists()
+    before = json.loads((root / "before.json").read_text(encoding="utf-8"))
+    dat, cfg = root / "scada" / "BaseDAT", root / "scada" / "ScadaComm" / "Config" / "ScadaCommConfig.xml"
+    paths = [dat / "commline.dat", dat / "device.dat", dat / "cnl.dat", cfg]
+    assert any(p.read_bytes().hex() != before[p.name] for p in paths)
+    log = (root / "systemctl.log").read_text(encoding="utf-8").splitlines()
+    cut = max(i for i, line in enumerate(log) if line == "try-restart scadacomm6.service")
+    assert log[cut + 1:] == [], log  # nada recarregado depois do sinal: os arquivos estavam errados
+    proc = _resume(root)
+    assert proc.returncode == 0 and "rollback interrompido retomado" in proc.stdout, proc.stdout[-1500:]
+    assert not [p.name for p in paths if p.read_bytes().hex() != before[p.name]]
+    assert _device_num(root) is None and not (root / "state" / "rollback-journal.json").exists()
+print("(2d) rollback da provisão que não confere: rc 2 'rollback incompleto; journal mantido', Rapid não recarregado "
+      "com arquivos errados; a próxima operação retoma e restaura tudo: OK")
 
 # (3) run_comm_bounded, em processo com systemctl simulado.
 os.environ.pop("RC_RAPID_COMM_STOP_GRACE", None)

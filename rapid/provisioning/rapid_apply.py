@@ -177,11 +177,15 @@ def apply_with_minimal_restart(
     dat_files: list[Path],
     comm_files: list[Path],
     restore,
+    verified=None,
 ) -> dict:
     """Reinicia o mínimo para aplicar o que mudou. ``restore()`` repõe os arquivos do backup.
 
     Falha no reinício: repõe os arquivos, reinicia o mesmo escopo para recarregar a configuração
     anterior (melhor esforço) e propaga a falha original.
+
+    ``verified()`` (FAB-0115, Q01 rev 89): depois do restore, só recarrega o Rapid se o rollback
+    conferir; senão não recarrega com arquivos errados e deixa a retomada pelo journal fazer isso.
     """
     scope = restart_scope(backup, dat_files, comm_files)
     if scope == SCOPE_NONE:
@@ -193,10 +197,16 @@ def apply_with_minimal_restart(
             # FAB-0115 (2): sinal no meio do reinício: arquivos de volta já e só enfileira o
             # reinício com a configuração anterior (sem esperar; SIGKILL vem em 5 s).
             restore()
-            restart_services(scope, no_block=True)
+            if verified is None or verified():
+                restart_services(scope, no_block=True)
             raise
         except Exception as exc:
             restore()
+            if verified is not None and not verified():
+                raise RuntimeError(
+                    f"Falha ao reiniciar {scope}: {exc}; o rollback dos arquivos não conferiu, então o Rapid "
+                    "não foi recarregado (a retomada pelo journal restaura e recarrega)"
+                ) from exc
             try:
                 restart_services(scope)
             except Exception as again:  # noqa: BLE001 - registra e propaga a falha original

@@ -31,6 +31,10 @@ from pathlib import Path
 from rapid_dat import _atomic_replace
 
 ROLLBACK_BUDGET_SECONDS = 10.0
+
+
+class RollbackIncomplete(RuntimeError):
+    """Rollback (em processo ou retomado) que falhou ou não confere: o journal FICA para a próxima operação."""
 JOURNAL_NAME = "rollback-journal.json"
 
 
@@ -117,7 +121,46 @@ def apply_rollback(entry: dict) -> list[str]:
     return done
 
 
-def resume_pending(state_dir: Path, *, restore_services, restart_all, restore_db=None) -> dict | None:
+def verify(entry: dict, check_db=None) -> list[str]:
+    """Confere o rollback: cada alvo byte a byte igual ao backup, os que não existiam ausentes e o cadastro
+    com o rapid_device_num anterior. Devolve as divergências (vazio = completo)."""
+    backup = Path(entry["backup"])
+    problems = []
+    for name, target in entry.get("restore") or []:
+        source, path = backup / name, Path(target)
+        if source.exists() and (not path.exists() or path.read_bytes() != source.read_bytes()):
+            problems.append(f"{path.name} difere do backup")
+    for target in entry.get("delete") or []:
+        if Path(target).exists():
+            problems.append(f"{Path(target).name} deveria ter sido apagado")
+    if entry.get("db") and check_db is not None and not check_db(entry["db"]):
+        problems.append(f"cadastro sem o rapid_device_num anterior ({entry['db'].get('rapidDeviceNum')})")
+    return problems
+
+
+def pending_problems(state_dir: Path, check_db=None) -> list[str]:
+    return verify(json.loads(journal_path(state_dir).read_text(encoding="utf-8")), check_db)
+
+
+def finish_after_rollback(state_dir: Path, *, check_db=None, error: BaseException | None = None,
+                          original: BaseException | None = None) -> None:
+    """Q01 rev 89: apaga o journal SÓ depois de um rollback completo e verificado.
+
+    ``error`` é a falha do próprio rollback (restauração, banco ou serviços). Com falha ou divergência,
+    o journal fica e sai RollbackIncomplete (rc != 0); a próxima provisão/retirada retoma."""
+    path = journal_path(state_dir)
+    entry = json.loads(path.read_text(encoding="utf-8"))
+    problems = [f"{type(error).__name__}: {error}"] if error is not None else []
+    problems += verify(entry, check_db)
+    if problems:
+        detail = "; ".join(problems) + (f"; falha original: {original}" if original is not None else "")
+        raise RollbackIncomplete(
+            f"rollback incompleto; journal mantido em {path} para a próxima provisão/retirada retomar: {detail}"
+        ) from (error or original)
+    finish(state_dir)
+
+
+def resume_pending(state_dir: Path, *, restore_services, restart_all, restore_db=None, check_db=None) -> dict | None:
     """Retoma o rollback deixado por um processo morto. Sem journal, não faz nada.
 
     ``restore_db(db)`` devolve ao cadastro o rapid_device_num anterior (mutação não consolidada).
@@ -134,6 +177,9 @@ def resume_pending(state_dir: Path, *, restore_services, restart_all, restore_db
     if not committed and entry.get("db") and restore_db is not None:
         restore_db(entry["db"])
         done.append(f"db:rapid_device_num={entry['db'].get('rapidDeviceNum')}")
+    problems = [] if committed else verify(entry, check_db)
+    if problems:  # journal fica; a operação atual não segue sobre um Rapid inconsistente
+        raise RollbackIncomplete(f"retomada do rollback incompleta; journal mantido em {path}: " + "; ".join(problems))
     if entry.get("serviceState"):
         restore_services(entry["serviceState"])
     elif not committed:

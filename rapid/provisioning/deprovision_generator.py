@@ -42,6 +42,7 @@ from provision_generator import (  # noqa: E402
     _find_line,
     _db_entry,
     _restore_backup,
+    generator_rapid_device_matches,
     _save_bindings,
     restore_generator_rapid_device,
     resume_interrupted_rollback,
@@ -144,6 +145,8 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     service_state: dict[str, bool] | None = None
     mutation_failed = False
     terminated = False
+    original_error: BaseException | None = None
+    rollback_error: BaseException | None = None
     changes: list[str] = []
     restore_targets = [
         ("commline.dat", DAT / "commline.dat"),
@@ -240,10 +243,14 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     except Exception as exc:
         mutation_failed = True
         terminated = isinstance(exc, TerminatedBySignal)
-        _restore_backup(backup, restore_targets, runtime_existed, True, CFG)
-        restore_generator_rapid_device(_db_entry(generator))  # o clear do banco pode já ter ocorrido
-        if not retired_existed:
-            RETIRED_BINDINGS.unlink(missing_ok=True)
+        original_error = exc
+        try:
+            _restore_backup(backup, restore_targets, runtime_existed, True, CFG)
+            restore_generator_rapid_device(_db_entry(generator))  # o clear do banco pode já ter ocorrido
+            if not retired_existed:
+                RETIRED_BINDINGS.unlink(missing_ok=True)
+        except Exception as rb_exc:  # noqa: BLE001 - vira RollbackIncomplete no finally, journal mantido
+            rollback_error = rb_exc
         raise
     finally:
         if restart and service_state is not None:
@@ -260,6 +267,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
             except Exception as restore_exc:
                 if not mutation_failed:
                     raise
+                rollback_error = rollback_error or restore_exc  # serviços não religados: retomada religa
                 print(
                     json.dumps(
                         {"warning": "falha ao restaurar serviços após rollback", "error": str(restore_exc)},
@@ -267,8 +275,14 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
                     ),
                     file=sys.stderr,
                 )
-        # Chegou aqui sem exceção no finally: rollback (ou commit) concluído e serviços religados.
-        rollback_journal.finish(_pg.STATE)
+        # Q01 rev 89: sucesso -> commit concluído, apaga. Falha -> só apaga com rollback completo e
+        # verificado (arquivos, banco e serviços); senão o journal fica e sai RollbackIncomplete (rc 2).
+        if mutation_failed:
+            rollback_journal.finish_after_rollback(
+                _pg.STATE, check_db=generator_rapid_device_matches, error=rollback_error, original=original_error
+            )
+        else:
+            rollback_journal.finish(_pg.STATE)
 
     return {
         "ok": True,

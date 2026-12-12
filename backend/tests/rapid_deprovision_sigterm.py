@@ -97,6 +97,11 @@ def save_then_term(items):
     real_save(items)  # mutação já começou: device.dat/cnl.dat/XML alterados, bindings gravados
     signal.raise_signal(signal.SIGTERM)
     signal.raise_signal(signal.SIGTERM)  # 2º sinal durante a limpeza
+if os.environ.get("RC_TEST_FAIL_ROLLBACK"):
+    # Q01 rev 89: a restauração dos arquivos falha (disco cheio) durante o rollback do SIGTERM.
+    def _restore_fails(*a, **k):
+        raise OSError("disco cheio (simulado)")
+    dg._restore_backup = _restore_fails
 if os.environ.get("RC_TEST_CUT_AT_COMMIT"):
     # Q01 rev 88: SIGKILL depois do clear de rapid_device_num no banco e antes do commit do journal.
     import rollback_journal
@@ -189,6 +194,26 @@ with tempfile.TemporaryDirectory(prefix="rc-115-dbd-", ignore_cleanup_errors=Tru
     resumed = [x for x in (root / "systemctl.log").read_text(encoding="utf-8").splitlines() if x.startswith("RESUME")]
     assert any("scadaserver6" in x for x in resumed) and any("scadacomm6" in x for x in resumed), resumed
     assert not (root / "state" / "rollback-journal.json").exists()
+# FAB-0115 (Q01 rev 89): rollback que FALHA mantém o journal e sai com erro explícito.
+with tempfile.TemporaryDirectory(prefix="rc-115-fdd-", ignore_cleanup_errors=True) as tmp:
+    root = Path(tmp)
+    env = {**os.environ, "PYTHONPATH": str(REPO / "backend"), "RC_TEST_FAIL_ROLLBACK": "1"}
+    proc = subprocess.run([sys.executable, "-c", CHILD, str(root), str(REPO)], cwd=REPO / "backend",
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, check=False, env=env)
+    assert proc.returncode == 2, (proc.returncode, proc.stdout[-1500:])
+    assert "rollback incompleto" in proc.stdout and "journal mantido" in proc.stdout and "disco cheio" in proc.stdout, \
+        proc.stdout[-1500:]
+    assert (root / "state" / "rollback-journal.json").exists()
+    before = json.loads((root / "before.json").read_text(encoding="utf-8"))
+    proc = _resume(root)
+    assert proc.returncode == 0 and "db:rapid_device_num=210" in proc.stdout, proc.stdout[-1500:]
+    dat, cfg = root / "scada" / "BaseDAT", root / "scada" / "ScadaComm" / "Config" / "ScadaCommConfig.xml"
+    now = {p.name: p.read_bytes().hex() for p in [dat / "commline.dat", dat / "device.dat", dat / "cnl.dat", cfg,
+                                                 root / "data" / "b.json"]}
+    assert now == before and _device_num(root) == 210
+    assert not (root / "state" / "rollback-journal.json").exists()
+print("Rollback da retirada que falha (disco cheio): rc 2 'rollback incompleto; journal mantido'; a próxima operação "
+      "retoma e restaura arquivos, bindings e rapid_device_num=210: OK")
 print("Retirada cortada depois do clear do banco e antes do commit: a retomada devolve rapid_device_num=210, "
       "arquivos e bindings anteriores e religa os serviços parados: OK")
 

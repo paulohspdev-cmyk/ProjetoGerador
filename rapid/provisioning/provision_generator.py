@@ -697,6 +697,12 @@ def restore_generator_rapid_device(db_entry: dict) -> None:
         )
 
 
+def generator_rapid_device_matches(db_entry: dict) -> bool:
+    current = (db.get_generator(db_entry["generatorId"]) or {}).get("rapid_device_num") or None
+    previous = db_entry.get("rapidDeviceNum")
+    return (int(current) if current else None) == (int(previous) if previous else None)
+
+
 def _db_entry(generator: dict) -> dict:
     return {"generatorId": generator["id"], "rapidDeviceNum": generator.get("rapid_device_num") or None}
 
@@ -710,7 +716,7 @@ def resume_interrupted_rollback() -> dict | None:
 
     return rollback_journal.resume_pending(
         STATE, restore_services=restore_after_mutation, restart_all=restart_all,
-        restore_db=restore_generator_rapid_device,
+        restore_db=restore_generator_rapid_device, check_db=generator_rapid_device_matches,
     )
 
 
@@ -860,6 +866,7 @@ def _reconcile_existing(
                 dat_files=[DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat"],
                 comm_files=[CFG, template_dst],
                 restore=restore,
+                verified=lambda: not rollback_journal.pending_problems(STATE),
             )
 
         binding.update(
@@ -896,10 +903,19 @@ def _reconcile_existing(
             f"restart={(applied or {}).get('scope', 'manual')};backup={backup}",
         )
     except Exception as exc:
-        restore()
-        restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
-        _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
-        rollback_journal.finish(STATE)
+        rollback_error = None
+        try:
+            restore()
+            restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
+        except Exception as rb_exc:  # noqa: BLE001 - vira RollbackIncomplete logo abaixo, journal mantido
+            rollback_error = rb_exc
+        if rollback_error is None and not rollback_journal.pending_problems(STATE, generator_rapid_device_matches):
+            # Só recarrega o Rapid com o rollback conferido; senão a retomada recarrega depois.
+            _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
+        # Q01 rev 89: o journal só sai depois do rollback completo e verificado.
+        rollback_journal.finish_after_rollback(
+            STATE, check_db=generator_rapid_device_matches, error=rollback_error, original=exc
+        )
         raise
     rollback_journal.finish(STATE)
 
@@ -1124,6 +1140,7 @@ def provision(generator_id: str, restart: bool = True):
                 dat_files=[DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat"],
                 comm_files=[CFG, template_dst],
                 restore=restore,
+                verified=lambda: not rollback_journal.pending_problems(STATE),
             )
 
         binding = {
@@ -1159,10 +1176,19 @@ def provision(generator_id: str, restart: bool = True):
             f"restart={(applied or {}).get('scope', 'manual')}",
         )
     except Exception as exc:
-        restore()
-        restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
-        _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
-        rollback_journal.finish(STATE)
+        rollback_error = None
+        try:
+            restore()
+            restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
+        except Exception as rb_exc:  # noqa: BLE001 - vira RollbackIncomplete logo abaixo, journal mantido
+            rollback_error = rb_exc
+        if rollback_error is None and not rollback_journal.pending_problems(STATE, generator_rapid_device_matches):
+            # Só recarrega o Rapid com o rollback conferido; senão a retomada recarrega depois.
+            _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
+        # Q01 rev 89: o journal só sai depois do rollback completo e verificado.
+        rollback_journal.finish_after_rollback(
+            STATE, check_db=generator_rapid_device_matches, error=rollback_error, original=exc
+        )
         raise
     rollback_journal.finish(STATE)
 

@@ -106,6 +106,53 @@ assert report["committed"] and report["files"] == [] and calls == [("services", 
 assert (live / "cnl.dat").read_bytes() == b"N" * 500
 print("J2) mutação consolidada (commit) cortada depois: arquivos e cadastro mantidos, só religa os serviços parados: OK")
 
+# J2b) Q01 rev 89: retomada que falha (exceção ou divergência) mantém o journal; a seguinte conclui.
+backup, live, restore = scenario("j2b", {"device.dat": 300, "cnl.dat": 400})
+rj.begin(STATE, operation="provision", generator_id="g2b", backup=backup, restore=restore, delete=[live / "new-only.json"])
+real_atomic = rj._atomic_replace
+
+
+def disk_full(*a, **k):
+    raise OSError("disco cheio (simulado)")
+
+
+rj._atomic_replace = disk_full
+try:
+    rj.resume_pending(STATE, restore_services=None, restart_all=lambda: None)
+    raise AssertionError("retomada com disco cheio não falhou")
+except OSError:
+    pass
+assert rj.journal_path(STATE).exists()
+rj._atomic_replace = real_atomic
+real_apply = rj.apply_rollback
+rj.apply_rollback = lambda entry: []  # "termina" sem restaurar
+try:
+    rj.resume_pending(STATE, restore_services=None, restart_all=lambda: None)
+    raise AssertionError("retomada sem conferência passou")
+except rj.RollbackIncomplete as exc:
+    assert "journal mantido" in str(exc) and "difere do backup" in str(exc), exc
+assert rj.journal_path(STATE).exists()
+rj.apply_rollback = real_apply
+assert rj.resume_pending(STATE, restore_services=None, restart_all=lambda: None)["files"]
+assert not rj.journal_path(STATE).exists() and (live / "device.dat").read_bytes() == b"O" * 300
+# finish_after_rollback: erro do rollback ou cadastro divergente mantém o journal.
+backup, live, restore = scenario("j2c", {"device.dat": 100})
+rj.begin(STATE, operation="deprovision", generator_id="g2c", backup=backup, restore=restore, delete=[],
+         db_restore={"generatorId": "g2c", "rapidDeviceNum": 210})
+rj.apply_rollback(json.loads(rj.journal_path(STATE).read_text(encoding="utf-8")))
+for kwargs, needle in (({"error": OSError("serviço não religou")}, "serviço não religou"),
+                       ({"check_db": lambda d: False}, "rapid_device_num anterior")):
+    try:
+        rj.finish_after_rollback(STATE, **kwargs)
+        raise AssertionError(kwargs)
+    except rj.RollbackIncomplete as exc:
+        assert needle in str(exc), exc
+    assert rj.journal_path(STATE).exists()
+rj.finish_after_rollback(STATE, check_db=lambda d: True)
+assert not rj.journal_path(STATE).exists()
+print("J2b) retomada com disco cheio ou sem conferir, erro de serviço ou cadastro divergente: journal mantido, "
+      "RollbackIncomplete explícito; só o rollback completo e verificado apaga o journal: OK")
+
 # J3) provision() e deprovision() retomam ANTES de qualquer outra coisa.
 import deprovision_generator as dg  # noqa: E402
 import provision_generator as pg  # noqa: E402
