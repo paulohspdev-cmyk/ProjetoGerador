@@ -1387,11 +1387,12 @@ def _frontend_generator(
         "maintenance": values.get("maintenance_hours"),
         "runHours": values.get("run_hours"),
         "latency": None,
+        # RCG-08 F06-03: sem alarm_count nem alarm_active, None (N/D), nunca 0.
         "alarms": int(values.get("alarm_count") or 0)
         if "alarm_count" in values
-        else 1
-        if values.get("alarm_active")
-        else 0,
+        else (1 if values.get("alarm_active") else 0)
+        if "alarm_active" in values
+        else None,
         "mcb": bool(values.get("mcb_closed", False)),
         "gcb": bool(values.get("gcb_closed", False)),
         "mains": {

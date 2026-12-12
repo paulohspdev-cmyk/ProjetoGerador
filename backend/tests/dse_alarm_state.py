@@ -178,3 +178,15 @@ code = re.sub(r"#[^\n]*", "", code)  # comentários não são código
 assert not re.search(r"write|reset|FC0?[56]\b|FC1[56]\b|socket|subprocess|requests", code, re.I), "caminho de escrita"
 print("6) o decodificador DSE só decodifica valores já lidos por FC03; nenhuma escrita/reset ao gerador: OK")
 print("FAB-0123 estado de alarme DSE: OK")
+
+# RCG-08 F06-03: sem canal de alarme, a API envia alarms=None (N/D), nunca 0.
+import subprocess as _f0603_subprocess  # noqa: E402
+import sys as _f0603_sys  # noqa: E402
+
+_f0603 = _f0603_subprocess.run(
+    [_f0603_sys.executable, str(Path(__file__).resolve().parent / "alarms_absent_null.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_f0603_subprocess.PIPE,
+    stderr=_f0603_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _f0603.returncode == 0, _f0603.stdout
+print("alarms ausente = None (RCG-08 F06-03): OK")
