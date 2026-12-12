@@ -121,3 +121,36 @@ console.log("FAB-0126 detalhe: OK");
     throw new Error("detalhe: falta estilo neutro");
   console.log("R94-F3) detalhe: motivo pela regra única; N/D/sem vínculo/retirado neutros: OK");
 }
+
+// R95-01 (Q01 rev 95): os 2 casos de conflito, pela regra real usada por esta tela
+{
+  const { default: ts } = await import("typescript");
+  const { default: vm } = await import("node:vm");
+  const helperSrc = readFileSync("frontend/src/data/generators.ts", "utf8");
+  const { outputText } = ts.transpileModule(helperSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const helper = { exports: {} };
+  vm.runInNewContext(outputText, { module: helper, exports: helper.exports, require: () => ({}) });
+  for (const conflict of [
+    { status: "online", communicating: false, telemetryStale: false },
+    { status: "online", communication: "offline", telemetryStale: false },
+  ]) {
+    const got = helper.exports.commandAvailability(conflict);
+    assert.equal(got.available, false, JSON.stringify(conflict));
+    assert.equal(got.reason, "Indisponível: gerador sem comunicação");
+    assert.equal(helper.exports.generatorState(conflict), "sem_comunicacao");
+  }
+  const screenSrc = readFileSync(
+    "frontend/src/features/generators/detail/GeneratorDetailProfessionalTop.tsx",
+    "utf8",
+  );
+  // a tela entrega o objeto completo do gerador (com communicating/communication) à regra
+  assert.match(
+    screenSrc,
+    /const state = generatorState\(gen\);[\s\S]*const commandBlockReason = commandAvailability\(gen\)\.reason;/,
+  );
+  console.log(
+    "R95) cabeçalho do detalhe: online+communicating=false e online+communication=offline = sem comunicação, comando bloqueado: OK",
+  );
+}
