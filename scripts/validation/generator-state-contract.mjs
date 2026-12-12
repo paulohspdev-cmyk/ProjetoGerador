@@ -1,0 +1,69 @@
+// RCG-08 / Q01 rev 94 (R94-F0): contrato executável do estado único do gerador.
+// Estado desconhecido nunca vira estado positivo; stale/offline = sem comunicação.
+import ts from "typescript";
+import vm from "node:vm";
+
+const CASES = [
+  [{ status: "alerta" }, ["nd"], "alerta sem `communicating` deve ser N/D"],
+  [{ status: "alerta", communicating: null }, ["nd"], "alerta com communicating nulo deve ser N/D"],
+  [{ status: "alerta", communicating: true }, ["comunicando_alarme"], "alerta comprovado"],
+  [{ status: "alerta", communicating: false }, ["sem_comunicacao"], "alerta sem resposta"],
+  [{ status: "online", telemetryStale: true }, ["sem_comunicacao"], "telemetria expirada"],
+  [
+    { status: "alerta", telemetryStale: true },
+    ["sem_comunicacao"],
+    "alerta com telemetria expirada",
+  ],
+  [{ status: "offline" }, ["sem_comunicacao"], "offline"],
+  [
+    { status: "nao_configurado" },
+    ["nao_configurado", "nd"],
+    "não configurado não é retirado nem online",
+  ],
+  [{ status: "manutencao" }, ["nd"], "status não reconhecido deve ser N/D"],
+  [{ status: "online", enabled: false }, ["retirado"], "desativado no cadastro"],
+  // R95-01: sinal negativo prevalece sobre status=online; online só com communicating=true
+  [
+    { status: "online", communicating: false },
+    ["sem_comunicacao"],
+    "online com communicating=false",
+  ],
+  [
+    { status: "online", communication: "offline" },
+    ["sem_comunicacao"],
+    "online com communication=offline",
+  ],
+  [
+    { status: "online", communicating: true, communication: "offline" },
+    ["sem_comunicacao"],
+    "conflito communicating=true × communication=offline",
+  ],
+  [{ status: "online" }, ["nd", "sem_comunicacao"], "online sem prova de comunicação"],
+  [{ status: "online", communicating: true }, ["online"], "online comprovado"],
+];
+
+/** Devolve a lista de violações do contrato para o código-fonte de data/generators.ts. */
+export function generatorStateContractViolations(source) {
+  if (!/export function generatorState\(/.test(source)) return ["generatorState ausente"];
+  let generatorState;
+  try {
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const mod = { exports: {} };
+    vm.runInNewContext(outputText, { module: mod, exports: mod.exports, require: () => ({}) });
+    generatorState = mod.exports.generatorState;
+  } catch (error) {
+    return [`generatorState não executável: ${error instanceof Error ? error.message : error}`];
+  }
+  const violations = [];
+  for (const [input, allowed, reason] of CASES) {
+    const got = generatorState(input);
+    if (!allowed.includes(got)) {
+      violations.push(
+        `${reason}: ${JSON.stringify(input)} -> "${got}" (esperado ${allowed.join(" ou ")})`,
+      );
+    }
+  }
+  return violations;
+}

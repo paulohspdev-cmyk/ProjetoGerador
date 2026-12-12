@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { useAuth } from "@/features/auth/AuthProvider";
 import { useCommandGuard } from "@/features/scada/ScadaOpsProvider";
-import type { Generator } from "@/data/generators";
+import { commandAvailability, type Generator } from "@/data/generators";
 import { rcApi, type IndustrialCommandAction } from "@/lib/api";
 import { industrialApi, type MaintenancePlan } from "@/lib/industrial-api";
 
@@ -103,12 +103,11 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
     };
   }, [gen.id, gen.tag]);
 
-  const configured = gen.enabled !== false && gen.status !== "nao_configurado";
-  const operationallyReachable = !gen.telemetryStale && gen.status !== "offline";
+  // R94-F3: comando só com comunicação comprovada (mesma regra do card Vertical).
+  const availability = commandAvailability(gen);
   const canAction = (action: IndustrialCommandAction) => {
     if (inProgressCooldown !== null) return false;
-    const base =
-      can("operate") && configured && operationallyReachable && gen.capabilities?.[action] === true;
+    const base = can("operate") && availability.available && gen.capabilities?.[action] === true;
     if (!base) return false;
     if (action === "start") return model.runningKnown && model.running === false;
     if (action === "stop") return model.runningKnown && model.running === true;
@@ -117,8 +116,7 @@ export function GeneratorDetailScreen({ gen }: { gen: Generator }) {
   const blockReason = (action: IndustrialCommandAction, label: string): string | null => {
     if (inProgressCooldown !== null) return "Comando em andamento, aguarde — não repita o comando.";
     if (!can("operate")) return "Seu perfil não possui permissão para operar o gerador.";
-    if (!configured) return "Gerador não está configurado ou está desativado.";
-    if (!operationallyReachable) return "Gerador sem comunicação ou com telemetria desatualizada.";
+    if (!availability.available) return `${availability.reason}.`;
     if (gen.capabilities?.[action] !== true)
       return `${label} não está homologado para esta controladora.`;
     if (action === "start") {

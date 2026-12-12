@@ -201,29 +201,70 @@ export const recentEvents: EventItem[] = [];
 // Toda tela (cards, lista, detalhe, KPIs, mapa, centro de operação) usa estas funções, para que
 // a mesma situação tenha o mesmo nome e as contagens batam entre telas.
 
-export type GeneratorState = "online" | "comunicando_alarme" | "sem_comunicacao" | "retirado";
+// Estado desconhecido nunca vira estado positivo (RCG-08, Q01 rev 94): sem prova, "Estado N/D".
+export type GeneratorState =
+  "online" | "comunicando_alarme" | "sem_comunicacao" | "nao_configurado" | "retirado" | "nd";
 
 export const generatorStateLabel: Record<GeneratorState, string> = {
   online: "Online",
   comunicando_alarme: "Comunicando com alarme",
   sem_comunicacao: "Sem comunicação",
+  nao_configurado: "Sem vínculo de telemetria",
   retirado: "Retirado",
+  nd: "Estado N/D",
 };
 
 type StateInput = {
   status: GenStatus;
   enabled?: boolean | undefined;
   telemetryStale?: boolean | undefined;
-  communicating?: boolean | undefined;
+  communicating?: boolean | null | undefined;
+  communication?: Generator["communication"] | null | undefined;
 };
 
+/**
+ * Estado único do gerador (RCG-08, Q01 rev 94/95). Qualquer sinal negativo de comunicação
+ * (stale, status offline, communicating=false, communication offline/degraded) PREVALECE sobre
+ * status online/alerta: conflito nunca resolve para o lado positivo. Positivo só com prova:
+ * communicating === true, sem stale e sem sinal negativo. Sem prova = "nd".
+ */
 export function generatorState(generator: StateInput): GeneratorState {
-  if (generator.enabled === false || generator.status === "nao_configurado") return "retirado";
-  if (generator.telemetryStale || generator.status === "offline") return "sem_comunicacao";
+  if (generator.enabled === false) return "retirado";
+  if (generator.status === "nao_configurado" || generator.communication === "nao_configurado")
+    return "nao_configurado";
+  if (
+    generator.telemetryStale ||
+    generator.status === "offline" ||
+    generator.communicating === false ||
+    generator.communication === "offline" ||
+    generator.communication === "degraded"
+  )
+    return "sem_comunicacao";
+  // Só o backend (FAB-0123) prova que a controladora responde. Campo ausente = não sabemos.
+  if (generator.communicating !== true) return "nd";
   if (generator.status === "online") return "online";
-  // "alerta": com o backend FAB-0123, communicating diz se a controladora ainda responde.
-  // Backend antigo (campo ausente) mantém a leitura anterior: alerta = controlador em alarme.
-  return generator.communicating === false ? "sem_comunicacao" : "comunicando_alarme";
+  if (generator.status === "alerta") return "comunicando_alarme";
+  return "nd";
+}
+
+/**
+ * R94-F3 (RCG-08): comando industrial só com comunicação COMPROVADA. Mesma regra no card e no
+ * detalhe. Não substitui os gates do backend/Controller Pack: só impede que a interface ofereça
+ * comando quando a comunicação está ausente, expirada ou desconhecida. Perfil e cooldown ficam
+ * com o componente.
+ */
+export function commandAvailability(generator: StateInput): { available: boolean; reason: string } {
+  const state = generatorState(generator);
+  if (state === "online" || state === "comunicando_alarme") return { available: true, reason: "" };
+  const reason =
+    state === "sem_comunicacao"
+      ? "Indisponível: gerador sem comunicação"
+      : state === "nd"
+        ? "Indisponível: comunicação com o gerador não comprovada"
+        : state === "nao_configurado"
+          ? "Indisponível: gerador sem vínculo de telemetria"
+          : "Indisponível: gerador retirado";
+  return { available: false, reason };
 }
 
 export type GeneratorStateCounts = Record<GeneratorState, number> & { total: number };
@@ -234,7 +275,9 @@ export function generatorStateCounts(list: StateInput[]): GeneratorStateCounts {
     online: 0,
     comunicando_alarme: 0,
     sem_comunicacao: 0,
+    nao_configurado: 0,
     retirado: 0,
+    nd: 0,
   };
   for (const generator of list) counts[generatorState(generator)] += 1;
   return counts;
@@ -243,7 +286,8 @@ export function generatorStateCounts(list: StateInput[]): GeneratorStateCounts {
 const USER_MESSAGES: Array<[RegExp, (match: RegExpMatchArray) => string]> = [
   [
     /COMM_LOSS|Sessão do device Rapid não está Normal|Transporte desconectado/i,
-    () => "Sem comunicação com o gerador (modem offline ou sem sinal)",
+    // Sem causa especulativa (modem, sinal): o código não comprova a causa.
+    () => "Sem comunicação com o gerador",
   ],
   [
     /Amostra do motor de telemetria expirada \((\d+)s\)/i,
@@ -292,7 +336,7 @@ export function generatorStateReason(
       age != null && Number.isFinite(age) && age > 0
         ? ` · última leitura há ${age < 3600 ? `${Math.max(1, Math.round(age / 60))} min` : `${Math.round(age / 3600)} h`}`
         : "";
-    return `Modem offline ou gerador sem resposta${since}`;
+    return `Sem comunicação${since}`;
   }
   if (state === "comunicando_alarme") {
     const alarm = generator.alarmState;
@@ -303,7 +347,8 @@ export function generatorStateReason(
     }
     return userMessage(generator.lastError) || "Controlador em alarme — verificar no local";
   }
-  if (state === "retirado")
-    return generator.enabled === false ? "Desativado no cadastro" : "Sem vínculo de telemetria";
+  if (state === "retirado") return "Desativado no cadastro";
+  if (state === "nao_configurado") return "Sem vínculo de telemetria";
+  if (state === "nd") return "Comunicação com a controladora não informada";
   return "";
 }
