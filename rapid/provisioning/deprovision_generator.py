@@ -17,7 +17,6 @@ import argparse
 import json
 import os
 import shutil
-import signal
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -36,14 +35,24 @@ sys.path.insert(0, str(BASE / "rapid/provisioning"))
 from app import db  # noqa: E402
 from app.binding_store import BindingStoreError, load_runtime_bindings  # noqa: E402
 from rapid_dat import delete_row, read_table, update_row  # noqa: E402
+import provision_generator as _pg  # noqa: E402
+import rollback_journal  # noqa: E402
 from provision_generator import (  # noqa: E402
     _backup,
     _find_line,
-    _restore_backup,
+    _confirm_services,
+    _db_entry,
+    generator_rapid_device_matches,
     _save_bindings,
+    restore_generator_rapid_device,
+    resume_interrupted_rollback,
 )
+from rapid_apply import xml_bytes  # noqa: E402
+from rapid_dat import _atomic_replace  # noqa: E402
 from service_guard import (  # noqa: E402
+    TerminatedBySignal,
     ensure_stopped_for_mutation,
+    install_signal_handlers as _install_signal_handlers,
     restore_after_mutation,
     stop_for_mutation,
 )
@@ -83,30 +92,9 @@ def _all_bound_channels(binding: dict) -> dict[str, dict]:
     return values
 
 
-class TerminatedBySignal(RuntimeError):
-    """FAB-0109 M7: SIGTERM/SIGHUP/SIGINT viram exceção para o rollback e o finally rodarem."""
-
-
-def _raise_on_signal(signum, _frame):
-    # A limpeza (rollback + religar o Rapid) não pode ser interrompida por um 2º sinal.
-    for sig in _HANDLED_SIGNALS:
-        signal.signal(sig, signal.SIG_IGN)
-    raise TerminatedBySignal(f"retirada interrompida pelo sinal {signum}")
-
-
-_HANDLED_SIGNALS = tuple(
-    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)
-)
-
-
 def install_signal_handlers() -> None:
-    """O provision_service manda SIGTERM ao grupo no prazo (90 s) e SIGKILL 5 s depois.
-
-    Com o tratamento padrão o processo morria sem except/finally: BaseDAT meio alterado e
-    scadaserver6/scadacomm6 parados até intervenção.
-    """
-    for sig in _HANDLED_SIGNALS:
-        signal.signal(sig, _raise_on_signal)
+    """FAB-0109 M7: SIGTERM/SIGHUP/SIGINT viram TerminatedBySignal (service_guard, compartilhado)."""
+    _install_signal_handlers("retirada")
 
 
 def _clear_generator_rapid_device(generator_id: str) -> None:
@@ -119,6 +107,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     if os.geteuid() != 0:
         raise PermissionError("Deprovisionamento do Rapid SCADA exige root")
     db.init_db()
+    resume_interrupted_rollback()
     generator = db.get_generator(generator_id)
     if not generator:
         raise ValueError("Gerador não encontrado")
@@ -156,11 +145,29 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     service_state: dict[str, bool] | None = None
     mutation_failed = False
     terminated = False
+    original_error: BaseException | None = None
+    rollback_error: BaseException | None = None
     changes: list[str] = []
+    restore_targets = [
+        ("commline.dat", DAT / "commline.dat"),
+        ("device.dat", DAT / "device.dat"),
+        ("cnl.dat", DAT / "cnl.dat"),
+        ("ScadaCommConfig.xml", CFG),
+        (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
+        (RETIRED_BINDINGS.name, RETIRED_BINDINGS),
+    ]
+    # FAB-0115 (Q01 rev 86): journal ANTES de parar/escrever; um SIGKILL no meio é retomado.
+    rollback_journal.begin(
+        _pg.STATE, operation="deprovision", generator_id=generator["id"], backup=backup, restore=restore_targets,
+        delete=[p for p, existed in ((RUNTIME_BINDINGS, runtime_existed), (RETIRED_BINDINGS, retired_existed))
+                if not existed],
+        db_restore=_db_entry(generator),
+    )
 
     try:
         if restart:
             service_state = stop_for_mutation()
+            rollback_journal.note_service_state(_pg.STATE, service_state)
         else:
             ensure_stopped_for_mutation()
 
@@ -207,8 +214,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
             if line_result["status"] == "deleted":
                 changes.append(f"commline.dat.removed:{line_num}")
 
-        ET.indent(tree, space="  ")
-        tree.write(CFG, encoding="utf-8", xml_declaration=True)
+        _atomic_replace(str(CFG), xml_bytes(tree))  # atômico: um corte não deixa XML pela metade
         ET.parse(CFG)
         read_table(str(DAT / "commline.dat"))
         read_table(str(DAT / "device.dat"))
@@ -226,6 +232,7 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
         _save_bindings(active)
         _save_retired(retired)
         _clear_generator_rapid_device(generator["id"])
+        rollback_journal.commit(_pg.STATE)  # consolidado: um corte daqui em diante só religa serviços
         db.add_audit(
             "rapid-provisioner",
             "deprovision",
@@ -236,45 +243,50 @@ def deprovision(generator_id: str, restart: bool = True) -> dict:
     except Exception as exc:
         mutation_failed = True
         terminated = isinstance(exc, TerminatedBySignal)
-        _restore_backup(
-            backup,
-            [
-                ("commline.dat", DAT / "commline.dat"),
-                ("device.dat", DAT / "device.dat"),
-                ("cnl.dat", DAT / "cnl.dat"),
-                ("ScadaCommConfig.xml", CFG),
-                (RUNTIME_BINDINGS.name, RUNTIME_BINDINGS),
-                (RETIRED_BINDINGS.name, RETIRED_BINDINGS),
-            ],
-            runtime_existed,
-            True,
-            CFG,
-        )
-        if not retired_existed:
-            RETIRED_BINDINGS.unlink(missing_ok=True)
+        original_error = exc
+        try:
+            # Q01 rev 90: pelo journal (estrito: backup ausente de alvo que existia = falha). Os retirados
+            # que não existiam constam como "não existia" e são apagados.
+            rollback_journal.apply_rollback(rollback_journal.load(_pg.STATE))
+            restore_generator_rapid_device(_db_entry(generator))  # o clear do banco pode já ter ocorrido
+        except Exception as rb_exc:  # noqa: BLE001 - vira RollbackIncomplete no finally, journal mantido
+            rollback_error = rb_exc
         raise
     finally:
+        reload_error: BaseException | None = None
         if restart and service_state is not None:
             try:
                 try:
                     restore_after_mutation(service_state, no_block=terminated)
                 except TerminatedBySignal:
-                    # Sinal durante a restauração normal: só enfileira, sem esperar.
+                    # Sinal durante a restauração normal: só enfileira, sem esperar; o journal fica.
                     terminated = mutation_failed = True
                     restore_after_mutation(service_state, no_block=True)
                     raise
+                if terminated:
+                    reload_error = RuntimeError("serviços só enfileirados para religar (sinal); não confirmado")
+                else:
+                    _confirm_services(service_state)
             except TerminatedBySignal:
                 raise
-            except Exception as restore_exc:
-                if not mutation_failed:
-                    raise
-                print(
-                    json.dumps(
-                        {"warning": "falha ao restaurar serviços após rollback", "error": str(restore_exc)},
-                        ensure_ascii=False,
-                    ),
-                    file=sys.stderr,
-                )
+            except Exception as restore_exc:  # noqa: BLE001 - religar que falha nunca é engolido
+                reload_error = restore_exc
+        # Q01 rev 89/90: qualquer exceção ou verificação negativa no rollback/religar = journal fica.
+        if mutation_failed:
+            if rollback_error is not None and reload_error is not None:
+                combined: BaseException | None = RuntimeError(f"{rollback_error}; {reload_error}")
+            else:
+                combined = rollback_error or reload_error
+            rollback_journal.finish_after_rollback(
+                _pg.STATE, check_db=generator_rapid_device_matches, error=combined, original=original_error
+            )
+        elif reload_error is not None:
+            raise RuntimeError(
+                f"retirada consolidada, mas os serviços não confirmaram ({reload_error}); journal mantido em "
+                f"{rollback_journal.journal_path(_pg.STATE)} para a próxima operação religar"
+            ) from reload_error
+        else:
+            rollback_journal.finish(_pg.STATE)
 
     return {
         "ok": True,

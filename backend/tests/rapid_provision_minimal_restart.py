@@ -104,12 +104,20 @@ pg._verify_controller_identity = lambda generator, pack: None  # sem rede no tes
 # ---------------------------------------------------------------- systemctl falso
 calls = []
 marker_seen = []
-FAIL = {"restart": 0}
+FAIL = {"restart": 0, "reload": 0, "inactive_after_reload": False}
+RELOADED = []
 
 
 def fake_run(cmd, *args, **kwargs):
     if cmd[:1] == ["systemctl"]:
         calls.append(tuple(cmd[1:3]))
+        if cmd[1] == "restart":  # recarga da configuração anterior no rollback (FAB-0115)
+            RELOADED.append(cmd[2])
+            if FAIL["reload"] > 0:
+                FAIL["reload"] -= 1
+                raise subprocess.CalledProcessError(1, cmd, "", "Job for scadacomm6 failed (sintético)")
+        if cmd[1] == "is-active" and FAIL["inactive_after_reload"] and RELOADED:
+            return subprocess.CompletedProcess(cmd, 3, "failed\n", "")
         if cmd[1] == "try-restart":
             marker_seen.append(json.loads(rapid_apply.MUTATION_FILE.read_text(encoding="utf-8")))
             if FAIL["restart"] > 0:
@@ -120,6 +128,10 @@ def fake_run(cmd, *args, **kwargs):
 
 
 rapid_apply.subprocess.run = fake_run
+
+
+def actions():  # is-active: só leitura (escopo ativo antes do reinício e confirmação do rollback)
+    return [call for call in calls if call[0] != "is-active"]
 pg.ensure_stopped_for_mutation = lambda: (_ for _ in ()).throw(AssertionError("não deveria exigir parada"))
 
 db.init_db()
@@ -164,7 +176,7 @@ print("Sem root: provisionamento recusado, nada alterado: OK")
 
 result_a = pg.provision(gen_a["id"])
 assert result_a["restart"] == {"scope": "server+comm", "restarted": ["scadaserver6.service", "scadacomm6.service"]}, result_a["restart"]
-assert calls == [("try-restart", "scadaserver6.service"), ("try-restart", "scadacomm6.service")], calls
+assert actions() == [("try-restart", "scadaserver6.service"), ("try-restart", "scadacomm6.service")], calls
 assert not any(action == "stop" for action, _ in calls)
 assert "ScadaCommConfig.xml" in replaced, replaced  # XML do Comm gravado de forma atômica
 assert marker_seen and all(m["generatorId"] == gen_a["id"] and m["scope"] == "server+comm" for m in marker_seen)
@@ -192,7 +204,7 @@ tree.write(CFG, encoding="utf-8", xml_declaration=True)
 calls.clear()
 result = pg.provision(gen_a["id"])
 assert result["restart"] == {"scope": "comm", "restarted": ["scadacomm6.service"]}, result["restart"]
-assert calls == [("try-restart", "scadacomm6.service")], calls
+assert actions() == [("try-restart", "scadacomm6.service")], calls
 assert any(c.startswith("xml.device.delay") for c in result["changes"]), result["changes"]
 print("Só o XML do Comm mudou: só o Comm reinicia, Server intacto: OK")
 
@@ -208,14 +220,56 @@ FAIL["restart"] = 1
 try:
     pg.provision(gen_a["id"])
 except RuntimeError as exc:
-    assert "restaurados do backup" in str(exc), exc
+    assert "Falha ao reiniciar" in str(exc), exc
 else:
     raise AssertionError("falha de reinício não propagou")
 assert snapshot_files() == before, "arquivos não voltaram do backup"
 assert pg.RUNTIME_BINDINGS.read_bytes() == bindings_before
-assert calls == [("try-restart", "scadacomm6.service"), ("try-restart", "scadacomm6.service")], calls
+# FAB-0115 (Q01 rev 90): rollback pelo journal; a configuração anterior é recarregada com restart
+# (não try-restart) e confirmada com is-active; o journal só sai depois disso.
+assert actions() == [("try-restart", "scadacomm6.service"), ("restart", "scadacomm6.service")], calls
+assert calls[-1] == ("is-active", "scadacomm6.service") and not (pg.STATE / "rollback-journal.json").exists(), calls
 assert not rapid_apply.MUTATION_FILE.exists()
 print("Falha no reinício: arquivos restaurados do backup e configuração anterior recarregada: OK")
+
+# 4b/4c) FAB-0115 (Q01 rev 90): a recarga do rollback que FALHA, ou que deixa o serviço não ativo,
+# nunca é engolida: RollbackIncomplete, journal mantido; a próxima operação retoma e confirma.
+import rollback_journal  # noqa: E402
+
+JOURNAL = pg.STATE / "rollback-journal.json"
+real_save = pg._save_bindings
+for label, setup in (("restart falha", lambda: FAIL.update(reload=1)),
+                     ("serviço não ativo depois", lambda: FAIL.update(inactive_after_reload=True))):
+    tree = ET.parse(CFG)
+    device = next(d for d in tree.getroot().iter("Device") if d.get("number") == str(result_a["binding"]["rapid_device_num"]))
+    device.set("delay", "5555")
+    tree.write(CFG, encoding="utf-8", xml_declaration=True)
+    before = snapshot_files()
+    calls.clear()
+    RELOADED.clear()
+    setup()
+
+    def save_fails(items):  # depois do reinício com a config nova: falha num passo posterior
+        raise OSError("disco cheio ao gravar bindings (sintético)")
+
+    pg._save_bindings = save_fails
+    try:
+        pg.provision(gen_a["id"])
+        raise AssertionError(f"{label}: provisão não falhou")
+    except rollback_journal.RollbackIncomplete as exc:
+        assert "journal mantido" in str(exc) and "disco cheio" in str(exc), exc
+    finally:
+        pg._save_bindings = real_save
+    assert JOURNAL.exists(), label
+    assert snapshot_files() == before, f"{label}: arquivos não voltaram do backup"
+    assert actions()[:2] == [("try-restart", "scadacomm6.service"), ("restart", "scadacomm6.service")], (label, calls)
+    FAIL.update(reload=0, inactive_after_reload=False)
+    calls.clear()
+    pg.resume_interrupted_rollback()  # a próxima operação: restaura (idempotente), recarrega e CONFIRMA
+    assert not JOURNAL.exists() and snapshot_files() == before, label
+    assert actions() == [("restart", "scadacomm6.service")] and calls[-1] == ("is-active", "scadacomm6.service"), calls
+    print(f"4{'b' if label.startswith('restart') else 'c'}) rollback com recarga que {label}: RollbackIncomplete, "
+          "journal mantido; a retomada recarrega, confirma ativo e só então apaga o journal: OK")
 
 # ---------------------------------------------------------------- 5. overlay com a janela
 os.environ["RC_ENVIRONMENT"] = "production"

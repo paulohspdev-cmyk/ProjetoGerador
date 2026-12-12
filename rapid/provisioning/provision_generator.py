@@ -55,12 +55,18 @@ from rapid_apply import (  # noqa: E402
     apply_with_minimal_restart,
     copy_if_changed,
     mutation_window,
-    restart_services,
-    restore_file,
+    reload_previous,
     write_xml_if_changed,
 )
 from rapid_dat import append_row, read_table, update_row  # noqa: E402
-from service_guard import ensure_stopped_for_mutation  # noqa: E402
+from service_guard import (  # noqa: E402
+    TerminatedBySignal,
+    _active_state,
+    ensure_stopped_for_mutation,
+    install_signal_handlers,
+    restore_after_mutation,
+)
+import rollback_journal  # noqa: E402
 
 
 LINE_OPTION_DEFAULTS = {
@@ -259,25 +265,6 @@ def _backup(paths):
             else:
                 shutil.copy2(p, dst)
     return target
-
-
-def _restore_backup(
-    backup: Path,
-    targets: list[tuple[str, Path]],
-    runtime_existed: bool,
-    template_existed: bool,
-    template_dst: Path,
-):
-    for name, target in targets:
-        source = backup / name
-        if source.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # FAB-0097 R1: restauração atômica (o Rapid segue rodando durante a mutação).
-            restore_file(source, target)
-    if not runtime_existed:
-        RUNTIME_BINDINGS.unlink(missing_ok=True)
-    if not template_existed:
-        template_dst.unlink(missing_ok=True)
 
 
 def _channel_options(parent, options: dict):
@@ -659,22 +646,91 @@ def _channel_row(generator: dict, pack: dict, device_num: int, spec: dict, cnl: 
     }
 
 
-def _reload_after_rollback(applied: dict | None, generator_id: str) -> None:
-    """Se a configuração nova já tinha sido carregada (reinício feito) e um passo posterior
-    falhou, os arquivos voltaram do backup: recarrega o mesmo escopo com a anterior."""
-    if not applied or applied.get("scope") in {None, SCOPE_NONE}:
-        return
+def _reload_after_rollback(entry: dict, generator_id: str, *, no_block: bool = False) -> None:
+    """Q01 rev 90: se o reinício com a configuração nova já tinha começado (journal["reload"]),
+    recarrega a anterior e CONFIRMA. Nunca engole falha: reinício que falha, serviço não ativo
+    depois ou reinício só enfileirado (sinal) levantam, e o journal fica."""
+    info = entry.get("reload")
+    if not info or info.get("scope") in {None, SCOPE_NONE}:
+        return  # o Rapid nunca carregou a configuração nova: nada a recarregar
+    with mutation_window(generator_id, "rollback", info["scope"]):
+        confirmed = reload_previous(info["scope"], info.get("preActive") or {}, no_block=no_block)
+    if not confirmed:
+        raise RuntimeError("recarga da configuração anterior só enfileirada (sinal); não confirmada")
+
+
+def _confirm_services(state: dict) -> None:
+    down = [service for service, was_active in (state or {}).items() if was_active and _active_state(service) != "active"]
+    if down:
+        raise RuntimeError(f"serviços não ativos depois de religados: {', '.join(down)}")
+
+
+def _reload_journal(entry: dict, committed: bool) -> None:
+    """Retomada: religa o que a retirada parou, ou recarrega a configuração anterior, e confirma."""
+    if entry.get("serviceState"):
+        restore_after_mutation(entry["serviceState"])
+        _confirm_services(entry["serviceState"])
+    elif not committed:
+        _reload_after_rollback(entry, entry.get("generatorId") or "journal")
+
+
+def _rollback_in_process(generator: dict, exc: BaseException) -> None:
+    """Rollback de provisão/reconciliação: tudo pelo journal (estrito), verificado e com a recarga
+    confirmada; qualquer exceção ou divergência vira RollbackIncomplete com o journal mantido."""
+    rollback_error = None
     try:
-        with mutation_window(generator_id, "rollback", applied["scope"]):
-            restart_services(applied["scope"])
-    except Exception as exc:  # noqa: BLE001 - a falha original é a que importa
-        print(
-            json.dumps(
-                {"warning": "falha ao recarregar a configuração anterior após rollback", "error": str(exc)},
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
+        entry = rollback_journal.load(STATE)
+        rollback_journal.apply_rollback(entry)
+        restore_generator_rapid_device(_db_entry(generator))  # o update do banco pode já ter ocorrido
+        problems = rollback_journal.verify(entry, generator_rapid_device_matches)
+        if problems:
+            raise rollback_journal.RollbackIncomplete("; ".join(problems))
+        _reload_after_rollback(entry, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
+    except Exception as rb_exc:  # noqa: BLE001 - vira RollbackIncomplete logo abaixo, journal mantido
+        rollback_error = rb_exc
+    rollback_journal.finish_after_rollback(
+        STATE, check_db=generator_rapid_device_matches, error=rollback_error, original=exc
+    )
+
+
+def restore_generator_rapid_device(db_entry: dict) -> None:
+    """Devolve ao cadastro o rapid_device_num de antes da mutação (rollback em processo ou retomado).
+
+    SQL direto, como a retirada faz ao limpar: update_generator recusa mexer na identidade Rapid
+    de gerador provisionado, e aqui é exatamente voltar ao estado anterior."""
+    previous = db_entry.get("rapidDeviceNum")
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE generators SET rapid_device_num=?, updated_at=? WHERE id=?",
+            (int(previous) if previous else None, int(time.time()), db_entry["generatorId"]),
         )
+
+
+def generator_rapid_device_matches(db_entry: dict) -> bool:
+    current = (db.get_generator(db_entry["generatorId"]) or {}).get("rapid_device_num") or None
+    previous = db_entry.get("rapidDeviceNum")
+    return (int(current) if current else None) == (int(previous) if previous else None)
+
+
+def _db_entry(generator: dict) -> dict:
+    return {"generatorId": generator["id"], "rapidDeviceNum": generator.get("rapid_device_num") or None}
+
+
+def resume_interrupted_rollback() -> dict | None:
+    """FAB-0115: antes de qualquer mutação, termina o rollback que um SIGKILL cortou, que falhou ou cuja
+    recarga não foi confirmada. Falha aqui = a operação atual não segue (journal intacto)."""
+    return rollback_journal.resume_pending(
+        STATE, reload=_reload_journal,
+        restore_db=restore_generator_rapid_device, check_db=generator_rapid_device_matches,
+    )
+
+
+def _journal_begin(operation, generator, backup, restore_targets, runtime_existed, template_existed, template_dst):
+    rollback_journal.begin(
+        STATE, operation=operation, generator_id=generator["id"], backup=backup, restore=restore_targets,
+        delete=[p for p, existed in ((RUNTIME_BINDINGS, runtime_existed), (template_dst, template_existed)) if not existed],
+        db_restore=_db_entry(generator),
+    )
 
 
 def _reconcile_existing(
@@ -705,9 +761,10 @@ def _reconcile_existing(
         (template_dst.name, template_dst),
     ]
 
-    def restore():
-        _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
+    def restore():  # só o modo sem journal de apply_with_minimal_restart usaria; aqui é estrito pelo journal
+        rollback_journal.apply_rollback(rollback_journal.load(STATE))
 
+    _journal_begin("reconcile", generator, backup, restore_targets, runtime_existed, template_existed, template_dst)
     try:
         # FAB-0097 R1: sem --no-restart, os serviços NÃO param para a escrita (arquivos
         # atômicos); só o escopo que mudou reinicia, depois, dentro da janela anunciada.
@@ -814,6 +871,7 @@ def _reconcile_existing(
                 dat_files=[DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat"],
                 comm_files=[CFG, template_dst],
                 restore=restore,
+                on_restart=lambda scope, pre: rollback_journal.note_reload(STATE, scope, pre),
             )
 
         binding.update(
@@ -840,6 +898,7 @@ def _reconcile_existing(
         db.update_generator(
             generator["id"], {"rapid_device_num": device_num}, actor="rapid-provisioner"
         )
+        rollback_journal.commit(STATE)  # consolidado: um corte daqui em diante não volta arquivos
         db.add_audit(
             "rapid-provisioner",
             "reconcile",
@@ -848,10 +907,10 @@ def _reconcile_existing(
             f"line={line_num};device={device_num};changes={len(changes)};"
             f"restart={(applied or {}).get('scope', 'manual')};backup={backup}",
         )
-    except Exception:
-        restore()
-        _reload_after_rollback(applied, generator["id"])
+    except Exception as exc:
+        _rollback_in_process(generator, exc)  # Q01 rev 89/90: journal só sai com tudo confirmado
         raise
+    rollback_journal.finish(STATE)
 
     return {
         "ok": True,
@@ -868,6 +927,7 @@ def provision(generator_id: str, restart: bool = True):
     if os.geteuid() != 0:
         raise PermissionError("Provisionamento do Rapid SCADA exige root")
     db.init_db()
+    resume_interrupted_rollback()
     generator = db.get_generator(generator_id)
     if not generator:
         raise ValueError("Gerador não encontrado")
@@ -996,9 +1056,10 @@ def provision(generator_id: str, restart: bool = True):
         (template_dst.name, template_dst),
     ]
 
-    def restore():
-        _restore_backup(backup, restore_targets, runtime_existed, template_existed, template_dst)
+    def restore():  # só o modo sem journal de apply_with_minimal_restart usaria; aqui é estrito pelo journal
+        rollback_journal.apply_rollback(rollback_journal.load(STATE))
 
+    _journal_begin("provision", generator, backup, restore_targets, runtime_existed, template_existed, template_dst)
     try:
         # FAB-0097 R1: escrita atômica com o Rapid rodando; reinício mínimo depois.
         if not restart:
@@ -1072,6 +1133,7 @@ def provision(generator_id: str, restart: bool = True):
                 dat_files=[DAT / "commline.dat", DAT / "device.dat", DAT / "cnl.dat"],
                 comm_files=[CFG, template_dst],
                 restore=restore,
+                on_restart=lambda scope, pre: rollback_journal.note_reload(STATE, scope, pre),
             )
 
         binding = {
@@ -1097,6 +1159,7 @@ def provision(generator_id: str, restart: bool = True):
         db.update_generator(
             generator["id"], {"rapid_device_num": device_num}, actor="rapid-provisioner"
         )
+        rollback_journal.commit(STATE)  # consolidado: um corte daqui em diante não volta arquivos
         db.add_audit(
             "rapid-provisioner",
             "provision",
@@ -1105,10 +1168,10 @@ def provision(generator_id: str, restart: bool = True):
             f"line={line_num};device={device_num};transport={generator['transport']};"
             f"restart={(applied or {}).get('scope', 'manual')}",
         )
-    except Exception:
-        restore()
-        _reload_after_rollback(applied, generator["id"])
+    except Exception as exc:
+        _rollback_in_process(generator, exc)  # Q01 rev 89/90: journal só sai com tudo confirmado
         raise
+    rollback_journal.finish(STATE)
 
     return {
         "ok": True,
@@ -1126,6 +1189,7 @@ def main():
     parser.add_argument("generator_id")
     parser.add_argument("--no-restart", action="store_true")
     args = parser.parse_args()
+    install_signal_handlers("provisão")  # FAB-0115 (2): SIGTERM do prazo vira rollback
     print(
         json.dumps(
             provision(args.generator_id, restart=not args.no_restart),
