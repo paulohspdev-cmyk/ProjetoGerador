@@ -39,27 +39,59 @@ def device_file(num, status, at):
 device_file(209, "Normal", now - 9)  # G-191 lendo
 device_file(223, "Error", datetime(2026, 10, 29, 19, 43, 57).timestamp())  # G-127 parado desde 29/10
 device_file(230, "Normal", now - 3600)  # Normal mas sem sessão há 1 h
+(log / "device250.txt").write_text("Device [250]\nSession time : 99/99/9999\n", encoding="utf-8")
+(log / "device260.txt").write_text("Device [260]\nSession time : x\n", encoding="utf-8")
 bindings = [
     {"generator_id": "g191", "rapid_line_num": 116, "rapid_device_num": 209},
     {"generator_id": "g127", "rapid_line_num": 118, "rapid_device_num": 223},
     {"generator_id": "g300", "rapid_line_num": 120, "rapid_device_num": 230},
     {"generator_id": "g400", "rapid_line_num": 121, "rapid_device_num": 240},  # sem arquivo
+    {"generator_id": "g450", "rapid_line_num": 122, "rapid_device_num": 250},  # sem Status, data inválida
+    {"generator_id": "g460", "rapid_line_num": 123, "rapid_device_num": 260},  # sem Status
     {"generator_id": "g500", "rapid_device_num": 0},  # sem device: ignorado
 ]
 rows = diagnostics._rapid_device_states(bindings, now=now, log_dir=log)
 by_device = {row["device"]: row for row in rows}
-assert set(by_device) == {209, 223, 230, 240}
+assert set(by_device) == {209, 223, 230, 240, 250, 260}
 assert by_device[209]["status"] == "running"
+# Status explícito do Rapid diferente de Normal é evidência real de parada
 assert by_device[223]["status"] == "stopped" and by_device[223]["line"] == 118
 assert by_device[223]["rapidStatus"] == "Error" and "Error" in by_device[223]["detail"]
 assert by_device[223]["sessionAt"] == int(datetime(2026, 10, 29, 19, 43, 57).timestamp())
-assert by_device[230]["status"] == "stopped" and "recente" in by_device[230]["detail"]
-assert by_device[240]["status"] == "stopped" and "sem arquivo" in by_device[240]["detail"]
-assert [row["status"] for row in rows][-1] == "running", "parados primeiro"
-print("1) linha 118/device 223 em Error desde 29/10 = parada (com a data); Normal sem sessão recente "
-      "e device sem arquivo também; lendo = running; parados listados primeiro: OK")
+print("1) linha 118/device 223 em Error desde 29/10 = parada (com a data); lendo = running: OK")
+
+# R94-B2 (Q01 rev 94): ausente/stale/não interpretável = desconhecido, nunca "stopped"/"running"
+assert by_device[230]["status"] == "unknown" and "recente" in by_device[230]["detail"], by_device[230]
+assert by_device[240]["status"] == "unknown" and "sem arquivo" in by_device[240]["detail"], by_device[240]
+assert by_device[250]["status"] == "unknown" and "não comprovado" in by_device[250]["detail"], by_device[250]
+assert by_device[260]["status"] == "unknown", by_device[260]
+print("2) Normal sem sessão recente, device sem arquivo e arquivo sem Status = 'unknown' com motivo: OK")
+
+# ordem: parados, depois desconhecidos, depois lendo
+order = [row["status"] for row in rows]
+assert order == sorted(order, key={"stopped": 0, "unknown": 1, "running": 2}.__getitem__), order
+print("3) parados primeiro, depois desconhecidos, lendo por último: OK")
+
+# max_age sempre finito e dentro de [5, 3600] s (mesma regra do caminho da telemetria)
+device_file(270, "Normal", now - 7200)
+b270 = [{"generator_id": "g270", "rapid_line_num": 124, "rapid_device_num": 270}]
+for raw in ("inf", "1e400", "nan", "abc", "-5", "999999"):
+    os.environ["RC_RAPID_DEVICE_STALE_SECONDS"] = raw
+    got = diagnostics._rapid_device_states(b270, now=now, log_dir=log)[0]["status"]
+    assert got == "unknown", (raw, got)
+os.environ["RC_RAPID_DEVICE_STALE_SECONDS"] = "-5"  # vira o mínimo (5 s): sessão de 9 s não é recente
+assert diagnostics._rapid_device_states(bindings[:1], now=now, log_dir=log)[0]["status"] == "unknown"
+os.environ.pop("RC_RAPID_DEVICE_STALE_SECONDS")
+print("4) RC_RAPID_DEVICE_STALE_SECONDS inf/nan/inválido/negativo/enorme nunca dá 'running' com sessão de 2 h: OK")
+
+import inspect  # noqa: E402
+
+src = inspect.getsource(diagnostics._rapid_device_states)
+assert "except Exception" not in src and "BLE001" not in src, "except genérico mascara erro real"
+print("5) sem except genérico em _rapid_device_states: OK")
 
 diag = diagnostics.system_diagnostics()
 assert "devices" in diag["rapid"] and "stoppedDevices" in diag["rapid"]
-print("2) /api/system/diagnostics expõe rapid.devices e rapid.stoppedDevices: OK")
-print("FAB-0126 linhas/devices Rapid parados: OK")
+assert "unknownDevices" in diag["rapid"]
+print("6) /api/system/diagnostics expõe rapid.devices, stoppedDevices e unknownDevices: OK")
+print("FAB-0126/R94-B2 linhas/devices Rapid: OK")
