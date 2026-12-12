@@ -103,6 +103,43 @@ export function isGeneratorConnected(g: { status: string; communicating?: boolea
   return s === "online" || s === "alerta";
 }`;
 assert.deepEqual(generatorStateContractViolations(fixedDisplay), []);
+// Q01 rev 96: mutação que ignora degraded/nao_configurado (nos dois vocabulários) é rejeitada
+const mutant = fixedDisplay
+  .replaceAll(' || g.communication === "degraded"', "")
+  .replaceAll(' || g.communication === "nao_configurado"', "");
+assert.notEqual(mutant, fixedDisplay, "mutação não aplicada");
+const mutantBad = generatorStateContractViolations(mutant);
+for (const reason of [
+  "online com communication=degraded",
+  "online com communication=nao_configurado",
+  "generatorDisplayStatus: online com communication=degraded",
+  "generatorDisplayStatus: online com communication=nao_configurado",
+  "isGeneratorConnected: online com communication=degraded",
+]) {
+  assert.ok(
+    mutantBad.some((v) => v.startsWith(reason)),
+    `${reason}\n${mutantBad.join("\n")}`,
+  );
+}
+// conflito communicating=false × communication=online: mutação que confia só em communication
+const trusting = fixedDisplay
+  .replace(
+    'g.telemetryStale || g.status === "offline" || g.communicating === false ||',
+    'g.telemetryStale || g.status === "offline" ||',
+  )
+  .replace(
+    'if (g.communicating !== true) return "nd";',
+    'if (g.communicating !== true && g.communication !== "online") return "nd";',
+  );
+assert.notEqual(trusting, fixedDisplay, "mutação 2 não aplicada");
+const trustingBad = generatorStateContractViolations(trusting);
+assert.ok(
+  trustingBad.some((v) => v.startsWith("conflito communicating=false × communication=online")),
+  trustingBad.join("\n"),
+);
+console.log(
+  `2c) mutações rejeitadas: ignorar degraded/nao_configurado (${mutantBad.length} violações); confiar em communication=online com communicating=false (${trustingBad.length}): OK`,
+);
 console.log(
   `2b) generatorDisplayStatus/isGeneratorConnected legados rejeitados (${legacyBad.length} violações); corrigidos aceitos: OK`,
 );
