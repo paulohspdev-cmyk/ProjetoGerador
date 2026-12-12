@@ -55,3 +55,21 @@ console.log("FAB-0126 scada: OK");
     "5) mensagens técnicas (COMM_LOSS, sessão Rapid, causa nativa...) viram texto do operador nas telas scada: OK",
   );
 }
+
+// R95-01 (Q01 rev 95): mapa e central de operação repassam os sinais de comunicação à pílula
+for (const path of [
+  "frontend/src/features/scada/MapScreen.tsx",
+  "frontend/src/features/scada/OperationCenterScreen.tsx",
+]) {
+  const source = readFileSync(path, "utf8");
+  const pills = source.match(/<StatusPill[\s\S]*?\/>/g) ?? [];
+  assert.ok(pills.length >= 1, path);
+  for (const pillUse of pills) {
+    assert.match(pillUse, /communicating=\{generator\.communicating\}/, path);
+    assert.match(pillUse, /communication=\{generator\.communication\}/, path);
+    assert.match(pillUse, /enabled=\{generator\.enabled\}/, path);
+  }
+}
+console.log(
+  "R95) mapa e central de operação: pílula recebe communicating, communication e enabled: OK",
+);
