@@ -279,10 +279,15 @@ if (!statusPill.includes("telemetryStale") || !statusPill.includes('"SEM COMUNIC
 
 const kpiStrip = read("frontend/src/features/generators/KpiStrip.tsx");
 const compactCard = read("frontend/src/features/generators/CompactCard.tsx");
-if (
-  !kpiStrip.includes("generatorDisplayStatus") ||
-  !kpiStrip.includes('displayStatus === "stale"')
-) {
+// FAB-0126: as contagens podem vir da fonte única generatorStateCounts (data/generators.ts),
+// desde que generatorState dê precedência à telemetria expirada (sem comunicação).
+const generatorSemantics = read("frontend/src/data/generators.ts");
+const kpiUsesLegacyStale =
+  kpiStrip.includes("generatorDisplayStatus") && kpiStrip.includes('displayStatus === "stale"');
+const kpiUsesStateSource =
+  kpiStrip.includes("generatorStateCounts") &&
+  /export function generatorState\([\s\S]*?telemetryStale[\s\S]*?"sem_comunicacao"/.test(generatorSemantics);
+if (!kpiUsesLegacyStale && !kpiUsesStateSource) {
   failures.push("KPIs voltaram a contar telemetria stale como online/alerta");
 }
 if (

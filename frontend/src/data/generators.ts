@@ -195,3 +195,115 @@ export type EventItem = {
 };
 
 export const recentEvents: EventItem[] = [];
+
+// ---------------------------------------------------------------------------------------------
+// FAB-0126: vocabulário ÚNICO de estado do gerador e texto para o usuário.
+// Toda tela (cards, lista, detalhe, KPIs, mapa, centro de operação) usa estas funções, para que
+// a mesma situação tenha o mesmo nome e as contagens batam entre telas.
+
+export type GeneratorState = "online" | "comunicando_alarme" | "sem_comunicacao" | "retirado";
+
+export const generatorStateLabel: Record<GeneratorState, string> = {
+  online: "Online",
+  comunicando_alarme: "Comunicando com alarme",
+  sem_comunicacao: "Sem comunicação",
+  retirado: "Retirado",
+};
+
+type StateInput = {
+  status: GenStatus;
+  enabled?: boolean | undefined;
+  telemetryStale?: boolean | undefined;
+  communicating?: boolean | undefined;
+};
+
+export function generatorState(generator: StateInput): GeneratorState {
+  if (generator.enabled === false || generator.status === "nao_configurado") return "retirado";
+  if (generator.telemetryStale || generator.status === "offline") return "sem_comunicacao";
+  if (generator.status === "online") return "online";
+  // "alerta": com o backend FAB-0123, communicating diz se a controladora ainda responde.
+  // Backend antigo (campo ausente) mantém a leitura anterior: alerta = controlador em alarme.
+  return generator.communicating === false ? "sem_comunicacao" : "comunicando_alarme";
+}
+
+export type GeneratorStateCounts = Record<GeneratorState, number> & { total: number };
+
+export function generatorStateCounts(list: StateInput[]): GeneratorStateCounts {
+  const counts: GeneratorStateCounts = {
+    total: list.length,
+    online: 0,
+    comunicando_alarme: 0,
+    sem_comunicacao: 0,
+    retirado: 0,
+  };
+  for (const generator of list) counts[generatorState(generator)] += 1;
+  return counts;
+}
+
+const USER_MESSAGES: Array<[RegExp, (match: RegExpMatchArray) => string]> = [
+  [
+    /COMM_LOSS|Sessão do device Rapid não está Normal|Transporte desconectado/i,
+    () => "Sem comunicação com o gerador (modem offline ou sem sinal)",
+  ],
+  [
+    /Amostra do motor de telemetria expirada \((\d+)s\)/i,
+    (m) =>
+      `Última leitura há ${Math.max(1, Math.round(Number(m[1]) / 60))} min — dados podem estar desatualizados`,
+  ],
+  [/Telemetria expirada/i, () => "Última leitura não é atual — dados podem estar desatualizados"],
+  [
+    /causa nativa ainda não homologada|Controlador reporta estado de alerta/i,
+    () => "Controlador em alarme — verificar no local",
+  ],
+  [/Aguardando primeira amostra/i, () => "Aguardando a primeira leitura do gerador"],
+  [/Aguardando verificação do coletor/i, () => "Verificando a comunicação com o gerador"],
+  [
+    /sem dados definidos para esta controladora/i,
+    () => "Gerador conectado, mas sem dados de leitura",
+  ],
+  [/^derived\.communication$/i, () => "Comunicação"],
+  [/^derived\.|^controller(\.|$)|^native(\.|$)/i, () => "Controlador"],
+];
+
+/** Converte mensagem técnica (código interno, nome de serviço) em texto para o operador.
+ *  O texto técnico original deve ficar só na dica (title) ou na exportação. */
+export function userMessage(technical: string | null | undefined): string {
+  const text = String(technical ?? "").trim();
+  if (!text) return "";
+  for (const [pattern, render] of USER_MESSAGES) {
+    const match = text.match(pattern);
+    if (match) return render(match);
+  }
+  return text;
+}
+
+/** Motivo curto do estado, para mostrar junto do rótulo. */
+export function generatorStateReason(
+  generator: StateInput & {
+    lastError?: string | undefined;
+    dataAgeSeconds?: number | null | undefined;
+    alarmState?: GeneratorAlarmState | null | undefined;
+  },
+): string {
+  const state = generatorState(generator);
+  if (state === "sem_comunicacao") {
+    const age = generator.dataAgeSeconds;
+    const since =
+      age != null && Number.isFinite(age) && age > 0
+        ? ` · última leitura há ${age < 3600 ? `${Math.max(1, Math.round(age / 60))} min` : `${Math.round(age / 3600)} h`}`
+        : "";
+    return `Modem offline ou gerador sem resposta${since}`;
+  }
+  if (state === "comunicando_alarme") {
+    const alarm = generator.alarmState;
+    if (alarm?.active) {
+      const items = alarm.named?.length ? alarm.named : alarm.flags;
+      const text = items.map((item) => item.text).join("; ");
+      if (text) return text;
+    }
+    return userMessage(generator.lastError) || "Controlador em alarme — verificar no local";
+  }
+  if (state === "retirado")
+    return generator.enabled === false ? "Desativado no cadastro" : "Sem vínculo de telemetria";
+  return "";
+}
