@@ -9,6 +9,9 @@ enquanto a bridge faz uma SONDA ATIVA DE LEITURA na antiga: reenvia a última le
 Rapid leu com sucesso (mesmo Unit/registrador), ignorando o backoff da Unit; resposta = viva ->
 fecha a nova; sem resposta em 2x o prazo (até 2 tentativas) ou erro de socket = morta -> fecha a
 antiga e promove a nova. Sem tráfego não é prova. Uma em espera por porta.
+Q01 rev 82: correlação/barreira RTU = viva (só erro REAL de socket = morta); sem leitura
+conhecida ou Unit RTU bloqueada NÃO recusa: espera a 1ª leitura do Rapid / a liberação dentro de
+RC_BRIDGE_TAKEOVER_WINDOW (120 s); só ao fim da janela sem prova a nova é fechada.
 
 Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0,2 s:
   A) antiga saudável e OCIOSA (Rapid parado): 1 leitura de sonda, resposta -> nova fechada;
@@ -16,8 +19,11 @@ Modem MBAP simulado em memória contra HardenedBridgePort, poller Rapid a cada 0
   C) erro de socket na sonda -> promove na hora;
   D) 1 em espera por porta: outro IP recusado; o mesmo IP substitui a espera;
   E) nenhum frame de escrita sai em nenhum cenário; PDU de escrita na sonda é recusada sem envio;
-  F) sem leitura conhecida -> inconclusiva, recusa (nada é tomado sem prova);
-  G) RTU: nada enviado (Unit bloqueada) tenta outra Unit; nada enviado em todas -> inconclusiva.
+  F) bridge recém-iniciada (sem leitura conhecida): a nova espera sem recusa; a 1ª leitura do
+     Rapid vira sonda -> saudável fecha a nova / morta promove; sem leitura até o fim da janela ->
+     só então a nova é fechada;
+  G) RTU: correlação/barreira = viva; SocketSessionLost/RST = morta; ConnectionError genérico com
+     socket aberto não é prova; Unit bloqueada espera a liberação dentro da janela.
 """
 
 import asyncio
@@ -155,6 +161,7 @@ def tracked(modem):
 
 async def main():
     T = rt.bridge.TIMEOUT
+    assert getattr(rt, "TAKEOVER_WINDOW_SECONDS", None) == 120.0  # janela padrão (Q01 rev 82)
     # A) antiga saudável e ociosa: Rapid parado há 1 s, nenhum tráfego.
     h = Harness(15994)
     tracked(h.old)
@@ -235,20 +242,52 @@ async def main():
     await h.finish()
     print("D) 1 em espera por porta: outro IP recusado; o mesmo IP substitui a espera e é promovido: OK")
 
-    # F) sem leitura conhecida: inconclusiva, recusa (antes de E para contar seus frames também).
-    port = rt.HardenedBridgePort(15998)
-    old = tracked(Modem(0x1111, OLD_IP))
-    task = asyncio.create_task(port.accept_remote(old.reader, old))
-    await asyncio.sleep(0.05)
-    new = tracked(Modem(0x2222, NEW_IP))
-    task2 = asyncio.create_task(port.accept_remote(new.reader, new))
-    await asyncio.sleep(0.3)
-    assert new.closed and not old.closed and old.frames == []
-    assert port.metrics_snapshot()[0]["sessions"]["staleTakeover"] == takeover(probed=1, inconclusive=1)
-    for t in (task, task2):
-        t.cancel()
-    await asyncio.gather(task, task2, return_exceptions=True)
-    print("F) sem leitura conhecida: inconclusiva, nada enviado, recusa mantida: OK")
+    # F) bridge recém-iniciada: sem leitura conhecida, a nova espera a 1ª leitura do Rapid.
+    for label, alive, port_number in (("saudável", True, 15998), ("morta", False, 16001)):
+        h = Harness(port_number)
+        tracked(h.old)
+        h.tasks.append(asyncio.create_task(h.port.accept_remote(h.old.reader, h.old)))
+        await asyncio.sleep(0.05)
+        h.port.last_rx_at = int(time.time())  # RX recente de antes do restart: sessão protegida
+        h.old.alive = alive
+        new = tracked(Modem(0x2222, NEW_IP))
+        h.connect(new)
+        await asyncio.sleep(1.0)
+        assert not new.closed and h.port.remote_writer is h.old and h.old.frames == [], "recusou/agiu sem prova"
+        assert h.stats()["rejected"]["activeProtected"] == 0
+        h.poll_task = asyncio.create_task(h._poller())  # o Rapid começa a consultar
+        if alive:
+            assert await h.wait(lambda: new.closed, 3) is not None and h.port.remote_writer is h.old
+            assert h.stats()["staleTakeover"] == takeover(probed=1, keptAlive=1), h.stats()
+        else:
+            assert await h.wait(lambda: h.port.remote_writer is new, 4 * T + 3) is not None and h.old.closed
+            assert h.stats()["staleTakeover"] == takeover(probed=1, replacedDead=1), h.stats()
+        assert all(f[7] == 3 for f in h.old.frames)
+        await h.finish()
+    saved = rt.TAKEOVER_WINDOW_SECONDS
+    rt.TAKEOVER_WINDOW_SECONDS = 1.5
+    try:
+        port = rt.HardenedBridgePort(16002)
+        old = tracked(Modem(0x1111, OLD_IP))
+        task = asyncio.create_task(port.accept_remote(old.reader, old))
+        await asyncio.sleep(0.05)
+        new = tracked(Modem(0x2222, NEW_IP))
+        started = time.monotonic()
+        task2 = asyncio.create_task(port.accept_remote(new.reader, new))
+        await asyncio.sleep(1.0)
+        assert not new.closed
+        while not new.closed and time.monotonic() - started < 4:
+            await asyncio.sleep(0.05)
+        took = time.monotonic() - started
+        assert new.closed and not old.closed and old.frames == [] and 1.5 <= took <= 2.2, took
+        assert port.metrics_snapshot()[0]["sessions"]["staleTakeover"] == takeover(probed=1, inconclusive=1)
+        for t in (task, task2):
+            t.cancel()
+        await asyncio.gather(task, task2, return_exceptions=True)
+    finally:
+        rt.TAKEOVER_WINDOW_SECONDS = saved
+    print("F) recém-iniciada: nova espera sem recusa; 1ª leitura do Rapid vira sonda (saudável fecha a nova, morta promove); "
+          f"sem leitura nenhuma, fechada só ao fim da janela ({took:.1f}s): OK")
 
     # E) nenhum frame de escrita saiu; PDU de escrita na sonda é recusada sem envio.
     frames = [f for m in ALL_MODEMS for f in m.frames]
@@ -270,42 +309,63 @@ async def main():
     await h.finish()
     print(f"E) {len(frames)} frames enviados aos modems, todos de leitura (FC03/04); PDU de escrita na sonda recusada sem envio: OK")
 
-    # G) RTU: Unit bloqueada (nada enviado) não conta como falha.
+    # G) RTU: classificação de erros e Unit bloqueada.
     rtu = rt.HardenedRtuBridgePort(16000)
     rtu.remote_writer = Modem(0, OLD_IP)
     rtu.rtu_timeout = 0.3
     now = time.monotonic()
     rtu._probe_reads = {1: (READ_2, now), 2: (READ_2, now - 5)}
-    calls = []
 
-    async def blocked_then_dead(unit, pdu):
-        calls.append(unit)
-        if unit == 1:
+    def raising(exc, *, tx=8, rx=0):
+        async def fake(unit, pdu):
+            rtu.bytes_tx += tx
+            rtu.bytes_rx += rx
+            raise exc
+        return fake
+
+    cases = [
+        (rt.RtuCorrelationLost("enlace não silenciou"), "alive"),
+        (rt.RtuSessionBarrier("Unit voltou a responder"), "alive"),
+        (rt.bridge.SocketSessionLost("ETIMEDOUT"), "dead"),
+        (ConnectionResetError("RST"), "dead"),
+        (asyncio.IncompleteReadError(b"", 5), "dead"),
+    ]
+    for exc, expected in cases:
+        rtu.request_locked = raising(exc)
+        verdict, detail = await rtu._probe_protected_session(Modem(0, NEW_IP))
+        assert verdict == expected, (type(exc).__name__, verdict, detail)
+    saved = rt.TAKEOVER_WINDOW_SECONDS
+    rt.TAKEOVER_WINDOW_SECONDS = 1.0
+    try:
+        rtu.request_locked = raising(ConnectionError("genérico"))  # socket aberto, nada de volta
+        verdict, detail = await rtu._probe_protected_session(Modem(0, NEW_IP))
+        assert verdict == "inconclusive", (verdict, detail)
+
+        async def always_blocked(unit, pdu):
             raise rt.RtuUnitBlocked("bloqueada")  # nada enviado
+
+        rtu.request_locked = always_blocked
+        verdict, detail = await rtu._probe_protected_session(Modem(0, NEW_IP))
+        assert verdict == "inconclusive", (verdict, detail)
+    finally:
+        rt.TAKEOVER_WINDOW_SECONDS = saved
+    calls = []
+    released_at = time.monotonic() + 0.8
+
+    async def blocked_until_release(unit, pdu):
+        calls.append(unit)
+        if time.monotonic() < released_at:
+            raise rt.RtuUnitBlocked("bloqueada")
         rtu.bytes_tx += 8
-        await asyncio.sleep(10)
+        rtu.bytes_rx += 9
+        return bytes([3, 4, 0, 0, 0, 0])
 
-    rtu.request_locked = blocked_then_dead
+    rtu.request_locked = blocked_until_release
+    started = time.monotonic()
     verdict, detail = await rtu._probe_protected_session(Modem(0, NEW_IP))
-    assert verdict == "dead" and calls == [1, 1, 2], (verdict, detail, calls)
-
-    async def always_blocked(unit, pdu):
-        raise rt.RtuUnitBlocked("bloqueada")
-
-    rtu.request_locked = always_blocked
-    verdict, detail = await rtu._probe_protected_session(Modem(0, NEW_IP))
-    assert verdict == "inconclusive", (verdict, detail)
-
-    async def late_garbage(unit, pdu):
-        rtu.bytes_tx += 8
-        rtu.bytes_rx += 3
-        raise rt.RtuCrcError("CRC")
-
-    rtu.request_locked = late_garbage
-    verdict, _ = await rtu._probe_protected_session(Modem(0, NEW_IP))
-    assert verdict == "alive", verdict
-    print("G) RTU: Unit bloqueada tenta a próxima; sem envio -> inconclusiva; bytes de volta -> viva: OK")
-
+    assert verdict == "alive" and time.monotonic() - started >= 0.8 and len(calls) > 2, (verdict, detail, calls)
+    print("G) RTU: correlação/barreira = viva; SocketSessionLost/RST/EOF = morta; ConnectionError genérico "
+          "e Unit bloqueada não são prova (esperam a janela); Unit liberada é sondada: OK")
 
 asyncio.run(main())
 print("RC Geradores sessão meio-morta não bloqueia reconexão do modem (FAB-0114): OK")
