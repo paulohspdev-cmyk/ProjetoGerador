@@ -11,7 +11,9 @@ Padrão: SOMENTE LEITURA (dry-run). Mostra cada checagem e o que faria.
 ``--confirm --expect-line N --expect-device M`` (root): remove o Device M (XML e device.dat),
 desativa os canais dele no cnl.dat (histórico preservado, como a retirada) e remove a Line N
 só se ela ficar sem Devices. Escrita atômica com o Rapid rodando, reinício mínimo do escopo que
-mudou, backup antes e rollback em qualquer falha ou sinal; auditoria.
+mudou, backup antes e rollback em qualquer falha ou sinal; auditoria. Toda a remoção roda sob
+o MESMO lock de arquivo da provisão e da retirada (rapid_lock); as checagens são REFEITAS dentro
+dele, então uma provisão concorrente que torne a Line válida faz a remoção recusar.
 
 Recusa (nada é alterado) se qualquer checagem falhar:
 1. arquivos do Rapid presentes e bindings ativos legíveis;
@@ -43,6 +45,7 @@ import deprovision_generator as dg  # noqa: E402
 from provision_generator import _backup  # noqa: E402
 from rapid_apply import apply_with_minimal_restart, restore_file, write_xml_if_changed  # noqa: E402
 from rapid_dat import delete_row, read_table, update_row  # noqa: E402
+from rapid_lock import rapid_mutation_lock  # noqa: E402
 
 ACTOR = "rapid-provisioner"
 ACTION = "remove_orphan_rapid_line"
@@ -146,14 +149,25 @@ def inspect(line_num: int, device_num: int) -> dict:
     return report
 
 
+def _refuse_unless_eligible(report: dict, when: str) -> None:
+    if not report["eligible"]:
+        raise ValueError(f"Remoção recusada ({when}): " + "; ".join(
+            f"{c['check']}: {c['detail']}" for c in report["checks"] if not c["ok"]))
+
+
 def remove(line_num: int, device_num: int) -> dict:
-    """Remove o Device (e a Line, se vazia) se, e somente se, inspect() aprovar tudo."""
+    """Remove o Device (e a Line, se vazia) se, e somente se, inspect() aprovar tudo DENTRO do lock."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         raise PermissionError("--confirm exige root (mesmo contexto do provisionador)")
-    report = inspect(line_num, device_num)
-    if not report["eligible"]:
-        raise ValueError("Remoção recusada: " + "; ".join(
-            f"{c['check']}: {c['detail']}" for c in report["checks"] if not c["ok"]))
+    _refuse_unless_eligible(inspect(line_num, device_num), "antes do lock")  # recusa cedo, sem esperar
+    with rapid_mutation_lock("remoção de órfão"):
+        # Q01 rev 86: revalida binding/Line/Device com o lock; só então apaga.
+        report = inspect(line_num, device_num)
+        _refuse_unless_eligible(report, "revalidação sob o lock")
+        return {**_remove_locked(line_num, device_num, report), "revalidatedUnderLock": True}
+
+
+def _remove_locked(line_num: int, device_num: int, report: dict) -> dict:
     files = [dg.DAT / "commline.dat", dg.DAT / "device.dat", dg.DAT / "cnl.dat", dg.CFG]
     backup = _backup(files)
 

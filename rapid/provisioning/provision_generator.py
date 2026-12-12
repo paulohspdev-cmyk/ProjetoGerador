@@ -1137,7 +1137,10 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        from rapid_lock import rapid_mutation_lock  # FAB-0115 (5): mesmo lock da remoção de órfão
+
+        with rapid_mutation_lock("provisão"):
+            main()
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(2)

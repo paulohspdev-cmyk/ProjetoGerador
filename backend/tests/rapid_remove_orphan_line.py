@@ -10,8 +10,14 @@ Device 230 órfão). Prova:
 3. --confirm 120/226: some do XML, do device.dat e do commline.dat; canais do 226 desativados
    (preservados); Line 121, Line 108, bindings e cadastros intocados; auditoria; reinício mínimo;
 4. Device órfão numa Line usada por binding ativo: recusado (a Line de outro gerador não é tocada);
-5. falha no reinício e sinal (TerminatedBySignal) no reinício: arquivos restaurados byte a byte.
+5. falha no reinício e sinal (TerminatedBySignal) no reinício: arquivos restaurados byte a byte;
+6. Q01 rev 86 (lock): com o lock de mutação do Rapid ocupado, --confirm falha sem alterar nada;
+7. Q01 rev 86 (revalidação): uma provisão concorrente que torna a Line 120 válida ENTRE a checagem
+   prévia e o lock faz a remoção recusar (revalidação sob o lock); nada é apagado;
+8. a provisão e a retirada, como o provision_service as roda (__main__), tomam o MESMO lock: com ele
+   ocupado, saem com erro antes de tocar em qualquer arquivo.
 """
+import runpy
 import io
 import json
 import os
@@ -213,6 +219,58 @@ for key, needle in (("restart", "Falha ao reiniciar"), ("signal", "sinal")):
     fail[key] = 0
 calls.clear()
 print("5) falha e sinal no reinício: rc 2, BaseDAT/XML/bindings restaurados byte a byte: OK")
+
+# 6) lock ocupado por outra mutação: --confirm falha sem alterar nada.
+import rapid_lock  # noqa: E402
+
+os.environ["RC_RAPID_PROVISION_LOCK_WAIT"] = "0.3"
+snapshot = files_state()
+with rapid_lock.rapid_mutation_lock("provisão simulada"):
+    code, _, err = run("--line", "120", "--device", "226", "--confirm", "--expect-line", "120", "--expect-device", "226")
+assert code == 2 and "outra mutação do Rapid em andamento" in err, err
+assert files_state() == snapshot and calls == []
+assert rapid_lock.lock_path().parent == Path(os.environ["RC_RAPID_MUTATION_FILE"]).parent
+print("6) lock de mutação ocupado: --confirm falha em 0,3 s sem alterar nada: OK")
+
+# 7) provisão concorrente entre a checagem prévia e o lock: a revalidação sob o lock recusa.
+real_lock = rol.rapid_mutation_lock
+CONCURRENT = ACTIVE + [{"generator_id": "g-new", "tag": "G-114", "rapid_line_num": 120, "rapid_device_num": 226,
+                        "channels": {"c0": {"cnl": 5400, "scale": 1}}}]
+
+
+def lock_after_concurrent_provision(label):
+    dg.RUNTIME_BINDINGS.write_text(json.dumps(CONCURRENT), encoding="utf-8")  # a Line 120 passou a ser válida
+    return real_lock(label)
+
+
+rol.rapid_mutation_lock = lock_after_concurrent_provision
+snapshot = files_state()
+code, _, err = run("--line", "120", "--device", "226", "--confirm", "--expect-line", "120", "--expect-device", "226")
+rol.rapid_mutation_lock = real_lock
+assert code == 2 and "revalidação sob o lock" in err and "sem_binding_ativo" in err, err
+after = files_state()
+assert after["rapid-bindings.json"] == json.dumps(CONCURRENT).encode()
+assert {k: v for k, v in after.items() if k != "rapid-bindings.json"} == \
+    {k: v for k, v in snapshot.items() if k != "rapid-bindings.json"} and calls == []
+dg.RUNTIME_BINDINGS.write_text(json.dumps(ACTIVE), encoding="utf-8")
+print("7) provisão concorrente torna a Line 120 válida antes do lock: revalidação sob o lock recusa, nada apagado: OK")
+
+# 8) provisão e retirada (__main__, como o provision_service roda) tomam o MESMO lock.
+for script, label in (("provision_generator.py", "provisão"), ("deprovision_generator.py", "retirada")):
+    snapshot = files_state()
+    saved_argv, err = sys.argv, io.StringIO()
+    sys.argv = [script, g114["id"]]
+    try:
+        with rapid_lock.rapid_mutation_lock("remoção simulada"), redirect_stderr(err):
+            runpy.run_path(str(REPO / "rapid" / "provisioning" / script), run_name="__main__")
+        raise AssertionError(f"{script} rodou com o lock ocupado")
+    except SystemExit as exc:
+        assert exc.code == 2 and f"{label}: outra mutação do Rapid em andamento" in err.getvalue(), err.getvalue()
+    finally:
+        sys.argv = saved_argv
+    assert files_state() == snapshot and calls == [], script
+print("8) provisão e retirada (__main__) param no MESMO lock ocupado, sem tocar arquivos: OK")
+os.environ["RC_RAPID_PROVISION_LOCK_WAIT"] = "5"
 
 # 3) --confirm 120/226.
 audits_before = db_state()[1]
