@@ -83,7 +83,3 @@ export const ROLE_PERMS: Record<UserRole, Record<Permission, boolean>> = {
 export function canRole(role: UserRole, perm: Permission) {
   return ROLE_PERMS[role]?.[perm] ?? false;
 }
-
-export function normalizeEmail(email: string) {
-  return email.trim().toLowerCase();
-}
