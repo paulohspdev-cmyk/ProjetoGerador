@@ -653,6 +653,10 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
           ? {
               ...gen,
               status: "online",
+              // R95 (RCG-08): comando só com prova positiva de comunicação; o backend real
+              // devolve communicating=false para o cadastro sem Rapid.
+              communicating: true,
+              communication: "online",
               telemetryStale: false,
               powerTopology: "genset_only",
               metrics: { rpm: simulatedRpm, power_kw: 0, current_l1: 0, voltage_l1: 0 },

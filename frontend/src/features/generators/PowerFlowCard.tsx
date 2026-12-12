@@ -108,7 +108,7 @@ function alarmsForGenerator(gen: Generator, all: IndustrialAlarm[]): GeneratorAl
       key: `${gen.id}-alert`,
       severity: "alarm",
       message: userMessage(gen.lastError) || "Controlador em alarme — verificar no local",
-      code: gen.alarms > 0 ? `ALM×${gen.alarms}` : "ALERT",
+      code: (gen.alarms ?? 0) > 0 ? `ALM×${gen.alarms}` : "ALERT",
     });
   }
   return rows;
