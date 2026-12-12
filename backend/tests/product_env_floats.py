@@ -21,7 +21,7 @@ EXPECT = {  # variável: (módulo, atributo, padrão, piso, teto)
     "RC_IBCOM_WEB_PAGE_DEADLINE_SECONDS": ("ibcom_web", "_PAGE_DEADLINE", 8.0, 2.0, 60.0),
     "RC_IBCOM_WEB_BUSY_RETRY_SECONDS": ("ibcom_web", "_BUSY_RETRY", 15.0, 5.0, 600.0),
     "RC_PROVISION_OPERATION_TIMEOUT": ("provision_service", "OPERATION_TIMEOUT", 90.0, 10.0, 3600.0),
-    "RC_PROVISION_TERMINATE_GRACE": ("provision_service", "TERMINATE_GRACE", 5.0, 1.0, 60.0),
+    "RC_PROVISION_TERMINATE_GRACE": ("provision_service", "TERMINATE_GRACE", 30.0, 10.0, 120.0),
     "RC_PACK_INVENTORY_TTL": ("controller_library", "PACK_INVENTORY_TTL", 5.0, 0.0, 60.0),
 }
 DERIVED = {"RC_IBCOM_WEB_STALE_SECONDS": ("ibcom_web", "_STALE_AFTER"),
@@ -67,3 +67,14 @@ assert high["RC_IBCOM_WEB_RETRY_MAX_SECONDS"] == 86400.0 and high["topology"] ==
 assert low["RC_IBCOM_WEB_STALE_SECONDS"] == 9.0 and low["topology"] == 1.0, low  # 3 x cache TTL mínimo
 print("Fora da faixa: limitado ao piso/teto de cada variável: OK")
 print("RC Geradores números do ambiente do produto validados (FAB-0109 M16): OK")
+
+# FAB-0115 (Q01 rev 86): o rollback do Rapid cabe antes do SIGKILL (processo separado).
+import subprocess as _fab0115_subprocess  # noqa: E402
+
+_fab0115 = _fab0115_subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "provision_terminate_grace.py")],
+    cwd=BACKEND, stdout=_fab0115_subprocess.PIPE, stderr=_fab0115_subprocess.STDOUT, text=True,
+    timeout=120, check=False,
+)
+assert _fab0115.returncode == 0, _fab0115.stdout
+print("Rollback do Rapid cabe antes do SIGKILL do serviço privilegiado (FAB-0115): OK")

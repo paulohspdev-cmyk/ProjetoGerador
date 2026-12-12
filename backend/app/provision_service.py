@@ -15,7 +15,11 @@ SCRIPTS = {
 }
 # FAB-0109 M16: inf/nan faziam o lock do provisionamento nunca expirar.
 OPERATION_TIMEOUT = env_float("RC_PROVISION_OPERATION_TIMEOUT", 90.0, 10.0, 3600.0)
-TERMINATE_GRACE = env_float("RC_PROVISION_TERMINATE_GRACE", 5.0, 1.0, 60.0)
+# FAB-0115 (Q01 rev 86): o SIGKILL vem TERMINATE_GRACE depois do SIGTERM, e o script do Rapid faz
+# rollback de vários arquivos ao receber o SIGTERM. Com 5 s o SIGKILL podia cortar o rollback no meio.
+# 30 s = 3x o orçamento do rollback (ROLLBACK_BUDGET_SECONDS = 10 s; medido ~0,05 s para 6 arquivos).
+# Piso de 10 s: nunca abaixo do orçamento. O corte que ainda ocorrer é retomado pelo journal.
+TERMINATE_GRACE = env_float("RC_PROVISION_TERMINATE_GRACE", 30.0, 10.0, 120.0)
 lock = asyncio.Lock()
 
 
