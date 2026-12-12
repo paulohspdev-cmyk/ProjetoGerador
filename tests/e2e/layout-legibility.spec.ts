@@ -34,6 +34,21 @@ for (const width of [1920, 1366, 1024]) {
     expect(await truncated(page, ".rc-sidebar-brand-title, .rc-sidebar-brand-sub")).toEqual([]);
     expect(await truncated(page, "[data-work-label]")).toEqual([]);
     await expect(page.locator("[data-work-label]")).toHaveCount(4);
+    // rótulo e número não podem se encostar ("Planejadas0")
+    const touching = await page.locator("[data-work-label]").evaluateAll((labels) =>
+      labels
+        .map((label) => {
+          const value = label.closest("div")?.querySelector("[data-work-value]");
+          if (!value) return "sem valor: " + label.textContent;
+          const a = label.getBoundingClientRect();
+          const b = value.getBoundingClientRect();
+          const ix = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+          const iy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+          return ix > -2 && iy > -2 ? (label.textContent || "").trim() : "";
+        })
+        .filter(Boolean),
+    );
+    expect(touching, "rótulo encostado no número").toEqual([]);
     await page.context().close();
   });
 }
