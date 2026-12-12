@@ -3,7 +3,15 @@ import { Link } from "@tanstack/react-router";
 
 import { useAuth } from "@/features/auth/AuthProvider";
 import { useCommandGuard } from "@/features/scada/ScadaOpsProvider";
-import { generatorDisplayStatus, isGeneratorConnected, type Generator } from "@/data/generators";
+import {
+  generatorDisplayStatus,
+  commandAvailability,
+  generatorState,
+  generatorStateReason,
+  isGeneratorConnected,
+  userMessage,
+  type Generator,
+} from "@/data/generators";
 import { rcApi, type IndustrialCommandAction } from "@/lib/api";
 import type { IndustrialAlarm } from "@/lib/industrial-api";
 import { cn } from "@/lib/utils";
@@ -15,7 +23,7 @@ import {
   useCommandCooldown,
 } from "./command-cooldown";
 import { readGeneratorTelemetry } from "./generator-health";
-import { displayGeneratorName, hasFreshMetric, metricNumber } from "./generator-metrics";
+import { hasFreshMetric, metricNumber } from "./generator-metrics";
 import { hasPositiveMeasurement, isPositiveMeasurement } from "./generator-presence";
 import { communicationStatusLabel, dseAlarmRows } from "./dse-alarm-display";
 import { useActiveIndustrialAlarmsState } from "./use-active-alarms";
@@ -99,7 +107,7 @@ function alarmsForGenerator(gen: Generator, all: IndustrialAlarm[]): GeneratorAl
     rows.push({
       key: `${gen.id}-alert`,
       severity: "alarm",
-      message: gen.lastError?.trim() || "Alarme ativo no controlador",
+      message: userMessage(gen.lastError) || "Controlador em alarme — verificar no local",
       code: gen.alarms > 0 ? `ALM×${gen.alarms}` : "ALERT",
     });
   }
@@ -244,7 +252,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
   const electricalRows = useMemo<ElectricalRow[]>(
     () => [
       {
-        label: "MAINS",
+        label: "Rede (V)",
         values: [
           { text: formatNumber(mainsKnown ? mainsL1 : null, 0), source: "mains", title: "L1-N" },
           { text: formatNumber(mainsKnown ? mainsL2 : null, 0), source: "mains", title: "L2-N" },
@@ -252,7 +260,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         ],
       },
       {
-        label: "GEN",
+        label: "Gerador (V)",
         values: [
           { text: formatNumber(genL1, 0), source: "generator", title: "L1-N" },
           { text: formatNumber(genL2, 0), source: "generator", title: "L2-N" },
@@ -260,19 +268,19 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         ],
       },
       {
-        label: "Frequency",
+        label: "Frequência (Hz)",
         alignRight: true,
         values: [
           {
             text: formatNumber(mainsKnown ? mainsFrequency : null, 1),
             source: "mains",
-            title: "MAINS",
+            title: "Rede",
           },
-          { text: formatNumber(frequency, 1), source: "generator", title: "GEN" },
+          { text: formatNumber(frequency, 1), source: "generator", title: "Gerador" },
         ],
       },
       {
-        label: "Power Factor",
+        label: "Fator de potência",
         values: [
           { text: formatNumber(genPowerFactorL1, 2), source: "generator", title: "L1" },
           { text: formatNumber(genPowerFactorL2, 2), source: "generator", title: "L2" },
@@ -280,7 +288,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         ],
       },
       {
-        label: "Current (A)",
+        label: "Corrente (A)",
         values: [
           {
             text: formatNumber(currentKnown ? currentL1 : null, 0),
@@ -327,11 +335,19 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
 
   const inProgressCooldown = useCommandCooldown(gen.id, runningKnown, running);
 
-  const canOperate =
-    can("operate") &&
-    inProgressCooldown === null &&
-    !gen.telemetryStale &&
-    (gen.status === "online" || gen.status === "alerta");
+  const state = generatorState(gen);
+  // R94-F3: comando só com comunicação comprovada (regra única commandAvailability). O mesmo
+  // gate habilita os botões e é conferido no handler (canAction).
+  const availability = commandAvailability(gen);
+  const canOperate = can("operate") && inProgressCooldown === null && availability.available;
+  // FAB-0126 (2): motivo explícito quando os comandos estão indisponíveis.
+  const commandBlockReason = !can("operate")
+    ? "Indisponível: seu perfil não pode comandar"
+    : !availability.available
+      ? availability.reason
+      : inProgressCooldown !== null
+        ? "Indisponível: comando em andamento"
+        : "";
   const canAction = (action: IndustrialCommandAction) =>
     canOperate && gen.capabilities?.[action] === true;
   const canStart = canAction("start") && runningKnown && !running;
@@ -368,22 +384,28 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
 
   const displayStatus = generatorDisplayStatus(gen);
   const online = isGeneratorConnected(gen);
+  // FAB-0126 (8): vocabulário único de estado, com o motivo logo abaixo.
   const statusText =
     displayStatus === "stale"
       ? "SEM COMUNICAÇÃO"
-      : displayStatus === "alerta"
-        ? communicationStatusLabel(gen, "ALARME")
-        : displayStatus === "online"
-          ? "COMUNICAÇÃO OK"
-          : displayStatus === "nao_configurado"
-            ? "NÃO CONFIGURADO"
-            : "FORA DE LINHA";
+      : state === "comunicando_alarme"
+        ? communicationStatusLabel(gen, "COMUNICANDO COM ALARME")
+        : state === "online"
+          ? "ONLINE"
+          : state === "retirado"
+            ? "RETIRADO"
+            : state === "nao_configurado"
+              ? "SEM VÍNCULO"
+              : state === "nd"
+                ? "ESTADO N/D"
+                : "SEM COMUNICAÇÃO";
+  const statusReason = generatorStateReason(gen);
   const statusClass =
-    displayStatus === "alerta"
+    state === "comunicando_alarme"
       ? "is-alert"
-      : displayStatus === "online"
+      : state === "online"
         ? "is-online"
-        : displayStatus === "nao_configurado"
+        : state === "retirado" || state === "nao_configurado" || state === "nd"
           ? "is-unconfigured"
           : "is-offline";
   const modeLabel = headerMode(gen.mode, modeKnown);
@@ -408,12 +430,23 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
       <header className="vref-header">
         <span className={cn("vref-generator-badge", statusClass)}>G</span>
         <div className="vref-header-title">
+          {/* FAB-0126 (6): título = código do cadastro (TAG); nome só como subtítulo. */}
           <Link to="/p/geradores/$id" params={{ id: gen.id }} title={gen.controller}>
-            {displayGeneratorName(gen)}
+            {gen.tag}
           </Link>
-          <span className={statusClass}>
+          {gen.name?.trim() && gen.name.trim() !== gen.tag ? (
+            <small className="vref-header-name" title={gen.name}>
+              {gen.name}
+            </small>
+          ) : null}
+          <span className={statusClass} title={statusReason || undefined}>
             <i /> {statusText}
           </span>
+          {statusReason ? (
+            <small className="vref-status-reason" title={gen.lastError || statusReason}>
+              {statusReason}
+            </small>
+          ) : null}
         </div>
       </header>
 
@@ -466,6 +499,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         canOperate={canOperate}
         canStart={canStart}
         canStop={canStop}
+        blockReason={commandBlockReason}
         busy={commandBusy}
         onCommand={(action) => void runCommand(action)}
       />
