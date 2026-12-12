@@ -33,17 +33,17 @@ CONNECT_RATE_LIMIT = max(1, int(os.environ.get("RC_RAPID_CONNECT_RATE_LIMIT", "3
 REPLACE_ACTIVE_AFTER = max(5, int(os.environ.get("RC_RAPID_REPLACE_ACTIVE_AFTER", "30")))
 # FAB-0114: o modem trocou de IP público; a sessão antiga estava meio-morta (RX recente, de
 # antes da troca) e a proteção acima recusou a reconexão legítima até o modem desistir.
-# Agora (decisão M01, Q01 rev 80), com sessão protegida, a conexão NOVA de outro IP fica EM
-# ESPERA (nenhum frame, nenhuma recusa) enquanto a antiga é observada de forma passiva:
-# - qualquer RX na antiga = viva -> a nova é fechada (anti-sequestro; saudável nunca cai);
-# - pedidos do Rapid sem nenhum byte de volta por > prazo da requisição + 0,5 s, OU nenhum RX há
-#   mais que RC_BRIDGE_TAKEOVER_IDLE (padrão 30 s = keepalive), OU fim da janela
-#   RC_BRIDGE_TAKEOVER_HOLD (padrão 45 s, cobre o backoff de Unit de até 30 s) = morta ->
-#   a antiga é fechada e a nova promovida.
-# Uma conexão em espera por porta: outra do MESMO IP substitui a espera; de outro IP é recusada.
-TAKEOVER_HOLD_SECONDS = float(bridge._env_int("RC_BRIDGE_TAKEOVER_HOLD", 45, 10, 120))
-TAKEOVER_IDLE_SECONDS = float(bridge._env_int("RC_BRIDGE_TAKEOVER_IDLE", 30, 5, 120))
-TAKEOVER_POLL_SECONDS = 0.05
+# Agora (decisão M01, Q01 rev 81), com sessão protegida, a conexão NOVA de outro IP fica EM
+# ESPERA (nenhum frame a ela, nenhuma recusa) enquanto a bridge faz uma SONDA ATIVA DE LEITURA na
+# antiga: reenvia ela mesma a última leitura (FC03/FC04, mesmo Unit e registradores) que o Rapid
+# leu com sucesso nesta porta, ignorando o backoff da Unit; nunca escrita.
+# - resposta (ou qualquer byte de volta) = viva -> a nova é fechada (anti-sequestro);
+# - sem resposta em 2x o prazo da requisição, em até TAKEOVER_PROBE_ATTEMPTS tentativas, ou
+#   erro de socket = morta -> antiga fechada, nova promovida.
+# - sem leitura conhecida ou nada enviado (Unit RTU bloqueado) = inconclusiva -> recusa.
+# Sem tráfego não é prova. Uma conexão em espera por porta: outra do MESMO IP substitui a
+# espera; de outro IP é recusada.
+TAKEOVER_PROBE_ATTEMPTS = 2
 REQUIRE_ALLOWLIST_EXPLICIT = os.environ.get("RC_RAPID_REQUIRE_ALLOWLIST", "0").strip() == "1"
 # FAB-0109 M1: em produção a allowlist de peer é obrigatória no runtime, mesmo sem
 # RC_RAPID_REQUIRE_ALLOWLIST=1 (antes só o preflight exigia). Sem CIDR, cada porta fica
@@ -900,7 +900,8 @@ class HardenedBridgePort(bridge.BridgePort):
                                                        "identity", "other")},
                            "staleTakeover": {k: 0 for k in ("probed", "replacedDead", "keptAlive",
                                                             "candidateGone", "heldReplaced",
-                                                            "heldRejected")}}
+                                                            "heldRejected", "inconclusive")}}
+        self._probe_reads: dict[int, tuple[bytes, float]] = {}  # Unit -> (PDU de leitura, último OK)
         self._takeover_lock = asyncio.Lock()
         self._takeover_held = None  # (ip, writer) da única conexão em espera da porta
         self.m_requests = {k: 0 for k in ("total", "ok", "exception", "timeout", "expired",
@@ -1110,8 +1111,8 @@ class HardenedBridgePort(bridge.BridgePort):
                     old_peer = self._peer_ip(self.remote_peer)
                     self._takeover_held = (address, writer)
                     bridge.log(
-                        f"porta {self.remote_port}: conexão de {address} em espera; observando a sessão de "
-                        f"{old_peer} (até {TAKEOVER_HOLD_SECONDS:g}s, sem enviar nada)"
+                        f"porta {self.remote_port}: conexão de {address} em espera; sondando a sessão de "
+                        f"{old_peer} com leitura"
                     )
                     try:
                         verdict, detail = await self._probe_protected_session(writer)
@@ -1123,6 +1124,14 @@ class HardenedBridgePort(bridge.BridgePort):
                         stats["candidateGone"] += 1
                         bridge.log(f"porta {self.remote_port}: conexão em espera de {address} encerrada ({detail})")
                         await bridge.close_writer(writer)
+                        return
+                    if verdict == "inconclusive":
+                        stats["inconclusive"] += 1
+                        bridge.log(
+                            f"porta {self.remote_port}: sonda da sessão de {old_peer} inconclusiva ({detail}); "
+                            f"conexão de {address} recusada"
+                        )
+                        await self._reject(writer, "sessão legítima de outro peer ainda está ativa")
                         return
                     if verdict == "alive":
                         stats["keptAlive"] += 1
@@ -1156,37 +1165,55 @@ class HardenedBridgePort(bridge.BridgePort):
         return float(getattr(self, "rtu_timeout", None) or bridge.TIMEOUT)
 
     async def _probe_protected_session(self, candidate) -> tuple[str, str]:
-        """FAB-0114: observa a sessão protegida com a nova em espera: ("alive"|"dead"|"gone", detalhe).
+        """FAB-0114 (Q01 rev 81): sonda ativa de LEITURA na sessão protegida.
 
-        Nada é enviado a nenhum dos dois peers. RX na antiga = viva. Morta: antiga encerrada,
-        pedidos do Rapid sem resposta por > prazo da requisição + 0,5 s, nenhum RX há mais que
-        TAKEOVER_IDLE_SECONDS, ou fim de TAKEOVER_HOLD_SECONDS. "gone": a nova desistiu.
+        Retorna ("alive"|"dead"|"gone"|"inconclusive", detalhe). Reenvia a última leitura que o
+        Rapid leu com sucesso (FC03/FC04; escrita é impossível: a PDU é verificada), pelo mesmo
+        request_locked do Rapid sob remote_lock, sem passar pelo backoff da Unit e sem tocar nas
+        métricas/backoff do Rapid. Qualquer byte de volta = viva.
         """
-        loop = asyncio.get_running_loop()
         writer = self.remote_writer
-        rx0, tx0 = self.bytes_rx, self.bytes_tx
-        grace = self._request_timeout_seconds() + 0.5
-        started = loop.time()
-        deadline = started + TAKEOVER_HOLD_SECONDS
-        first_tx_at = None
-        while True:
+        if not self._probe_reads:
+            return "inconclusive", "nenhuma leitura do Rapid conhecida nesta porta"
+        reads = sorted(self._probe_reads.items(), key=lambda item: -item[1][1])
+        plan = [reads[0]] * TAKEOVER_PROBE_ATTEMPTS + reads[1:3]  # outra Unit só se nada saiu
+        timeout = self._request_timeout_seconds()
+        failures = 0
+        for unit, (pdu, _ok_at) in plan:
+            if failures >= TAKEOVER_PROBE_ATTEMPTS:
+                break
             if candidate.is_closing():
-                return "gone", "o peer novo fechou a conexão durante a espera"
+                return "gone", "o peer novo fechou a conexão durante a sonda"
             if self.remote_writer is not writer or writer is None or writer.is_closing():
-                return "dead", "sessão encerrada durante a espera"
-            if self.bytes_rx != rx0:
-                return "alive", f"{self.bytes_rx - rx0} B recebidos durante a espera"
-            now = loop.time()
-            if self.bytes_tx != tx0 and first_tx_at is None:
-                first_tx_at = now
-            if first_tx_at is not None and now - first_tx_at >= grace:
-                return "dead", f"{self.bytes_tx - tx0} B de pedidos do Rapid sem resposta em {now - first_tx_at:.1f} s"
-            last_rx = int(self.last_rx_at or self.connected_at or 0)
-            if last_rx > 0 and time.time() - last_rx > TAKEOVER_IDLE_SECONDS:
-                return "dead", f"nenhum RX há {time.time() - last_rx:.0f} s (> {TAKEOVER_IDLE_SECONDS:g} s)"
-            if now >= deadline:
-                return "dead", f"nenhum RX em {TAKEOVER_HOLD_SECONDS:g} s de espera"
-            await asyncio.sleep(TAKEOVER_POLL_SECONDS)
+                return "dead", "sessão encerrada durante a sonda"
+            if not pdu or pdu[0] not in bridge.READ_FUNCTIONS:
+                raise PermissionError(f"sonda só lê: FC{pdu[:1].hex()} recusada")
+            label = f"Unit {unit} FC{pdu[0]:02d}"
+            try:
+                await asyncio.wait_for(self.remote_lock.acquire(), bridge.QUEUE_TIMEOUT + 2 * timeout)
+            except asyncio.TimeoutError:
+                return "inconclusive", "fila da porta ocupada durante a sonda"
+            rx0, tx0 = self.bytes_rx, self.bytes_tx
+            try:
+                if self.remote_writer is not writer or writer.is_closing():
+                    return "dead", "sessão encerrada durante a sonda"
+                await asyncio.wait_for(self.request_locked(unit, pdu), 2 * timeout)
+                return "alive", f"{label} respondeu à sonda"
+            except bridge.MbapSessionChanged as exc:  # antes de TimeoutError (é subclasse)
+                return "dead", f"sessão trocada/encerrada durante a sonda ({exc})"
+            except (asyncio.TimeoutError, TimeoutError, ValueError) as exc:
+                if self.bytes_rx != rx0:
+                    return "alive", f"{label}: {self.bytes_rx - rx0} B de volta ({type(exc).__name__})"
+                if self.bytes_tx == tx0:
+                    continue  # nada saiu (ex.: Unit RTU bloqueada); tenta a próxima leitura
+                failures += 1
+            except (ConnectionError, asyncio.IncompleteReadError, OSError) as exc:
+                return "dead", f"erro de socket na sonda: {type(exc).__name__}"
+            finally:
+                self.remote_lock.release()
+        if failures:
+            return "dead", f"{failures} leitura(s) de sonda sem resposta em {2 * timeout:g} s cada"
+        return "inconclusive", "nenhuma leitura de sonda pôde ser enviada"
 
     def _forget_session(self, reader) -> None:
         """Métricas (contrato v1): classifica o fim da sessão uma única vez por reader."""
@@ -1303,6 +1330,8 @@ class HardenedBridgePort(bridge.BridgePort):
             self._unit_consecutive_timeouts[unit] = 0
             self._unit_backoff_until.pop(unit, None)
             self._unit_last_response_at[unit] = int(time.time())
+            if function in bridge.READ_FUNCTIONS and response and not response[0] & 0x80:
+                self._probe_reads[unit] = (bytes(pdu), time.monotonic())  # FAB-0114: sonda de leitura
             return response
         except bridge.MbapSessionChanged as exc:  # RTU (A01) e MBAP (RCG-07 B1)
             bridge.log(
