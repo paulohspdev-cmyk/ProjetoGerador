@@ -25,3 +25,18 @@ console.log(
   "2) KPIs: desconhecido/sem vínculo num cartão neutro discriminado; soma = total; sem 'modem': OK",
 );
 console.log("R94-F2 pílula/KPIs: OK");
+
+// R94-F3 (detalhe): canAction/blockReason da tela de detalhe usam a regra única
+{
+  const screen = readFileSync("frontend/src/features/generators/GeneratorDetailScreen.tsx", "utf8");
+  assert.match(screen, /const availability = commandAvailability\(gen\);/);
+  assert.match(
+    screen,
+    /can\("operate"\) && availability\.available && gen\.capabilities\?\.\[action\] === true/,
+  );
+  assert.match(screen, /if \(!availability\.available\) return `\$\{availability\.reason\}\.`;/);
+  assert.ok(!/operationallyReachable/.test(screen), "gate paralelo sem prova de comunicação");
+  console.log(
+    "3) detalhe: comando e motivo pela regra única (alerta sem comunicação bloqueia, também no handler): OK",
+  );
+}
