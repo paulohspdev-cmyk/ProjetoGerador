@@ -99,34 +99,38 @@ test("vertical nasce diferente para ComAp e DSE", async ({ page }) => {
     const card = page.locator(`[data-controller-vendor="${vendor}"]`).filter({ hasText: tag });
     await expect(card).toBeVisible();
     await expect(card.getByRole("heading", { name: "KW", exact: true })).toBeVisible();
-    await expect(card.getByText("POWER FLOW")).toBeVisible();
+    await expect(card.getByText("FLUXO DE ENERGIA")).toBeVisible();
     await expect(card.locator(".vref-clock")).toHaveCount(0);
     await expect(card.locator(".vref-power")).not.toContainText("%");
     await expect(card.locator(".vref-flow")).not.toContainText(/RPM/);
-    await expect(card.getByText("ENGINE STATUS")).toBeVisible();
+    await expect(card.getByText("ESTADO DO MOTOR")).toBeVisible();
     await expect(card.getByRole("heading", { name: "RPM" })).toBeVisible();
     await expect(card.locator(".vref-data-table")).toBeVisible();
     await expect(card.locator(".vref-data-row")).toHaveCount(5);
     await expect(
-      card.locator(".vref-table-heading").getByText("MAINS", { exact: true }),
+      card.locator(".vref-table-heading").getByText("Rede (V)", { exact: true }),
     ).toHaveCount(0);
-    await expect(card.locator(".vref-table-heading").getByText("GEN", { exact: true })).toHaveCount(
-      0,
-    );
-    await expect(card.locator(".vref-data-row").nth(0).locator("> span")).toHaveText("MAINS");
+    await expect(
+      card.locator(".vref-table-heading").getByText("Gerador (V)", { exact: true }),
+    ).toHaveCount(0);
+    await expect(card.locator(".vref-data-row").nth(0).locator("> span")).toHaveText("Rede (V)");
     await expect(card.locator(".vref-data-row").nth(0).locator("b")).toHaveCount(3);
-    await expect(card.locator(".vref-data-row").nth(1).locator("> span")).toHaveText("GEN");
+    await expect(card.locator(".vref-data-row").nth(1).locator("> span")).toHaveText("Gerador (V)");
     await expect(card.locator(".vref-data-row").nth(1).locator("b")).toHaveCount(3);
-    await expect(card.locator(".vref-data-row").nth(2).locator("> span")).toHaveText("Frequency");
+    await expect(card.locator(".vref-data-row").nth(2).locator("> span")).toHaveText(
+      "Frequência (Hz)",
+    );
     await expect(card.locator(".vref-data-row").nth(2).locator("b")).toHaveCount(2);
     await expect(card.locator(".vref-data-row").nth(2).locator(".vref-data-values")).toHaveClass(
       /is-right/,
     );
     await expect(card.locator(".vref-data-row").nth(3).locator("> span")).toHaveText(
-      "Power Factor",
+      "Fator de potência",
     );
     await expect(card.locator(".vref-data-row").nth(3).locator("b")).toHaveCount(3);
-    await expect(card.locator(".vref-data-row").nth(4).locator("> span")).toHaveText("Current (A)");
+    await expect(card.locator(".vref-data-row").nth(4).locator("> span")).toHaveText(
+      "Corrente (A)",
+    );
     await expect(card.locator(".vref-data-row").nth(4).locator("b")).toHaveCount(3);
     await expect(card.locator(".vref-summary-grid")).toHaveCount(0);
     await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(0);
