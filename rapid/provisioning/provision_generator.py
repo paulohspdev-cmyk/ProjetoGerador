@@ -60,7 +60,7 @@ from rapid_apply import (  # noqa: E402
     write_xml_if_changed,
 )
 from rapid_dat import append_row, read_table, update_row  # noqa: E402
-from service_guard import ensure_stopped_for_mutation  # noqa: E402
+from service_guard import TerminatedBySignal, ensure_stopped_for_mutation, install_signal_handlers  # noqa: E402
 
 
 LINE_OPTION_DEFAULTS = {
@@ -659,14 +659,14 @@ def _channel_row(generator: dict, pack: dict, device_num: int, spec: dict, cnl: 
     }
 
 
-def _reload_after_rollback(applied: dict | None, generator_id: str) -> None:
+def _reload_after_rollback(applied: dict | None, generator_id: str, *, no_block: bool = False) -> None:
     """Se a configuração nova já tinha sido carregada (reinício feito) e um passo posterior
     falhou, os arquivos voltaram do backup: recarrega o mesmo escopo com a anterior."""
     if not applied or applied.get("scope") in {None, SCOPE_NONE}:
         return
     try:
         with mutation_window(generator_id, "rollback", applied["scope"]):
-            restart_services(applied["scope"])
+            restart_services(applied["scope"], no_block=no_block)
     except Exception as exc:  # noqa: BLE001 - a falha original é a que importa
         print(
             json.dumps(
@@ -848,9 +848,9 @@ def _reconcile_existing(
             f"line={line_num};device={device_num};changes={len(changes)};"
             f"restart={(applied or {}).get('scope', 'manual')};backup={backup}",
         )
-    except Exception:
+    except Exception as exc:
         restore()
-        _reload_after_rollback(applied, generator["id"])
+        _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
         raise
 
     return {
@@ -1105,9 +1105,9 @@ def provision(generator_id: str, restart: bool = True):
             f"line={line_num};device={device_num};transport={generator['transport']};"
             f"restart={(applied or {}).get('scope', 'manual')}",
         )
-    except Exception:
+    except Exception as exc:
         restore()
-        _reload_after_rollback(applied, generator["id"])
+        _reload_after_rollback(applied, generator["id"], no_block=isinstance(exc, TerminatedBySignal))
         raise
 
     return {
@@ -1126,6 +1126,7 @@ def main():
     parser.add_argument("generator_id")
     parser.add_argument("--no-restart", action="store_true")
     args = parser.parse_args()
+    install_signal_handlers("provisão")  # FAB-0115 (2): SIGTERM do prazo vira rollback
     print(
         json.dumps(
             provision(args.generator_id, restart=not args.no_restart),

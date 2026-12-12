@@ -127,3 +127,12 @@ with tempfile.TemporaryDirectory(prefix="rc-m7-", ignore_cleanup_errors=True) as
 print("SIGTERM no meio da retirada: arquivos restaurados; Server/Comm religados (--no-block); "
       "2º sinal não interrompe a limpeza: OK")
 print("RC Geradores retirada do Rapid resistente a SIGTERM (FAB-0109 M7): OK")
+
+# FAB-0115 (2)/(3): provisão resistente a SIGTERM e parada do Comm com prazo (processo separado).
+_fab0115 = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rapid_provision_sigterm_comm_stop.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    text=True, timeout=300, check=False,
+)
+assert _fab0115.returncode == 0, _fab0115.stdout
+print("Provisão resistente a SIGTERM e parada do Comm com prazo (FAB-0115): OK")

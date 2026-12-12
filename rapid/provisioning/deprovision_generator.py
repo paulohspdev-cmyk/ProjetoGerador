@@ -17,7 +17,6 @@ import argparse
 import json
 import os
 import shutil
-import signal
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -43,7 +42,9 @@ from provision_generator import (  # noqa: E402
     _save_bindings,
 )
 from service_guard import (  # noqa: E402
+    TerminatedBySignal,
     ensure_stopped_for_mutation,
+    install_signal_handlers as _install_signal_handlers,
     restore_after_mutation,
     stop_for_mutation,
 )
@@ -83,30 +84,9 @@ def _all_bound_channels(binding: dict) -> dict[str, dict]:
     return values
 
 
-class TerminatedBySignal(RuntimeError):
-    """FAB-0109 M7: SIGTERM/SIGHUP/SIGINT viram exceção para o rollback e o finally rodarem."""
-
-
-def _raise_on_signal(signum, _frame):
-    # A limpeza (rollback + religar o Rapid) não pode ser interrompida por um 2º sinal.
-    for sig in _HANDLED_SIGNALS:
-        signal.signal(sig, signal.SIG_IGN)
-    raise TerminatedBySignal(f"retirada interrompida pelo sinal {signum}")
-
-
-_HANDLED_SIGNALS = tuple(
-    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name)
-)
-
-
 def install_signal_handlers() -> None:
-    """O provision_service manda SIGTERM ao grupo no prazo (90 s) e SIGKILL 5 s depois.
-
-    Com o tratamento padrão o processo morria sem except/finally: BaseDAT meio alterado e
-    scadaserver6/scadacomm6 parados até intervenção.
-    """
-    for sig in _HANDLED_SIGNALS:
-        signal.signal(sig, _raise_on_signal)
+    """FAB-0109 M7: SIGTERM/SIGHUP/SIGINT viram TerminatedBySignal (service_guard, compartilhado)."""
+    _install_signal_handlers("retirada")
 
 
 def _clear_generator_rapid_device(generator_id: str) -> None:
