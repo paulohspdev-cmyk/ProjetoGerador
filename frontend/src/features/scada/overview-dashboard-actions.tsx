@@ -246,16 +246,19 @@ export function WorkPanel({ work }: { work: WorkSummary }) {
         ].map((item) => (
           <div
             key={item.label}
-            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-secondary/30 px-2.5 py-2"
+            className="flex min-w-0 flex-col justify-center gap-1 rounded-lg border border-border/70 bg-secondary/30 px-2.5 py-2"
           >
+            {/* RCG-08 F08-02: rótulo inteiro acima do número (como no card Manutenção), em vez
+                de cortado ("OS abe…") ou encostado no valor. */}
             <span className="inline-flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
               <item.icon className={cn("size-4 shrink-0", item.tone)} />
-              {/* RCG-08 F08-02: rótulo quebra em 2 linhas em vez de cortar ("OS abe…"). */}
-              <span data-work-label className="break-words leading-4">
+              <span data-work-label className="min-w-0 leading-4">
                 {item.label}
               </span>
             </span>
-            <b className={cn("num text-xl", item.tone)}>{work.error ? "N/D" : item.value}</b>
+            <b data-work-value className={cn("num text-xl leading-6", item.tone)}>
+              {work.error ? "N/D" : item.value}
+            </b>
           </div>
         ))}
       </div>
