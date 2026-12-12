@@ -246,3 +246,14 @@ with tempfile.TemporaryDirectory(prefix="rc-instance-") as tmp:
     assert result.returncode == 1 and "nao foi possivel consultar" in result.stderr, result
 
 print("RC Geradores bridge systemd unit: OK")
+
+# FAB-0115 (Q01 rev 86): unit de provisão com tempo para o rollback do Rapid (processo separado).
+import subprocess as _fab0115_subprocess  # noqa: E402
+import sys as _fab0115_sys  # noqa: E402
+
+_fab0115 = _fab0115_subprocess.run(
+    [_fab0115_sys.executable, str(Path(__file__).resolve().parent / "provision_service_unit.py")],
+    stdout=_fab0115_subprocess.PIPE, stderr=_fab0115_subprocess.STDOUT, text=True, timeout=60, check=False,
+)
+assert _fab0115.returncode == 0, _fab0115.stdout
+print("Unit de provisão com tempo para o rollback do Rapid (FAB-0115): OK")
