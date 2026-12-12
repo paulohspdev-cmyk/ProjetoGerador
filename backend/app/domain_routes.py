@@ -11,12 +11,22 @@ from pydantic import BaseModel, Field
 from . import db, domain_bundle, domain_store, network_discovery, platform_store
 from .auth import require_admin, require_create, require_edit, require_remove, require_view
 from .binding_store import BindingStoreError
+from .env_values import env_float
 from .industrial_routes import router as industrial_router
 from .integration_status import safe_integration_status
 from .rapid import load_bindings
 
 router = APIRouter()
 PROVISION_SOCKET = os.environ.get("RC_PROVISION_SOCKET", "/run/rc-geradores/provision.sock")
+# FAB-0115 (1): o cliente esperava 100 s fixos, menos que o prazo do serviço privilegiado
+# (RC_PROVISION_OPERATION_TIMEOUT, 300 s em produção). A retirada de ~100 s estourou aqui, o
+# TimeoutError (mensagem vazia) virou "succeeded" e o serviço terminou a retirada sozinho. Agora o
+# cliente espera o prazo do serviço + a carência de encerramento + 30 s, e o estouro é falha 504.
+PROVISION_CLIENT_TIMEOUT = (
+    env_float("RC_PROVISION_OPERATION_TIMEOUT", 90.0, 10.0, 3600.0)
+    + env_float("RC_PROVISION_TERMINATE_GRACE", 5.0, 1.0, 60.0)
+    + 30.0
+)
 
 
 def actor(user: dict) -> str:
@@ -203,8 +213,17 @@ async def _privileged_operation(generator_id: str, operation: str) -> dict:
         ).encode()
     )
     await writer.drain()
+    label = "Provisionamento" if operation == "provision" else "Deprovisionamento"
     try:
-        raw = await asyncio.wait_for(reader.readline(), timeout=100)
+        raw = await asyncio.wait_for(reader.readline(), timeout=PROVISION_CLIENT_TIMEOUT)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"{label} sem resposta do serviço privilegiado em {PROVISION_CLIENT_TIMEOUT:.0f}s; "
+                "o serviço pode ainda estar aplicando: reconcilie o estado industrial antes de repetir"
+            ),
+        ) from exc
     finally:
         writer.close()
         await writer.wait_closed()
@@ -215,9 +234,8 @@ async def _privileged_operation(generator_id: str, operation: str) -> dict:
             status_code=502,
             detail="Resposta inválida do serviço de provisionamento",
         ) from exc
-    if not result.get("ok"):
-        label = "Provisionamento" if operation == "provision" else "Deprovisionamento"
-        raise HTTPException(status_code=409, detail=result.get("error") or f"{label} recusado")
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise HTTPException(status_code=409, detail=(result.get("error") if isinstance(result, dict) else None) or f"{label} recusado")
     return result
 
 
@@ -455,10 +473,17 @@ async def _execute_generator_reconfigure(
         was_provisioned or (payload.enabled is True and not previous["enabled"])
     )
 
+    # FAB-0115 (1): cada passo registrado; o worker só marca sucesso com todos concluídos.
+    steps = {
+        "deprovision": "pending" if should_deprovision else "not_needed",
+        "update": "pending",
+        "provision": "pending" if should_provision else "not_needed",
+    }
     if should_deprovision:
         await _privileged_deprovision(generator["id"])
         if _active_binding(generator["id"]):
             raise HTTPException(status_code=409, detail="Configuração industrial anterior ainda está ativa")
+        steps["deprovision"] = "done"
 
     update_patch = {**identity, "enabled": target_enabled}
     provision_result = None
@@ -470,9 +495,11 @@ async def _execute_generator_reconfigure(
             allow_industrial_identity=True,
         )
         domain_store.sync_legacy_generators(require_generator_id=generator["id"])
+        steps["update"] = "done"
         if should_provision:
             provision_result = await _privileged_operation(generator["id"], "provision")
             updated = db.get_generator(generator["id"])
+            steps["provision"] = "done"
     except Exception as exc:
         rollback_error = None
         try:
@@ -524,6 +551,7 @@ async def _execute_generator_reconfigure(
         "reprovisioned": bool(should_provision),
         "deprovisioned": bool(should_deprovision),
         "provision": provision_result,
+        "steps": steps,
     }
 
 
