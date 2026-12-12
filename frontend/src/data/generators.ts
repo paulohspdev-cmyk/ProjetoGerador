@@ -235,6 +235,26 @@ export function generatorState(generator: StateInput): GeneratorState {
   return "nd";
 }
 
+/**
+ * R94-F3 (RCG-08): comando industrial só com comunicação COMPROVADA. Mesma regra no card e no
+ * detalhe. Não substitui os gates do backend/Controller Pack: só impede que a interface ofereça
+ * comando quando a comunicação está ausente, expirada ou desconhecida. Perfil e cooldown ficam
+ * com o componente.
+ */
+export function commandAvailability(generator: StateInput): { available: boolean; reason: string } {
+  const state = generatorState(generator);
+  if (state === "online" || state === "comunicando_alarme") return { available: true, reason: "" };
+  const reason =
+    state === "sem_comunicacao"
+      ? "Indisponível: gerador sem comunicação"
+      : state === "nd"
+        ? "Indisponível: comunicação com o gerador não comprovada"
+        : state === "nao_configurado"
+          ? "Indisponível: gerador sem vínculo de telemetria"
+          : "Indisponível: gerador retirado";
+  return { available: false, reason };
+}
+
 export type GeneratorStateCounts = Record<GeneratorState, number> & { total: number };
 
 export function generatorStateCounts(list: StateInput[]): GeneratorStateCounts {
