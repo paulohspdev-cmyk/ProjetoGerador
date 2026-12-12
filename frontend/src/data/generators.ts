@@ -70,7 +70,7 @@ export type Generator = {
   maintenance: number | null;
   runHours: number | null;
   latency: number | null;
-  alarms: number;
+  alarms: number | null;
   mcb: boolean;
   gcb: boolean;
   mains: { l1: number | null; l2: number | null; l3: number | null; l12: number | null };
