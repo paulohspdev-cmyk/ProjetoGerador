@@ -36,6 +36,11 @@ function OpenLink({ id, className }: { id: string; className?: string }) {
   );
 }
 
+/** RCG-09 Fase 4: sem concessionária cadastrada (genset_only) não há disjuntor de rede. */
+function hasMainsSource(gen: Generator) {
+  return gen.powerTopology !== "genset_only";
+}
+
 function BreakerValue({ known, closed }: { known: boolean; closed: boolean }) {
   return (
     <span
@@ -124,12 +129,14 @@ function MobileRow({ items }: { items: Generator[] }) {
                   <dd className={cn("num font-semibold", tone)}>{value}</dd>
                 </div>
               ))}
-              <div>
-                <dt className="text-muted-foreground">MCB</dt>
-                <dd>
-                  <BreakerValue known={mcbKnown} closed={gen.mcb} />
-                </dd>
-              </div>
+              {hasMainsSource(gen) && (
+                <div>
+                  <dt className="text-muted-foreground">MCB</dt>
+                  <dd>
+                    <BreakerValue known={mcbKnown} closed={gen.mcb} />
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt className="text-muted-foreground">GCB</dt>
                 <dd>
@@ -285,7 +292,16 @@ export function GeneratorTable({ items }: { items: Generator[] }) {
                     {telemetry.runHours == null ? "N/D" : `${fmt(telemetry.runHours)} h`}
                   </td>
                   <td className="px-2 py-2">
-                    <BreakerValue known={mcbKnown} closed={gen.mcb} />
+                    {hasMainsSource(gen) ? (
+                      <BreakerValue known={mcbKnown} closed={gen.mcb} />
+                    ) : (
+                      <span
+                        className="text-muted-foreground"
+                        title="Gerador sem rede da concessionária"
+                      >
+                        Sem rede
+                      </span>
+                    )}
                   </td>
                   <td className="px-2 py-2">
                     <BreakerValue known={gcbKnown} closed={gen.gcb} />
