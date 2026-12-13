@@ -1,7 +1,13 @@
 import { Activity, Cog, Pencil, Play, Power, Zap } from "lucide-react";
 
 import { CONTROLLER_IMAGE_FALLBACK, controllerImageSrc } from "@/assets";
-import { generatorDisplayStatus, type Generator } from "@/data/generators";
+import {
+  commandAvailability,
+  generatorState,
+  generatorStateLabel,
+  generatorStateReason,
+  type Generator,
+} from "@/data/generators";
 import type { IndustrialCommandAction } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -231,17 +237,22 @@ export function GeneratorDetailProfessionalTop({
           : model.busEnergySource === "generators_parallel"
             ? "Geradores em paralelo"
             : "Origem N/D";
-  const displayStatus = generatorDisplayStatus(gen);
-  const statusLabel =
-    displayStatus === "stale"
-      ? "Sem comunicação"
-      : displayStatus === "online"
-        ? "Online"
-        : displayStatus === "alerta"
-          ? "Em alerta"
-          : displayStatus === "offline"
-            ? "Offline"
-            : "Não configurado";
+  // FAB-0126 (8): vocabulário único de estado + motivo.
+  const state = generatorState(gen);
+  // R94-F3: N/D, sem vínculo e retirado ficam neutros; vermelho só para sem comunicação.
+  const displayStatus =
+    state === "online"
+      ? "online"
+      : state === "comunicando_alarme"
+        ? "alerta"
+        : state === "sem_comunicacao"
+          ? "offline"
+          : "neutro";
+  const statusLabel = generatorStateLabel[state];
+  const statusReason = generatorStateReason(gen);
+  // FAB-0126 (2): comando indisponível sempre diz o motivo.
+  // R94-F3: mesma regra única do card Vertical (comunicação comprovada).
+  const commandBlockReason = commandAvailability(gen).reason;
 
   return (
     <div className="gen-detail-top flex shrink-0 flex-col gap-1.5 overflow-hidden">
@@ -256,12 +267,22 @@ export function GeneratorDetailProfessionalTop({
                   ? "border-online/40 bg-online/10 text-online"
                   : displayStatus === "alerta"
                     ? "border-alert/40 bg-alert/10 text-alert"
-                    : "border-offline/40 bg-offline/10 text-offline",
+                    : displayStatus === "offline"
+                      ? "border-offline/40 bg-offline/10 text-offline"
+                      : "border-border bg-muted text-muted-foreground",
               )}
             >
               <i className="size-1.5 rounded-full bg-current" />
-              {statusLabel}
+              <span title={statusReason || undefined}>{statusLabel}</span>
             </span>
+            {statusReason ? (
+              <span
+                className="max-w-[28rem] truncate text-xs text-muted-foreground"
+                title={gen.lastError || statusReason}
+              >
+                {statusReason}
+              </span>
+            ) : null}
             <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs font-semibold">
               <Cog className="size-3.5 text-muted-foreground" />
               {model.modeKnown ? model.modeLabel : "N/D"}
@@ -317,7 +338,7 @@ export function GeneratorDetailProfessionalTop({
                     title={
                       enabled
                         ? `Comandar ${item.label}`
-                        : "Indicação do modo. Comando remoto não homologado."
+                        : commandBlockReason || "Indicação do modo. Comando remoto não homologado."
                     }
                     onClick={() => {
                       if (item.action) void onCommand(item.action);
@@ -340,6 +361,7 @@ export function GeneratorDetailProfessionalTop({
             <button
               type="button"
               disabled={!canAction("start") || commandBusy !== null}
+              title={canAction("start") ? "Partir o gerador" : commandBlockReason || undefined}
               onClick={() => void onCommand("start")}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-online/50 bg-online/10 px-2.5 text-[11px] font-semibold text-online hover:bg-online/15 disabled:opacity-40"
             >
@@ -350,6 +372,7 @@ export function GeneratorDetailProfessionalTop({
             <button
               type="button"
               disabled={!canAction("stop") || commandBusy !== null}
+              title={canAction("stop") ? "Parar o gerador" : commandBlockReason || undefined}
               onClick={() => void onCommand("stop")}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-offline px-2.5 text-[11px] font-semibold text-white hover:bg-offline/90 disabled:opacity-40"
             >
@@ -369,6 +392,11 @@ export function GeneratorDetailProfessionalTop({
                 {commandBusy === action ? "…" : action.replaceAll("_", " ").toUpperCase()}
               </button>
             ))}
+          {commandBlockReason ? (
+            <span className="text-[11px] text-muted-foreground" role="note">
+              {commandBlockReason}
+            </span>
+          ) : null}
         </div>
       </header>
 
