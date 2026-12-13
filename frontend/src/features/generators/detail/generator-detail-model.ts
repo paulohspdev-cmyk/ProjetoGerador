@@ -14,6 +14,14 @@ import {
   nominalPowerNumber,
 } from "../generator-metrics";
 import { hasPositiveMeasurement, isPositiveMeasurement } from "../generator-presence";
+import {
+  joinReadings,
+  mainsElectricalReadings,
+  reading,
+  type ElectricalReadings,
+} from "./detail-readings";
+
+export type { ElectricalReadings };
 
 export type ControllerFamily = "COMAP" | "DSE" | "UNKNOWN";
 export type BusEnergySource =
@@ -35,14 +43,6 @@ export type DetailSensor = {
   max: number | null;
   digits: number;
   color: string;
-};
-export type ElectricalReadings = {
-  title: string;
-  voltages: string;
-  currents: string;
-  frequency: string;
-  power: string;
-  powerFactor: string;
 };
 export type PhaseChart = {
   title: string;
@@ -78,20 +78,6 @@ function formatAutonomy(minutes: number | null) {
   const rest = minutes % 60;
   if (hours <= 0) return `${rest} min`;
   return `${hours} h ${String(rest).padStart(2, "0")} min`;
-}
-
-function reading(value: number | null, unit: string, digits: number) {
-  if (value == null || !Number.isFinite(value)) return "";
-  const formatted = value.toLocaleString("pt-BR", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
-  return unit ? `${formatted} ${unit}` : formatted;
-}
-
-function joinReadings(parts: string[]) {
-  const text = parts.filter(Boolean).join(" · ");
-  return text || "N/D";
 }
 
 const ALARM_LEVELS = new Set(["WARN", "WARNING", "ERROR", "FAULT", "CRITICAL", "ALARM"]);
@@ -205,6 +191,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
         generatorFrequencyKnown ? frequency : null,
       ]));
   const hasMainsSource = gen.powerTopology !== "genset_only";
+  const mainsShown = hasMainsSource && mainsPresent; // RCG-09 F4: genset_only sem rede
   const mainsToBus = hasMainsSource && mainsKnown && mainsPresent && mcbKnown && mcb;
   const generatorToBus = generatorKnown && generatorPresent && gcbKnown && gcb;
   const busLive = mainsToBus || generatorToBus;
@@ -343,7 +330,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
   const captionOf = (...parts: Array<string | false>) =>
     parts.filter((part): part is string => Boolean(part) && part !== "N/D").join(" · ");
   const phaseCharts: PhaseChart[] = [];
-  if (mainsPresent) {
+  if (mainsShown) {
     const phases = livePhases([
       ["L1", mainsL1],
       ["L2", mainsL2],
@@ -402,23 +389,18 @@ export function buildGeneratorDetailModel(gen: Generator) {
         powerFactor: powerFactor == null ? "" : reading(powerFactor, "", 2),
       }
     : null;
-  const mainsElectrical: ElectricalReadings | null = mainsPresent
-    ? {
-        title: "Rede",
-        voltages: joinReadings([
-          reading(mainsL1, "V", 0) && `L1 ${reading(mainsL1, "V", 0)}`,
-          reading(mainsL2, "V", 0) && `L2 ${reading(mainsL2, "V", 0)}`,
-          reading(mainsL3, "V", 0) && `L3 ${reading(mainsL3, "V", 0)}`,
-        ]),
-        currents: joinReadings([
-          reading(mainsI1, "A", 0) && `I1 ${reading(mainsI1, "A", 0)}`,
-          reading(mainsI2, "A", 0) && `I2 ${reading(mainsI2, "A", 0)}`,
-          reading(mainsI3, "A", 0) && `I3 ${reading(mainsI3, "A", 0)}`,
-        ]),
-        frequency: reading(mainsFrequency, "Hz", 1) || "N/D",
-        power: reading(mainsPower, "kW", 0) || "N/D",
-        powerFactor: mainsPowerFactor == null ? "" : reading(mainsPowerFactor, "", 2),
-      }
+  const mainsElectrical: ElectricalReadings | null = hasMainsSource
+    ? mainsElectricalReadings(mainsKnown, {
+        l1: mainsL1,
+        l2: mainsL2,
+        l3: mainsL3,
+        i1: mainsI1,
+        i2: mainsI2,
+        i3: mainsI3,
+        frequency: mainsFrequency,
+        power: mainsPower,
+        powerFactor: mainsPowerFactor,
+      })
     : null;
   const parameters: DetailParameter[] = [
     {
@@ -451,17 +433,17 @@ export function buildGeneratorDetailModel(gen: Generator) {
   if (hasMainsSource) parameters.push({ label: "MCB", value: breakerLabel(mcbKnown, mcb) });
   const liveVoltage = generatorPresent
     ? (genL12 ?? genL1)
-    : mainsPresent
+    : mainsShown
       ? (mainsL12 ?? mainsL1)
       : (genL12 ?? genL1);
   if (liveVoltage != null)
     parameters.push({ label: "Tensão", value: reading(liveVoltage, "V", 0) });
-  if (mainsPresent && mainsFrequency != null) {
+  if (mainsShown && mainsFrequency != null) {
     parameters.push({ label: "Frequência da rede", value: reading(mainsFrequency, "Hz", 1) });
   }
   if (generatorPresent && frequency != null) {
     parameters.push({ label: "Frequência do gerador", value: reading(frequency, "Hz", 1) });
-  } else if (!mainsPresent && frequency != null) {
+  } else if (!mainsShown && frequency != null) {
     parameters.push({ label: "Frequência", value: reading(frequency, "Hz", 1) });
   }
   if (nominalPower != null)
