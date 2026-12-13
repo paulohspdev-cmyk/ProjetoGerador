@@ -65,6 +65,16 @@ for (const width of [1920, 1366, 1024]) {
       const line = `pedida=${font} ${width}px | usada: título=${used.title.join(", ")}; subtítulo=${used.sub.join(", ")}`;
       console.log(`[fonte da marca] ${line}`);
       test.info().annotations.push({ type: "fonte-usada", description: line });
+      // Q01 rev 134: every() de lista vazia é true. Sem fonte informada pelo navegador não há
+      // prova; o caso falha em qualquer máquina, antes de comparar.
+      expect(
+        used.title.length,
+        `o navegador não informou a fonte do título: ${line}`,
+      ).toBeGreaterThan(0);
+      expect(
+        used.sub.length,
+        `o navegador não informou a fonte do subtítulo: ${line}`,
+      ).toBeGreaterThan(0);
       const exact = [...used.title, ...used.sub].every((name) => name === font);
       if (!process.env.CI && !exact) {
         test.skip(true, `fonte ${font} ausente nesta máquina (${line}); o CI é a referência`);
