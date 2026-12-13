@@ -1,3 +1,4 @@
+import { GeneratorCardPreview } from "./GeneratorCardPreview";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 
@@ -445,6 +446,18 @@ export function RegisterGeneratorButton({
                     </div>
                   )}
                 </dl>
+                <div className="mt-4">
+                  <h4 className="mb-2 text-xs font-bold text-muted-foreground">
+                    Prévia do card (sem telemetria até a primeira leitura)
+                  </h4>
+                  <GeneratorCardPreview
+                    name={name.trim()}
+                    tag={effectiveTag}
+                    model={controller}
+                    manufacturer={selectedController?.manufacturer}
+                    mains={mains}
+                  />
+                </div>
                 {isLabReadOnly && !createdId && (
                   <p className="mt-4 rounded-lg border border-alert/40 bg-alert/10 p-3 text-sm text-alert">
                     Homologação LAB: o gerador será cadastrado para diagnóstico somente leitura.
