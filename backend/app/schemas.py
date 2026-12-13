@@ -39,7 +39,9 @@ _COMAP_MARKERS = (
 
 # RCG-09 CR-04: o gate de comando IG4 (ig4_prod/ig4_lab.is_target) exige controller_type COMAP.
 # Reclassificar estes modelos habilitaria START/STOP de IG4 cadastrado pelo formulário quando
-# allowlistado, o que a missão proíbe sem decisão. Por isso mantêm a classificação anterior.
+# allowlistado, e comando sem homologação é proibido. DECISÃO M01 (RCG-09): manter esta exceção
+# e não desacoplar o gate. PENDÊNCIA DO DIRETOR: homologação de comando IG4 em campo. Só depois
+# dela a exceção pode sair. tests/rcg09_cr04_controller_type.py (seção 3) trava a exceção.
 _COMMAND_GATED_BY_CONTROLLER_TYPE = {"ig4 200", "ig4-200", "inteligen4 200", "inteligen 4 200"}
 
 

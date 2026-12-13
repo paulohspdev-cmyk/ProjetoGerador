@@ -76,8 +76,18 @@ assert checked > 200 and changed_type > 0, (checked, changed_type)
 print(f"2) {checked} combinações modelo×transporte: capacidades e alvos de comando idênticos "
       f"no pior caso ({changed_type} reclassificadas): OK")
 
-# 3) IG4 200: o gate de comando IG4 depende de controller_type; classificação mantida
-for model in ("IG4 200", "InteliGen4 200"):
-    assert record(model, "reverse_tcp")["controller_type"] == schemas.legacy_controller_type(model)
-print("3) IG4 200 mantém a classificação anterior (gate IG4 depende dela; decisão ao M01): OK")
+# 3) Exceção travada (decisão M01; pendência do diretor: homologação de comando IG4 em campo).
+#    Os nomes IG4 mantêm exatamente a classificação anterior, qualquer que seja; o nome do
+#    catálogo "IG4 200" (formulário) segue GENERIC, fora dos alvos IG4 e sem START/STOP no pior
+#    caso. Remover a exceção sem a homologação faz esta seção (e a seção 2) falhar.
+for model in ("IG4 200", "InteliGen4 200", "ComAp IG4 200"):
+    assert record(model, "reverse_tcp")["controller_type"] == schemas.legacy_controller_type(model), model
+form_ig4 = record("IG4 200", "reverse_tcp")
+assert form_ig4["controller_type"] == "GENERIC", form_ig4["controller_type"]
+form_ig4.update(id="gen-cr04", rapid_device_num=201, enabled=1)
+assert not ig4_prod.is_target(form_ig4) and not ig4_lab.is_target(form_ig4)
+caps = rapid._effective_capabilities(form_ig4, "online", True)
+assert not caps["start"] and not caps["stop"], caps
+print("3) exceção IG4 travada: classificação anterior; 'IG4 200' do formulário GENERIC, fora dos "
+      "alvos IG4 e sem START/STOP no pior caso (decisão M01; pendência do diretor): OK")
 print("RCG-09 CR-04 controllerType sem mudança de comando: OK")
