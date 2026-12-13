@@ -458,3 +458,12 @@ _cr04 = _cr01_subprocess.run(
 )
 assert _cr04.returncode == 0, _cr04.stdout
 print("controllerType pelo fabricante do pack, comando inalterado (RCG-09 CR-04): OK")
+
+# RCG-09 Fase 2: POR IP (modbus_tcp_direct) sem modem aprovado (processo separado).
+_f2ip = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_f2_direct_ip_no_modem.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _f2ip.returncode == 0, _f2ip.stdout
+print("POR IP sem modem aprovado (RCG-09 Fase 2): OK")

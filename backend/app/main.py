@@ -520,7 +520,12 @@ def generator_create(payload: GeneratorCreate, user: dict = Depends(require_crea
                     f"Nenhum modem aprovado está associado à porta TCP {record.get('listen_port')}."
                 ),
             )
-    elif record.get("transport") in {"modbus_tcp_direct", "rtu_over_tcp"}:
+    elif record.get("transport") == "rtu_over_tcp" or (
+        record.get("transport") == "modbus_tcp_direct" and payload.modemId
+    ):
+        # RCG-09 Fase 2: "POR IP" (modbus_tcp_direct) usa só host/porta no provisionador, sem
+        # modem nem bridge; o modem é opcional e, se informado, validado e vinculado. O gateway
+        # Ethernet (rtu_over_tcp) mantém a exigência.
         try:
             approved_modem = platform_store.require_approved_inventory_modem(payload.modemId)
         except ValueError as exc:
