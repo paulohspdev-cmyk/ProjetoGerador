@@ -22,9 +22,12 @@ PROVISION_SOCKET = os.environ.get("RC_PROVISION_SOCKET", "/run/rc-geradores/prov
 # (RC_PROVISION_OPERATION_TIMEOUT, 300 s em produção). A retirada de ~100 s estourou aqui, o
 # TimeoutError (mensagem vazia) virou "succeeded" e o serviço terminou a retirada sozinho. Agora o
 # cliente espera o prazo do serviço + a carência de encerramento + 30 s, e o estouro é falha 504.
+# RCG-09 CR-06: carência com o MESMO padrão e a mesma faixa do serviço (provision_service:
+# 30 s, 10–120). Antes, 5 s e teto de 60 s: com carência maior no serviço, o cliente desistia
+# antes do encerramento e reportava falha com a operação ainda em curso.
 PROVISION_CLIENT_TIMEOUT = (
     env_float("RC_PROVISION_OPERATION_TIMEOUT", 90.0, 10.0, 3600.0)
-    + env_float("RC_PROVISION_TERMINATE_GRACE", 5.0, 1.0, 60.0)
+    + env_float("RC_PROVISION_TERMINATE_GRACE", 30.0, 10.0, 120.0)
     + 30.0
 )
 

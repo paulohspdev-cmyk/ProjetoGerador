@@ -140,3 +140,12 @@ _fab0115 = _fab0110_subprocess.run(
 )
 assert _fab0115.returncode == 0, _fab0115.stdout
 print("Lifecycle sem sucesso falso (FAB-0115): OK")
+
+# RCG-09 CR-06: prazo do cliente de provisão cobre o pior caso do serviço (processo separado).
+_cr06 = _fab0110_subprocess.run(
+    [_fab0110_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr06_provision_grace.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0110_subprocess.PIPE,
+    stderr=_fab0110_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _cr06.returncode == 0, _cr06.stdout
+print("Prazo do cliente de provisão cobre o serviço (RCG-09 CR-06): OK")

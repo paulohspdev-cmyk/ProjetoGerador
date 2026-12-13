@@ -148,6 +148,7 @@ proc = subprocess.run(
     cwd=Path(__file__).resolve().parents[1], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     text=True, timeout=120,
 )
-assert proc.stdout.strip().splitlines()[-1] == "335.0", proc.stdout
-print("E) prazo do cliente = RC_PROVISION_OPERATION_TIMEOUT 300 + carência 5 + 30 = 335 s: OK")
+# RCG-09 CR-06: a carência do cliente segue a faixa do serviço (10–120 s); 5 vira 10, como lá.
+assert proc.stdout.strip().splitlines()[-1] == "340.0", proc.stdout
+print("E) prazo do cliente = RC_PROVISION_OPERATION_TIMEOUT 300 + carência 10 (5 limitado à faixa do serviço) + 30 = 340 s: OK")
 print("RC Geradores lifecycle sem sucesso falso (FAB-0115): OK")
