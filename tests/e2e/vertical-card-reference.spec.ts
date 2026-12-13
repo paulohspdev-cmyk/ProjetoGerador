@@ -769,7 +769,9 @@ test("card e detalhe bloqueiam comando nos conflitos de comunicação com status
   page,
 }) => {
   await login(page);
-  expect(201).toBe(
+  // 409 só no retry do CI: o asset VERTGATE já foi criado na 1ª tentativa; a busca abaixo
+  // confirma que ele existe (mesma tolerância de VERTTRUTH/VERTINPROG).
+  expect([201, 409]).toContain(
     await createGenerator(page, {
       tag: "VERTGATE",
       controller: "DSE DSE8620 MKII",
