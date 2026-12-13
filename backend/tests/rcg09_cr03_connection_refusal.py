@@ -38,9 +38,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import db  # noqa: E402
 from app.auth import hash_password  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
 
-from app import domain_routes, main  # noqa: E402
+from app import main  # noqa: E402
 from app.main import app  # noqa: E402
 
 db.init_db()
@@ -154,17 +153,18 @@ with TestClient(app) as client:
             if g.get("enabled") and int(g.get("listen_port") or 0) == port
         )
 
-    # contraprova: sem o guard, as duas criações concorrentes gravam framing misto
-    db._GENERATOR_WRITE_GUARDS.remove(domain_routes.connection_write_guard)
+    # contraprova: sem o invariante do banco, as duas criações concorrentes gravam framing misto
+    original_invariant = db._validate_reverse_framing
+    db._validate_reverse_framing = lambda conn, record, previous: None
     try:
         codes, _ = race([
             lambda: create("G-951", "IG4 200", "reverse_tcp", 15404),
             lambda: create("G-952", "InteliGen 200", "reverse_tcp", 15404, unit=2),
         ])
     finally:
-        db.register_generator_write_guard(domain_routes.connection_write_guard)
+        db._validate_reverse_framing = original_invariant
     assert codes == [201, 201] and len(on_port(15404)) == 2, (codes, on_port(15404))
-    print("5a) contraprova: sem o guard, 2 criações concorrentes gravam framing misto: OK")
+    print("5a) contraprova: sem o invariante, 2 criações concorrentes gravam framing misto: OK")
 
     codes, texts = race([
         lambda: create("G-953", "IG4 200", "reverse_tcp", 15405),
@@ -192,7 +192,7 @@ with TestClient(app) as client:
     # reconfiguração: a fila aceitou, o estado mudou depois; a gravação do worker revalida.
     # Porta 15401 tem framing modbus_rtu fixo (G-933/G-935); G-956 (InteliGen 200) é modbus_tcp.
     moved = db.get_generator(b.json()["id"])
-    assert domain_routes._reverse_tcp_framing(moved) != domain_routes._reverse_tcp_framing(
+    assert db.reverse_tcp_framing(moved) != db.reverse_tcp_framing(
         db.get_generator(rtu.json()["id"])
     )
     try:
@@ -201,8 +201,8 @@ with TestClient(app) as client:
             actor="worker", allow_industrial_identity=True,
         )
         raise AssertionError("gravação da reconfiguração deveria ser recusada")
-    except HTTPException as exc:
-        assert exc.status_code == 409 and "framing" in str(exc.detail).lower(), exc.detail
+    except db.GeneratorFramingConflictError as exc:
+        assert "framing" in str(exc).lower(), exc
     assert int(db.get_generator(moved["id"])["listen_port"]) == int(moved["listen_port"])
     print("5d) gravação da reconfiguração recusada na transação; registro intacto: OK")
 

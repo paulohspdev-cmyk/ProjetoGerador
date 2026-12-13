@@ -255,6 +255,8 @@ def actor(user: dict) -> str:
 
 
 def _generator_integrity_detail(exc: sqlite3.IntegrityError) -> str:
+    if isinstance(exc, db.GeneratorFramingConflictError):  # RCG-09 CR-03: motivo já é para o usuário
+        return str(exc)
     detail = str(exc).lower()
     if (
         "idx_generators_reverse_identity_unique" in detail
