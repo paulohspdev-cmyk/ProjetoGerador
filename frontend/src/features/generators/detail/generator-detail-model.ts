@@ -205,6 +205,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
         generatorFrequencyKnown ? frequency : null,
       ]));
   const hasMainsSource = gen.powerTopology !== "genset_only";
+  const mainsShown = hasMainsSource && mainsPresent; // RCG-09 F4: genset_only sem rede
   const mainsToBus = hasMainsSource && mainsKnown && mainsPresent && mcbKnown && mcb;
   const generatorToBus = generatorKnown && generatorPresent && gcbKnown && gcb;
   const busLive = mainsToBus || generatorToBus;
@@ -343,7 +344,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
   const captionOf = (...parts: Array<string | false>) =>
     parts.filter((part): part is string => Boolean(part) && part !== "N/D").join(" · ");
   const phaseCharts: PhaseChart[] = [];
-  if (mainsPresent) {
+  if (mainsShown) {
     const phases = livePhases([
       ["L1", mainsL1],
       ["L2", mainsL2],
@@ -402,7 +403,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
         powerFactor: powerFactor == null ? "" : reading(powerFactor, "", 2),
       }
     : null;
-  const mainsElectrical: ElectricalReadings | null = mainsPresent
+  const mainsElectrical: ElectricalReadings | null = mainsShown
     ? {
         title: "Rede",
         voltages: joinReadings([
@@ -451,17 +452,17 @@ export function buildGeneratorDetailModel(gen: Generator) {
   if (hasMainsSource) parameters.push({ label: "MCB", value: breakerLabel(mcbKnown, mcb) });
   const liveVoltage = generatorPresent
     ? (genL12 ?? genL1)
-    : mainsPresent
+    : mainsShown
       ? (mainsL12 ?? mainsL1)
       : (genL12 ?? genL1);
   if (liveVoltage != null)
     parameters.push({ label: "Tensão", value: reading(liveVoltage, "V", 0) });
-  if (mainsPresent && mainsFrequency != null) {
+  if (mainsShown && mainsFrequency != null) {
     parameters.push({ label: "Frequência da rede", value: reading(mainsFrequency, "Hz", 1) });
   }
   if (generatorPresent && frequency != null) {
     parameters.push({ label: "Frequência do gerador", value: reading(frequency, "Hz", 1) });
-  } else if (!mainsPresent && frequency != null) {
+  } else if (!mainsShown && frequency != null) {
     parameters.push({ label: "Frequência", value: reading(frequency, "Hz", 1) });
   }
   if (nominalPower != null)
