@@ -19,7 +19,12 @@ import {
   GeneratorConnectionFields,
   type RegistrationTransport,
 } from "./GeneratorConnectionFields";
-import { GeneratorEquipmentFields, type CatalogController } from "./GeneratorEquipmentFields";
+import {
+  GeneratorEquipmentFields,
+  powerTopologyFromMains,
+  type CatalogController,
+  type MainsAnswer,
+} from "./GeneratorEquipmentFields";
 import {
   approvedModems as selectApprovedModems,
   modemAdmissionPort,
@@ -56,6 +61,7 @@ export function RegisterGeneratorButton({
   const [tag, setTag] = useState("");
   const [listenPort, setListenPort] = useState("");
   const [modbusUnit, setModbusUnit] = useState("1");
+  const [mains, setMains] = useState<MainsAnswer>("");
   const [advanced, setAdvanced] = useState(false);
   const [catalog, setCatalog] = useState<CatalogController[]>([]);
   const [sites, setSites] = useState<string[]>([]);
@@ -133,6 +139,7 @@ export function RegisterGeneratorButton({
     setTag("");
     setListenPort("");
     setModbusUnit("1");
+    setMains("");
     setAdvanced(false);
     setSaving(false);
     setError(null);
@@ -154,7 +161,7 @@ export function RegisterGeneratorButton({
   const isCatalogRegistration = Boolean(
     selectedController && !selectedController.provisionable && !isLabReadOnly,
   );
-  const canContinueStep1 = Boolean(site.trim() && controller && selectedController);
+  const canContinueStep1 = Boolean(site.trim() && controller && selectedController && mains);
   const canContinueStep2 =
     transportAllowed &&
     (byPort
@@ -205,6 +212,11 @@ export function RegisterGeneratorButton({
       setError("Escolha a unidade e a controladora.");
       return;
     }
+    const powerTopology = powerTopologyFromMains(mains);
+    if (!powerTopology) {
+      setError("Responda se o gerador possui rede elétrica da concessionária.");
+      return;
+    }
     if (!transportAllowed) {
       setError("Esta controladora não homologa a forma de conexão escolhida.");
       return;
@@ -238,6 +250,7 @@ export function RegisterGeneratorButton({
         transport,
         listenPort: effectivePort,
         modbusUnit: effectiveUnit,
+        powerTopology,
         ...(!byPort ? { ip: host.trim() } : {}),
       });
       setCreatedId(created.id);
@@ -355,6 +368,8 @@ export function RegisterGeneratorButton({
                 setController={setController}
                 controllers={gensetCatalog}
                 loading={loading}
+                mains={mains}
+                setMains={setMains}
               />
             )}
 
@@ -399,6 +414,12 @@ export function RegisterGeneratorButton({
                   <div>
                     <dt className="text-xs text-muted-foreground">Controladora</dt>
                     <dd className="font-bold">{controller}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Rede da concessionária</dt>
+                    <dd className="font-bold">
+                      {mains === "sim" ? "SIM (gerador + rede)" : "NÃO (só gerador)"}
+                    </dd>
                   </div>
                   <div>
                     <dt className="text-xs text-muted-foreground">Comunicação</dt>

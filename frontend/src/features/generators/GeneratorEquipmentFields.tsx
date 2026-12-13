@@ -1,3 +1,5 @@
+import { cn } from "@/lib/utils";
+
 export type CatalogController = {
   catalogId?: string;
   manufacturer: string;
@@ -12,6 +14,15 @@ export type CatalogController = {
   transports?: string[] | undefined;
 };
 
+/** RCG-09 Fase 3: resposta explícita; "" = ainda não respondida (não há padrão). */
+export type MainsAnswer = "" | "sim" | "nao";
+
+export function powerTopologyFromMains(answer: MainsAnswer) {
+  if (answer === "sim") return "mains_genset" as const;
+  if (answer === "nao") return "genset_only" as const;
+  return undefined;
+}
+
 export function GeneratorEquipmentFields({
   name,
   setName,
@@ -22,6 +33,8 @@ export function GeneratorEquipmentFields({
   setController,
   controllers,
   loading,
+  mains,
+  setMains,
 }: {
   name: string;
   setName: (value: string) => void;
@@ -32,6 +45,8 @@ export function GeneratorEquipmentFields({
   setController: (value: string) => void;
   controllers: CatalogController[];
   loading: boolean;
+  mains: MainsAnswer;
+  setMains: (value: MainsAnswer) => void;
 }) {
   return (
     <div className="space-y-4">
@@ -83,6 +98,36 @@ export function GeneratorEquipmentFields({
           ))}
         </select>
       </label>
+      <fieldset className="block">
+        <legend className="text-sm font-semibold">Possui rede elétrica da concessionária?</legend>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Define o card: com rede, mostra concessionária e transferência; sem rede, só o gerador.
+        </p>
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          {(
+            [
+              ["sim", "SIM", "Gerador com rede da concessionária"],
+              ["nao", "NÃO", "Só gerador (sem rede)"],
+            ] as const
+          ).map(([value, title, detail]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={mains === value}
+              onClick={() => setMains(value)}
+              className={cn(
+                "rounded-xl border p-3 text-left transition-colors",
+                mains === value
+                  ? "border-primary bg-primary/10"
+                  : "border-border hover:bg-secondary/40",
+              )}
+            >
+              <b className="text-sm">{title}</b>
+              <p className="mt-1 text-xs text-muted-foreground">{detail}</p>
+            </button>
+          ))}
+        </div>
+      </fieldset>
     </div>
   );
 }

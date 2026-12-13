@@ -97,4 +97,31 @@ assert.match(
   "edição: serial só para cadastro antigo",
 );
 console.log("4) edição: POR PORTA / POR IP; gateway/serial só no cadastro antigo: OK");
+// Fase 3: "Possui rede elétrica da concessionária?" é escolha explícita (sem padrão) e grava
+// powerTopology (SIM = mains_genset, NÃO = genset_only); legado "auto" continua na edição.
+const equipment = read("GeneratorEquipmentFields.tsx");
+const eqMod = { exports: {} };
+vm.runInNewContext(
+  ts.transpileModule(equipment, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  }).outputText,
+  { module: eqMod, exports: eqMod.exports, require: () => ({}) },
+);
+assert.equal(eqMod.exports.powerTopologyFromMains("sim"), "mains_genset");
+assert.equal(eqMod.exports.powerTopologyFromMains("nao"), "genset_only");
+assert.equal(eqMod.exports.powerTopologyFromMains(""), undefined);
+assert.match(equipment, /Possui rede elétrica da concessionária\?/);
+assert.match(register, /useState<MainsAnswer>\(""\)/, "a pergunta não pode ter resposta padrão");
+assert.match(register, /canContinueStep1 = Boolean\(.*&& mains\);/, "passo 1 exige a resposta");
+assert.match(register, /powerTopology,\n/, "cadastro não envia powerTopology");
+const dialog = read("GeneratorEditDialog.tsx");
+assert.match(dialog, /powerTopologySource !== "configured"/, "edição ignora o legado automático");
+assert.match(dialog, /configuredMains\(generator\) === "" && \(/, "edição sem opção legada");
+console.log(
+  "5) Fase 3: pergunta da rede explícita no cadastro; SIM/NÃO -> powerTopology; legado auto na edição: OK",
+);
 console.log("RCG-09 cadastro: OK");

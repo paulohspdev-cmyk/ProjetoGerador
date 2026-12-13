@@ -11,10 +11,20 @@ import {
   DialogTrigger,
 } from "@/design-system/ui/dialog";
 import type { Generator } from "@/data/generators";
+import { rcApi } from "@/lib/api";
 import { industrialApi, type LifecycleTransport } from "@/lib/industrial-api";
+import { powerTopologyFromMains, type MainsAnswer } from "./GeneratorEquipmentFields";
 import { ProvisionRecoveryPanel } from "./ProvisionRecoveryPanel";
 import { useGenerators } from "./GeneratorsProvider";
 import { NetworkDiscoveryPanel } from "./NetworkDiscoveryPanel";
+
+/** RCG-09 Fase 3: resposta configurada no cadastro; "" = legado automático (nunca respondida). */
+function configuredMains(generator: Generator): MainsAnswer {
+  if (generator.powerTopologySource !== "configured") return "";
+  if (generator.powerTopology === "mains_genset") return "sim";
+  if (generator.powerTopology === "genset_only") return "nao";
+  return "";
+}
 
 function normalizedTransport(generator: Generator): LifecycleTransport {
   switch (generator.transport) {
@@ -52,6 +62,7 @@ export function GeneratorEditDialog({
   const [fuelCapacityLiters, setFuelCapacityLiters] = useState(
     generator.fuelCapacityConfigured != null ? String(generator.fuelCapacityConfigured) : "",
   );
+  const [mains, setMains] = useState<MainsAnswer>(configuredMains(generator));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,6 +82,7 @@ export function GeneratorEditDialog({
     setFuelCapacityLiters(
       generator.fuelCapacityConfigured != null ? String(generator.fuelCapacityConfigured) : "",
     );
+    setMains(configuredMains(generator));
     setError(null);
   };
 
@@ -159,6 +171,11 @@ export function GeneratorEditDialog({
         fuelCapacityLiters: tankCapacity,
       });
       if (result) throw new Error(result);
+      // Fase 3: a resposta só é gravada quando muda; cadastro legado sem resposta fica "auto".
+      const powerTopology = powerTopologyFromMains(mains);
+      if (powerTopology && mains !== configuredMains(generator)) {
+        await rcApi.generators.update(generator.id, { powerTopology });
+      }
       await refresh();
     } catch (saveError) {
       setSaving(false);
@@ -322,6 +339,21 @@ export function GeneratorEditDialog({
             <span className="mt-1 block text-xs font-normal text-muted-foreground">
               Dado de placa/cadastro. Não informe kVA como kW sem conversão homologada.
             </span>
+          </label>
+
+          <label className="block text-sm font-semibold">
+            Possui rede elétrica da concessionária?
+            <select
+              value={mains}
+              onChange={(event) => setMains(event.target.value as MainsAnswer)}
+              className="mt-2 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm"
+            >
+              {configuredMains(generator) === "" && (
+                <option value="">Não informado (detecção automática)</option>
+              )}
+              <option value="sim">SIM (gerador + rede da concessionária)</option>
+              <option value="nao">NÃO (só gerador)</option>
+            </select>
           </label>
 
           <label className="block text-sm font-semibold">

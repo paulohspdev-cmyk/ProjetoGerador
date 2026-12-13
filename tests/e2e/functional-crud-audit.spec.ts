@@ -374,6 +374,9 @@ test("cadastro registration-only salva e mantém comandos bloqueados", async ({ 
   await dialog.getByLabel("Nome do gerador").fill("Audit Registration Generator");
   await dialog.getByLabel("Unidade").fill("Audit Site");
   await dialog.getByLabel("Controladora").selectOption("InteliCompact NT MINT");
+  // RCG-09 Fase 3: a rede da concessionária é resposta explícita, sem padrão.
+  await expect(dialog.getByRole("button", { name: /Continuar/i })).toBeDisabled();
+  await dialog.getByRole("button", { name: /^SIM/ }).click();
   await dialog.getByRole("button", { name: /Continuar/i }).click();
 
   await expect(dialog.getByText("Configuração automática", { exact: true })).toBeVisible();
