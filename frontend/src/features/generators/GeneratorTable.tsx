@@ -112,6 +112,8 @@ function MobileRow({ items }: { items: Generator[] }) {
                 status={gen.status}
                 telemetryStale={gen.telemetryStale}
                 communicating={gen.communicating}
+                communication={gen.communication}
+                enabled={gen.enabled}
               />
             </div>
 
@@ -236,6 +238,8 @@ export function GeneratorTable({ items }: { items: Generator[] }) {
                       status={gen.status}
                       telemetryStale={gen.telemetryStale}
                       communicating={gen.communicating}
+                      communication={gen.communication}
+                      enabled={gen.enabled}
                     />
                   </td>
                   <td className={cn("num px-2 py-2 font-bold", modeClass(gen.mode, modeKnown))}>
