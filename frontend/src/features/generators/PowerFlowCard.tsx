@@ -384,6 +384,9 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
 
   const displayStatus = generatorDisplayStatus(gen);
   const online = isGeneratorConnected(gen);
+  // RCG-09 CR-05: vínculo sem 1ª amostra é neutro, nunca "sem comunicação". Comparado como
+  // string porque o estado entra em GeneratorState no PR de semântica (3/3).
+  const awaiting = (state as string) === "aguardando_comunicacao";
   // FAB-0126 (8): vocabulário único de estado, com o motivo logo abaixo.
   const statusText =
     displayStatus === "stale"
@@ -398,14 +401,16 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
               ? "SEM VÍNCULO"
               : state === "nd"
                 ? "ESTADO N/D"
-                : "SEM COMUNICAÇÃO";
+                : awaiting
+                  ? "AGUARDANDO COMUNICAÇÃO"
+                  : "SEM COMUNICAÇÃO";
   const statusReason = generatorStateReason(gen);
   const statusClass =
     state === "comunicando_alarme"
       ? "is-alert"
       : state === "online"
         ? "is-online"
-        : state === "retirado" || state === "nao_configurado" || state === "nd"
+        : state === "retirado" || state === "nao_configurado" || state === "nd" || awaiting
           ? "is-unconfigured"
           : "is-offline";
   const modeLabel = headerMode(gen.mode, modeKnown);
