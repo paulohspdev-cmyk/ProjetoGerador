@@ -55,7 +55,10 @@ async function createGenerator(
         rapidDeviceNum: body.rapidDeviceNum,
       }),
     });
-    if (body.tag === "VERTTRUTH" && !response.ok) throw new Error(await response.text());
+    // 409 = asset da tentativa anterior (retry do CI no mesmo banco): o teste reaproveita e
+    // confere a linha pela TAG; qualquer outra falha interrompe.
+    if (body.tag === "VERTTRUTH" && !response.ok && response.status !== 409)
+      throw new Error(await response.text());
     return response.status;
   }, payload);
 }
@@ -427,7 +430,7 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
   page,
 }) => {
   await login(page);
-  expect(201).toBe(
+  expect([201, 409]).toContain(
     await createGenerator(page, {
       tag: "VERTTRUTH",
       controller: "DSE DSE8620 MKII",
@@ -439,6 +442,7 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
   const response = await page.request.get("/api/generators");
   expect(response.ok()).toBe(true);
   const rows = await response.json();
+  expect(rows.some((gen: Record<string, unknown>) => gen.tag === "VERTTRUTH")).toBe(true);
   let simulatedRpm = 0;
   await page.route("**/api/generators", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
@@ -640,7 +644,7 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
   page,
 }) => {
   await login(page);
-  expect(201).toBe(
+  expect([201, 409]).toContain(
     await createGenerator(page, {
       tag: "VERTINPROG",
       controller: "DSE DSE8620 MKII",
