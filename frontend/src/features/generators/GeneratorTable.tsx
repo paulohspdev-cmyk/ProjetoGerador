@@ -108,7 +108,11 @@ function MobileRow({ items }: { items: Generator[] }) {
                   {gen.tag} · {gen.controller} · {gen.site}
                 </p>
               </div>
-              <StatusPill status={gen.status} telemetryStale={gen.telemetryStale} />
+              <StatusPill
+                status={gen.status}
+                telemetryStale={gen.telemetryStale}
+                communicating={gen.communicating}
+              />
             </div>
 
             <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
@@ -228,7 +232,11 @@ export function GeneratorTable({ items }: { items: Generator[] }) {
                     </div>
                   </td>
                   <td className="px-2 py-2">
-                    <StatusPill status={gen.status} telemetryStale={gen.telemetryStale} />
+                    <StatusPill
+                      status={gen.status}
+                      telemetryStale={gen.telemetryStale}
+                      communicating={gen.communicating}
+                    />
                   </td>
                   <td className={cn("num px-2 py-2 font-bold", modeClass(gen.mode, modeKnown))}>
                     {modeKnown ? gen.mode : "N/D"}
