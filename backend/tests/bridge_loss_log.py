@@ -15,8 +15,18 @@ os.environ["RC_RAPID_REQUIRE_ALLOWLIST"] = "0"
 for _name in [k for k in os.environ if k.startswith("RC_RAPID_REMOTE_ALLOWED_CIDRS")]:
     os.environ.pop(_name)
 os.environ.pop("RC_BRIDGE_LOSS_LOG_SUMMARY", None)
+import tempfile  # noqa: E402
+
+_tmp = tempfile.TemporaryDirectory(prefix="rc-bridge-loss-log-")
+os.environ["RC_DATA_DIR"] = _tmp.name
+os.environ["RC_DB_FILE"] = os.path.join(_tmp.name, "bridge-loss-log.db")
 
 from app import bridge, bridge_runtime as rt  # noqa: E402
+from app import config as _config  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+# RCG-08 F05-01: banco do teste isolado, nunca o padrão /var/lib (D:/var no Windows).
+assert _Path(_config.DB_FILE).resolve().is_relative_to(_Path(_tmp.name).resolve()), _config.DB_FILE
 
 assert rt.LOSS_LOG_SUMMARY_SECONDS == 600
 READ = bridge.read_holding_pdu(100, 1)
