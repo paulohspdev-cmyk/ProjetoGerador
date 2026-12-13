@@ -46,6 +46,7 @@ from .config import (
 from .command_outcome import command_dispatch_failure, finalize_command
 from .control import COMMAND_ACTIONS, send_homologated_command
 from .diagnostics import system_diagnostics
+from .domain_routes import queue_provision_on_create
 from .domain_routes import router as domain_router
 from .extra_routes import router as extra_router
 from .ops_schemas import (
@@ -537,7 +538,8 @@ def generator_create(payload: GeneratorCreate, user: dict = Depends(require_crea
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     domain_store.sync_legacy_generators()
-    return overlay_generators([created])[0]
+    provision = queue_provision_on_create(created, user)
+    return {**overlay_generators([created])[0], **provision}
 
 
 def _require_modem_link_allowed(modem_id: str, generator: dict) -> None:

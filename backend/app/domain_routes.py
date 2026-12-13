@@ -363,6 +363,8 @@ def generator_lifecycle(generator_id: str, user: dict = Depends(require_view)):
         "binding": binding,
         "industrialStateConsistent": consistent,
         "canDeleteSafely": binding is None and consistent,
+        # RCG-09 CR-02: "" = o Controller Pack permite provisionar; texto = motivo da recusa.
+        "provisionRefusal": pack_refusal(generator),
     }
 
 
@@ -682,7 +684,43 @@ def generator_provision(
 ):
     if payload.confirmation.strip().upper() != "PROVISION":
         raise HTTPException(status_code=422, detail="Confirmação deve ser PROVISION")
+    return queue_generator_provision(generator_id, payload, user)
+
+
+def queue_generator_provision(generator_id: str, payload: ProvisionRequest, user: dict) -> dict:
+    """RCG-09 CR-02: provisão idempotente por gerador.
+
+    Com uma provisão já na fila ou em execução (por exemplo, a enfileirada pelo cadastro),
+    devolve essa operação: "tentar novamente" não duplica nem recebe 409. Outra operação
+    ativa (desprovisionar, reconfigurar, retirar) continua recusada pela fila com 409.
+    """
+    active = platform_store.get_active_lifecycle_operation(generator_id)
+    if active and active["kind"] == "provision":
+        return active
     return _queue_lifecycle_operation(generator_id, "provision", payload, user)
+
+
+def queue_provision_on_create(generator: dict, user: dict) -> dict:
+    """RCG-09 CR-02: o cadastro enfileira a provisão no backend, sem depender do navegador.
+
+    Só com Controller Pack production e transporte homologado (pack_refusal vazio) e cadastro
+    ativo. Serial fica de fora: baud/paridade/stop bits são gravados depois do cadastro, e a
+    provisão é pedida em seguida. Devolve provisionOperation e provisionRefusal; falha ao
+    enfileirar não desfaz o cadastro e fica em provisionError (a recuperação é pela edição).
+    """
+    refusal = pack_refusal(generator)
+    result: dict = {"provisionOperation": None, "provisionRefusal": refusal}
+    if refusal or generator.get("transport") == "modbus_rtu_serial":
+        return result
+    if generator.get("enabled") in (0, False):
+        return result
+    try:
+        result["provisionOperation"] = queue_generator_provision(
+            generator["id"], ProvisionRequest(confirmation="PROVISION"), user
+        )
+    except HTTPException as exc:
+        result["provisionError"] = str(exc.detail)
+    return result
 
 
 @router.post(

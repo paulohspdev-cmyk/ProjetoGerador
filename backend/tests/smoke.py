@@ -227,7 +227,10 @@ with TestClient(app) as client:
         ),
         202,
     ).json()
-    assert operation["operationId"] == "op-smoke-http-0001"
+    # RCG-09 CR-02: o cadastro já enfileirou a provisão; pedir de novo devolve a mesma
+    # operação (idempotente), sem criar "op-smoke-http-0001".
+    assert queued_generator["provisionOperation"]["operationId"] == operation["operationId"]
+    assert operation["operationId"] != "op-smoke-http-0001"
     assert operation["status"] == "queued"
     operation_status = expect(
         client.get(
@@ -428,3 +431,12 @@ _cr01 = _cr01_subprocess.run(
 )
 assert _cr01.returncode == 0, _cr01.stdout
 print("Cadastro sem rapid_device_num órfão (RCG-09 CR-01): OK")
+
+# RCG-09 CR-02: o cadastro enfileira a provisão e provisionar é idempotente (processo separado).
+_cr02 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr02_auto_provision.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr02.returncode == 0, _cr02.stdout
+print("Provisão enfileirada pelo cadastro e idempotente (RCG-09 CR-02): OK")
