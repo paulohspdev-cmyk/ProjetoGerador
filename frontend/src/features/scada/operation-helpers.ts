@@ -1,4 +1,4 @@
-import { generatorDisplayStatus, type Generator } from "@/data/generators";
+import { generatorDisplayStatus, userMessage, type Generator } from "@/data/generators";
 
 export function fmt(n: number, d = 1) {
   return Number.isFinite(n) ? n.toFixed(d).replace(".", ",") : "N/D";
@@ -47,10 +47,12 @@ export function realAlarms(
         gen: g.tag,
         site: g.site,
         severity: "falha",
-        message:
+        // FAB-0126 (5): texto para o operador, não o código técnico (COMM_LOSS etc.).
+        message: userMessage(
           status === "stale"
             ? "Telemetria expirada · última leitura não é atual"
             : g.lastError?.trim() || "Comunicação/telemetria indisponível",
+        ),
         since: "estado atual",
       });
     } else if (status === "alerta") {
@@ -59,8 +61,9 @@ export function realAlarms(
         gen: g.tag,
         site: g.site,
         severity: "alarme",
-        message:
+        message: userMessage(
           g.lastError?.trim() || "Controlador reporta estado de alerta; causa específica N/D",
+        ),
         since: "estado atual",
       });
     }

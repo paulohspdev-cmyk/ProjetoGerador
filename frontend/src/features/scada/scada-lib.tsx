@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Cable, FlaskConical, Info, Layers, Library, Package, Settings, Tags } from "lucide-react";
 
-import { isGeneratorConnected } from "@/data/generators";
+import { generatorStateCounts } from "@/data/generators";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
 import { useTheme } from "@/layout/ThemeProvider";
 import { channelAccessLabel, lifecycleLabel, metricLabel } from "./system-labels";
@@ -13,6 +13,7 @@ import {
 } from "@/lib/api";
 import { useScadaOps } from "./ScadaOpsProvider";
 import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats, Tone } from "./kit";
+import { RapidDevicesTable } from "./rapid-devices-table";
 
 type CatalogController = {
   catalogId: string;
@@ -233,8 +234,10 @@ export function RapidScadaScreen() {
     null,
   );
   const services = data?.services.filter((s) => s.id.toLowerCase().includes("scada")) ?? [];
-  const connected = generators.filter((g) => isGeneratorConnected(g)).length;
-  const offline = Math.max(0, generators.length - connected);
+  // FAB-0126 (4/14): contagem única (generatorStateCounts), igual em todas as telas.
+  const fieldCounts = generatorStateCounts(generators);
+  const connected = fieldCounts.online + fieldCounts.comunicando_alarme;
+  const offline = fieldCounts.sem_comunicacao;
   return (
     <ScreenBody>
       <Stats
@@ -270,6 +273,7 @@ export function RapidScadaScreen() {
       />
       <Panel title="Motor de telemetria">
         <RemoteState loading={loading} error={error} empty={!data} />
+        <RapidDevicesTable devices={data?.rapid.devices} />
         {!!services.length && (
           <ScadaTable
             rows={services}
@@ -303,8 +307,10 @@ export function DiagnosticScreen() {
     () => rcApi.system.diagnostics(),
     null,
   );
-  const connected = generators.filter((g) => isGeneratorConnected(g)).length;
-  const offline = Math.max(0, generators.length - connected);
+  // FAB-0126 (4/14): contagem única (generatorStateCounts), igual em todas as telas.
+  const fieldCounts = generatorStateCounts(generators);
+  const connected = fieldCounts.online + fieldCounts.comunicando_alarme;
+  const offline = fieldCounts.sem_comunicacao;
   const hasFieldData = generatorsReady && generators.length > 0;
   const fieldTone = !hasFieldData
     ? "text-muted-foreground"
