@@ -140,13 +140,16 @@ with TestClient(app) as client:
                 "transport": "reverse_tcp",
                 "listenPort": 15001,
                 "modbusUnit": 2,
-                "rapidDeviceNum": 200,
             },
         ),
         201,
     ).json()
     assert generator["tag"] == "GEN001"
-    assert generator["rapidDeviceNum"] == 200
+    # RCG-09 CR-01: o número do Rapid é do provisionamento, não do cadastro. O smoke representa
+    # o runtime provisionado como o provisionador o deixa: número no banco (abaixo) e binding vivo.
+    assert not generator.get("rapidDeviceNum")
+    db.update_generator(generator["id"], {"rapid_device_num": 200}, actor="rapid-provisioner")
+    generator["rapidDeviceNum"] = 200
 
     # CAD-13: PATCH genérico nunca pode alterar o estado de habilitação,
     # mesmo que o usuário possua permissão de edição cadastral.
@@ -413,3 +416,15 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Backup da configuração Rapid Server/Web/Agent (FAB-0109): OK")
+
+# RCG-09 CR-01: cadastro não grava rapid_device_num sem binding (processo separado).
+import subprocess as _cr01_subprocess  # noqa: E402
+import sys as _cr01_sys  # noqa: E402
+
+_cr01 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr01_device_num.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr01.returncode == 0, _cr01.stdout
+print("Cadastro sem rapid_device_num órfão (RCG-09 CR-01): OK")
