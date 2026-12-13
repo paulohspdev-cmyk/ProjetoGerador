@@ -467,3 +467,12 @@ _f2ip = _cr01_subprocess.run(
 )
 assert _f2ip.returncode == 0, _f2ip.stdout
 print("POR IP sem modem aprovado (RCG-09 Fase 2): OK")
+
+# RCG-09 Fase 7: as 8 combinações de cadastro pela API, com falha, recuperação e edição.
+_f7 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_f7_combinations.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _f7.returncode == 0, _f7.stdout
+print("8 combinações de cadastro pela API (RCG-09 Fase 7): OK")
