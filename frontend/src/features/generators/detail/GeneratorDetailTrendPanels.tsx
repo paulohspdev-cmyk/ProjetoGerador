@@ -59,6 +59,7 @@ export function HistoryPanel({
   configuredTrendMetrics,
   trendErrors,
   loading,
+  unavailableReason,
 }: {
   title: string;
   subtitle?: string | undefined;
@@ -67,6 +68,7 @@ export function HistoryPanel({
   configuredTrendMetrics: Set<string>;
   trendErrors: Record<string, string>;
   loading: boolean;
+  unavailableReason?: string | undefined;
 }) {
   const rows = mergeTrendRows(series, trends);
   const hasConfigured = series.some((item) => configuredTrendMetrics.has(item.key));
@@ -147,11 +149,13 @@ export function HistoryPanel({
           </ResponsiveContainer>
         ) : (
           <div className="grid h-full place-items-center px-3 text-center text-[10px] text-muted-foreground">
-            {error
-              ? "Histórico temporariamente indisponível"
-              : hasConfigured
-                ? "Sem pontos definidos nas últimas 24h"
-                : "Canal histórico não provisionado nesta controladora"}
+            {unavailableReason
+              ? unavailableReason
+              : error
+                ? "Histórico temporariamente indisponível"
+                : hasConfigured
+                  ? "Sem pontos definidos nas últimas 24h"
+                  : "Canal histórico não provisionado nesta controladora"}
           </div>
         )}
       </div>
