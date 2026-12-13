@@ -1,8 +1,11 @@
 import hashlib
+import ipaddress
 import json
+import re
 import os
 import secrets
 import time
+import urllib.parse
 import uuid
 
 from . import db, traffic_store
@@ -949,11 +952,54 @@ def enqueue_notification(
 
 
 _SENSITIVE_NOTIFICATION_TYPES = {"auth.password_reset"}
+# RCG-08 F11-01: URLs de webhook podem trazer segredo no usuário:senha, no caminho, em ;params, na
+# query ou no fragmento (Slack, Teams...). GET /api/notifications é aberto ao perfil visualização.
+# Cada URL do texto é reconstruída a partir do parse, só com esquema + host + porta; a string nunca
+# é recortada. Qualquer falha de parse, esquema inesperado ou host vazio vira "[URL oculta]".
+_URL_CANDIDATE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s]*")
+_URL_HIDDEN = "[URL oculta]"
+_HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
+
+
+def _safe_url(candidate: str) -> str:
+    trailer = ""
+    while candidate and candidate[-1] in ":;,.)":
+        trailer = candidate[-1] + trailer
+        candidate = candidate[:-1]
+    try:
+        parts = urllib.parse.urlsplit(candidate)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return _URL_HIDDEN + trailer
+    if scheme not in ("http", "https") or not host:
+        return _URL_HIDDEN + trailer
+    if ":" in host or host.replace(".", "").isdigit():
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return _URL_HIDDEN + trailer
+    elif not _HOSTNAME.fullmatch(host):
+        return _URL_HIDDEN + trailer
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc += f":{port}"
+    after_host = candidate.split("://", 1)[1]
+    has_more = after_host != parts.netloc or bool(parts.path or parts.query or parts.fragment)
+    return f"{scheme}://{netloc}" + ("/…" if has_more or "@" in parts.netloc else "") + trailer
+
+
+def _redact_urls(text: str) -> str:
+    return _URL_CANDIDATE.sub(lambda m: _safe_url(m.group(0)), text or "")
 
 
 def _public_notification(row) -> dict:
     item = _row(row)
     item.pop("claim_token", None)
+    for key in ("destination", "last_error"):
+        if isinstance(item.get(key), str):
+            item[key] = _redact_urls(item[key])
     if item.get("event_type") in _SENSITIVE_NOTIFICATION_TYPES:
         # Security delivery payloads may contain one-time credentials. They are
         # intentionally never exposed through operational notification APIs.
