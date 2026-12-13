@@ -5,6 +5,7 @@ import { useAuth } from "@/features/auth/AuthProvider";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
 import { rcApi, type OpsClient, type OpsSite } from "@/lib/api";
 import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats, Tone } from "./kit";
+import { isGeneratorOnline } from "@/data/generators";
 
 function ErrorBox({ message }: { message: string }) {
   if (!message) return null;
@@ -387,7 +388,8 @@ export function UnitsScreen() {
         return {
           ...site,
           total: gens.length,
-          online: gens.filter((g) => g.status === "online").length,
+          // R95-01: online só com comunicação comprovada (regra única)
+          online: gens.filter((g) => isGeneratorOnline(g)).length,
         };
       }),
     [generators, rows],

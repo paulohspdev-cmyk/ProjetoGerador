@@ -313,10 +313,28 @@ export type BridgeDiagnostics = {
       }
     | undefined;
 };
+export type RapidDeviceState = {
+  line: number | null;
+  device: number;
+  generatorId: string | null;
+  generator: string;
+  status: "running" | "stopped" | "unknown";
+  rapidStatus: string | null;
+  sessionAt: number | null;
+  detail: string;
+};
+
 export type SystemDiagnostics = {
   ok: boolean;
   services: ServiceHealth[];
-  rapid: { bindingsExists: boolean; readerExists: boolean; commConfigExists: boolean };
+  rapid: {
+    bindingsExists: boolean;
+    readerExists: boolean;
+    commConfigExists: boolean;
+    /** FAB-0126 (14): estado real de cada linha/device Rapid vinculado (backend novo). */
+    devices?: RapidDeviceState[];
+    stoppedDevices?: number;
+  };
   bridge: BridgeDiagnostics;
   host: {
     loadAverage: number[];

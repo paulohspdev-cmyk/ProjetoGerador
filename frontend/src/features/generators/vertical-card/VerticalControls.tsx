@@ -29,6 +29,7 @@ export function VerticalControls({
   canOperate,
   canStart,
   canStop,
+  blockReason = "",
   busy,
   onCommand,
 }: {
@@ -38,6 +39,8 @@ export function VerticalControls({
   canOperate: boolean;
   canStart: boolean;
   canStop: boolean;
+  /** FAB-0126: motivo quando os comandos estão indisponíveis (ex.: gerador sem comunicação). */
+  blockReason?: string;
   busy: IndustrialCommandAction | null;
   onCommand: (action: IndustrialCommandAction) => void;
 }) {
@@ -53,6 +56,7 @@ export function VerticalControls({
         className="vref-flow-html-btn start"
         disabled={!canStart || busy !== null}
         aria-label="START"
+        title={canStart ? "Partir o gerador" : blockReason || "Partida indisponível agora"}
         onClick={() => canStart && onCommand("start")}
       >
         {busy === "start" ? "…" : "START"}
@@ -62,10 +66,16 @@ export function VerticalControls({
         className="vref-flow-html-btn stop"
         disabled={!canStop || busy !== null}
         aria-label="STOP"
+        title={canStop ? "Parar o gerador" : blockReason || "Parada indisponível agora"}
         onClick={() => canStop && onCommand("stop")}
       >
         {busy === "stop" ? "…" : "STOP"}
       </button>
+      {blockReason ? (
+        <p className="vref-command-blocked" role="note">
+          {blockReason}
+        </p>
+      ) : null}
     </div>
   );
 
@@ -82,7 +92,7 @@ export function VerticalControls({
             title={
               canManual
                 ? "Comando Manual homologado para esta controladora"
-                : "Comando ainda não homologado para esta controladora"
+                : blockReason || "Comando ainda não homologado para esta controladora"
             }
             onClick={() => canManual && onCommand("manual")}
           >
@@ -97,7 +107,7 @@ export function VerticalControls({
             title={
               canAuto
                 ? "Comando Automático homologado para esta controladora"
-                : "Comando ainda não homologado para esta controladora"
+                : blockReason || "Comando ainda não homologado para esta controladora"
             }
             onClick={() => canAuto && onCommand("auto")}
           >
@@ -131,7 +141,7 @@ export function VerticalControls({
         title={
           available
             ? `Comando ${label} homologado para esta controladora`
-            : "Comando ainda não homologado para esta controladora"
+            : blockReason || "Comando ainda não homologado para esta controladora"
         }
         onClick={() => action && available && onCommand(action)}
       >

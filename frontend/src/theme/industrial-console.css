@@ -257,6 +257,17 @@ html:not(.dark) .rc-sidebar {
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
 }
 
+/* RCG-08 F08-01: abaixo de 1100px o painel não é uma grade de tela única; o aviso de falha
+   parcial entra no fluxo (entre o cabeçalho e os indicadores) em vez de cobrir os números. */
+@media (max-width: 1099px) {
+  .rc-decision-toast {
+    position: static;
+    width: auto;
+    margin: 0 0 8px;
+    box-shadow: none;
+  }
+}
+
 @media (min-width: 1100px) {
   .rc-decision-screen.rc-screen-body {
     display: grid;

@@ -413,6 +413,8 @@ export function OperationCenter() {
                   status={generator.status}
                   telemetryStale={generator.telemetryStale}
                   communicating={generator.communicating}
+                  communication={generator.communication}
+                  enabled={generator.enabled}
                 />
               </div>
             ))}
