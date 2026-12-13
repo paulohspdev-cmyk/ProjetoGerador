@@ -95,7 +95,7 @@ assert.ok(!equipment.powerTopologyFromMains(""), "sem resposta não pode virar t
 console.log("1) cadastro: SIM -> mains_genset, NÃO -> genset_only, sem resposta bloqueia: OK");
 
 const SCENARIOS = {
-  online: {},
+  online: { telemetryStale: false },
   desconectado: { communicating: false, communication: "offline", status: "offline" },
   "telemetria antiga": { telemetryStale: true, dataAgeSeconds: 86400 },
 };
@@ -135,7 +135,9 @@ for (const controllerType of ["DSE", "ComAp"]) {
           packRefusal: "",
           operation: "succeeded",
           channelsBound: 40,
+          industrialStateConsistent: true,
           telemetry: {
+            status: g.status,
             lastTelemetryAt: g.lastTelemetryAt,
             telemetryStale: g.telemetryStale,
             communicating: g.communicating,
@@ -161,9 +163,12 @@ const step = (operation, channelsBound, telemetry) =>
     packRefusal: "",
     operation,
     channelsBound,
+    industrialStateConsistent: true,
     telemetry,
   }).state;
 const live = {
+  status: "online",
+  telemetryStale: false,
   lastTelemetryAt: now,
   communicating: true,
   communication: "online",
