@@ -15,10 +15,13 @@ import logging
 import json
 from pathlib import Path
 
+from .config import DATA_DIR
 from .env_values import env_float
 
 LOG = logging.getLogger("rc.ibcom_web")
-_STATUS_FILE = Path(os.environ.get("RC_IBCOM_WEB_STATUS_FILE", "/var/lib/rc-geradores/ibcom-web-status.json"))
+# RCG-08 F10-02: o padrão segue RC_DATA_DIR (em produção, /var/lib/rc-geradores, o mesmo caminho de
+# antes); assim, um teste com RC_DATA_DIR temporário não grava no diretório real.
+_STATUS_FILE = Path(os.environ.get("RC_IBCOM_WEB_STATUS_FILE", str(DATA_DIR / "ibcom-web-status.json")))
 
 # FAB-0109 M16: valores do ambiente finitos e limitados (env_float).
 _CACHE_TTL = env_float("RC_IBCOM_WEB_CACHE_TTL", 5.0, 3.0, 300.0)
