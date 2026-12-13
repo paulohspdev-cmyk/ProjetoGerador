@@ -9,7 +9,7 @@ import { metricNumber } from "@/features/generators/generator-metrics";
 import { OperationalMap } from "./OperationalMap";
 import { useScadaOps } from "./ScadaOpsProvider";
 import { Panel, Pill, ScreenBody, Stats } from "./kit";
-import { fmt, realAlarms } from "./operation-helpers";
+import { communicatingAlarmReason, fmt, realAlarms } from "./operation-helpers";
 
 export function OperationCenter() {
   const {
@@ -408,6 +408,11 @@ export function OperationCenter() {
                   <span className="block truncate text-[10px] text-muted-foreground">
                     {generator.ip || generator.transport || "Endpoint N/D"}
                   </span>
+                  {communicatingAlarmReason(generator) && (
+                    <span className="block break-words text-[10px] text-alert">
+                      {communicatingAlarmReason(generator)}
+                    </span>
+                  )}
                 </div>
                 <StatusPill
                   status={generator.status}
@@ -415,6 +420,7 @@ export function OperationCenter() {
                   communicating={generator.communicating}
                   communication={generator.communication}
                   enabled={generator.enabled}
+                  reason={communicatingAlarmReason(generator) || undefined}
                 />
               </div>
             ))}

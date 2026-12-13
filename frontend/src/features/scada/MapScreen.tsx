@@ -8,6 +8,7 @@ import { metricNumber } from "@/features/generators/generator-metrics";
 import { rcApi, type OpsSite } from "@/lib/api";
 import { OperationalMap, type OperationalMapSite } from "./OperationalMap";
 import { Panel, Pill, ScadaTable, ScreenBody, Stats } from "./kit";
+import { communicatingAlarmReason } from "./operation-helpers";
 
 function siteStatus(row: { total: number; online: number; offline: number; alert: number }) {
   if (!row.total) return "empty" as const;
@@ -323,7 +324,7 @@ export function MapScreen() {
                   {selected.gens.slice(0, 6).map((generator) => (
                     <div
                       key={generator.id}
-                      className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 py-2 text-xs"
+                      className="grid grid-cols-[minmax(4.5rem,1fr)_auto_auto] items-center gap-2 py-2 text-xs"
                     >
                       <b className="truncate">{generator.tag}</b>
                       <StatusPill
@@ -332,13 +333,19 @@ export function MapScreen() {
                         communicating={generator.communicating}
                         communication={generator.communication}
                         enabled={generator.enabled}
+                        reason={communicatingAlarmReason(generator) || undefined}
                       />
-                      <span className="num min-w-16 text-right text-muted-foreground">
+                      <span className="num min-w-12 text-right text-muted-foreground">
                         {(() => {
                           const load = metricNumber(generator, "power_kw", generator.load);
                           return load == null ? "N/D" : `${load.toFixed(0)} kW`;
                         })()}
                       </span>
+                      {communicatingAlarmReason(generator) && (
+                        <span className="col-span-3 break-words text-[10px] text-alert">
+                          {communicatingAlarmReason(generator)}
+                        </span>
+                      )}
                     </div>
                   ))}
                   {!selected.gens.length && (

@@ -1,7 +1,22 @@
-import { generatorDisplayStatus, userMessage, type Generator } from "@/data/generators";
+import {
+  generatorDisplayStatus,
+  generatorState,
+  generatorStateReason,
+  userMessage,
+  type Generator,
+} from "@/data/generators";
 
 export function fmt(n: number, d = 1) {
   return Number.isFinite(n) ? n.toFixed(d).replace(".", ",") : "N/D";
+}
+
+/**
+ * FAB-0129 (PR #371): motivo do alarme (page 154 ou classe do bitfield, via alarmState) de um
+ * gerador que COMUNICA com leitura atual. Nos outros estados (stale, sem comunicação, N/D)
+ * devolve "": leitura antiga nunca aparece como alarme ativo.
+ */
+export function communicatingAlarmReason(g: Generator): string {
+  return generatorState(g) === "comunicando_alarme" ? generatorStateReason(g) : "";
 }
 
 export function hasMetric(g: Generator, key: string) {
