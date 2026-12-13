@@ -27,10 +27,12 @@ function load(path, deps = {}) {
   return module.exports;
 }
 const root = "frontend/src/features/generators/";
-const m = load(root + "activation-progress.ts");
+const generatorsData = load("frontend/src/data/generators.ts");
+const m = load(root + "activation-progress.ts", { "@/data/generators": generatorsData });
 
 const now = 1_700_000_000;
 const live = {
+  status: "online",
   lastTelemetryAt: now,
   telemetryStale: false,
   communicating: true,
@@ -42,6 +44,7 @@ const base = {
   packRefusal: "",
   operation: "succeeded",
   channelsBound: 42,
+  industrialStateConsistent: true,
   telemetry: live,
 };
 const run = (patch) => m.activationProgress({ ...base, ...patch });
@@ -129,9 +132,14 @@ const cases = [
     "done,done,done,done,done,done,done",
   ],
   [
-    { telemetry: { ...live, communication: "degraded" } },
+    { telemetry: { ...live, status: "alerta" } },
     "comunicando_com_alarme",
     "done,done,done,done,done,done,done",
+  ],
+  [
+    { telemetry: { ...live, communication: "degraded" } },
+    "sem_comunicacao",
+    "done,done,done,done,done,done,failed",
   ],
   [
     { telemetry: { ...live, telemetryStale: true } },
@@ -145,8 +153,8 @@ const cases = [
   ],
   [
     { telemetry: { ...live, communicating: undefined } },
-    "sem_comunicacao",
-    "done,done,done,done,done,done,failed",
+    "aguardando_comunicacao",
+    "done,done,done,done,done,done,active",
   ],
 ];
 for (const [patch, state, steps] of cases) {
@@ -156,6 +164,66 @@ for (const [patch, state, steps] of cases) {
 }
 console.log(
   "3) cada estado com seus passos: recusa do pack, provisão, falha, canais, 1ª amostra, comunicação, alarme, antiga/offline: OK",
+);
+
+// 3b) Q01 rev 124: matriz campo a campo. Cada campo ausente, desconhecido ou negativo, com
+//     todo o resto "online", NUNCA dá Online. Ausente/desconhecido = Aguardando comunicação;
+//     negativo = Sem comunicação (mesma regra da RCG-08, generatorState).
+const WAIT = "aguardando_comunicacao";
+const NO_COMM = "sem_comunicacao";
+const telemetryMatrix = [
+  ["status ausente", { status: undefined }, WAIT],
+  ["status nao_configurado", { status: "nao_configurado" }, WAIT],
+  ["status offline", { status: "offline" }, NO_COMM],
+  ["communicating ausente", { communicating: undefined }, WAIT],
+  ["communicating null", { communicating: null }, WAIT],
+  ["communicating false", { communicating: false }, NO_COMM],
+  ["communication ausente", { communication: undefined }, WAIT],
+  ["communication null", { communication: null }, WAIT],
+  ["communication unknown", { communication: "unknown" }, WAIT],
+  ["communication nao_configurado", { communication: "nao_configurado" }, WAIT],
+  ["communication offline", { communication: "offline" }, NO_COMM],
+  ["communication degraded", { communication: "degraded" }, NO_COMM],
+  ["stale ausente", { telemetryStale: undefined }, WAIT],
+  ["stale true", { telemetryStale: true }, NO_COMM],
+];
+for (const [name, patch, expected] of telemetryMatrix) {
+  const p = run({ telemetry: { ...live, ...patch } });
+  assert.equal(p.state, expected, name);
+  assert.notEqual(p.steps[6].status, "done", `${name}: passo 7 não pode concluir`);
+}
+for (const [name, value] of [
+  ["consistência ausente", undefined],
+  ["consistência null", null],
+]) {
+  assert.equal(run({ industrialStateConsistent: value }).state, WAIT, name);
+}
+assert.equal(run({ industrialStateConsistent: false }).state, "falha_configuracao");
+// contraprova exata do Q01: communicating=true + nao_configurado + consistência ausente
+const q01 = m.activationProgress({
+  saved: true,
+  packRefusal: "",
+  operation: "succeeded",
+  channelsBound: 2,
+  industrialStateConsistent: undefined,
+  telemetry: {
+    status: "online",
+    lastTelemetryAt: 1,
+    telemetryStale: false,
+    communicating: true,
+    communication: "nao_configurado",
+    alarmActive: false,
+  },
+});
+assert.equal(q01.state, WAIT, "contraprova do Q01 rev 124");
+// alarme também exige a prova completa
+assert.equal(
+  run({ industrialStateConsistent: undefined, telemetry: { ...live, status: "alerta" } }).state,
+  WAIT,
+);
+assert.equal(run({}).state, "online", "com toda a prova: Online");
+console.log(
+  "3b) matriz campo a campo (status, communicating, communication, stale, consistência) x online: ausente = Aguardando, negativo = Sem comunicação, nunca Online; contraprova do Q01: OK",
 );
 
 assert.equal(m.boundChannelCount(false, undefined), null);
