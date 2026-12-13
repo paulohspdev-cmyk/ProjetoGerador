@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 from . import db, domain_store, platform_store, traffic_store
@@ -32,7 +33,7 @@ from .controller_library import (
     pack_for_model,
     pack_is_production_ready,
 )
-from .rapid import load_bindings, overlay_generators
+from .rapid import _env_seconds, load_bindings, overlay_generators
 
 SERVICES = [
     "rc-geradores-api.service",
@@ -742,8 +743,76 @@ def _production_readiness(
     }
 
 
+def _rapid_device_states(bindings=None, *, now=None, log_dir=None):
+    """FAB-0126 (14): estado real de cada linha/device Rapid vinculado (só leitura dos .txt
+    que o ScadaComm escreve). Antes a tela "Motor de telemetria" dizia tudo OK com a linha 118
+    (G-127) parada desde 29/10 com ILLEGAL DATA ADDRESS.
+
+    R94-B2 (Q01 rev 94/98): "stopped" só com Status explícito do Rapid diferente de Normal E sessão
+    fresca; sessão expirada prevalece sobre qualquer Status. Arquivo
+    ausente, sessão expirada ou cabeçalho não interpretável = "unknown" (estado não comprovado),
+    nunca "stopped"/"running". O prazo usa a mesma regra finita e limitada do caminho da
+    telemetria (_env_seconds). Bindings corrompidos e falha do banco propagam (erro real).
+    """
+    if bindings is None:
+        bindings = load_bindings()
+    root = Path(log_dir or os.environ.get("RC_RAPID_COMM_LOG_DIR", "/var/log/scada/ScadaComm/Log"))
+    now = time.time() if now is None else now
+    max_age = _env_seconds("RC_RAPID_DEVICE_STALE_SECONDS", 60.0, 5.0, 3600.0)
+    names = {str(g["id"]): g.get("tag") or g.get("name") or g["id"] for g in db.list_generators()}
+    rows = []
+    for item in bindings or []:
+        device = int(item.get("rapid_device_num") or 0)
+        if device <= 0:
+            continue
+        row = {
+            "line": int(item.get("rapid_line_num") or 0) or None,
+            "device": device,
+            "generatorId": item.get("generator_id"),
+            "generator": names.get(str(item.get("generator_id") or ""), item.get("generator_id") or ""),
+            "status": "unknown",
+            "rapidStatus": None,
+            "sessionAt": None,
+            "detail": "",
+        }
+        try:
+            with (root / f"device{device:03d}.txt").open(encoding="utf-8-sig") as stream:
+                header = stream.read(1024)
+            fields = {
+                key.strip(): value.strip()
+                for key, value in (line.split(":", 1) for line in header.splitlines() if ":" in line)
+            }
+            rapid_status = fields.get("Status") or None
+            row["rapidStatus"] = rapid_status
+            session = fields.get("Session time")
+            at = int(datetime.strptime(session, "%d/%m/%Y %H:%M:%S").timestamp()) if session else None
+            row["sessionAt"] = at
+            fresh = at is not None and 0 <= now - at <= max_age
+            # R98 (Q01 rev 98): sessão expirada prevalece sobre qualquer Status (sem prova atual).
+            if rapid_status is None:
+                row["detail"] = "Estado do device não informado pelo Rapid (não comprovado)"
+            elif not fresh:
+                row["detail"] = (
+                    f"Sem leitura recente do device (sessão expirada); último estado: {rapid_status} (não comprovado)"
+                )
+            elif rapid_status != "Normal":
+                row["status"] = "stopped"
+                row["detail"] = f"Device em estado {rapid_status}"
+            else:
+                row["status"] = "running"
+        except FileNotFoundError:
+            row["detail"] = "Device sem arquivo de estado (linha não iniciada ou estado não comprovado)"
+        except (OSError, ValueError):
+            row["detail"] = "Estado do device não comprovado"
+        rows.append(row)
+    rank = {"stopped": 0, "unknown": 1, "running": 2}
+    rows.sort(key=lambda r: (rank[r["status"]], r["line"] or 0, r["device"]))
+    return rows
+
+
 def system_diagnostics():
     services = [_service(name) for name in _service_names()]
+    rapid_devices = _rapid_device_states()
     usage = shutil.disk_usage("/")
     try:
         load = os.getloadavg()
@@ -823,6 +892,11 @@ def system_diagnostics():
             "bindingsExists": _safe_exists(RAPID_BINDINGS_FILE),
             "readerExists": _safe_exists(RAPID_READER_DLL),
             "commConfigExists": _safe_exists(RAPID_COMM_CONFIG),
+            # FAB-0126 (14): linhas/devices parados aparecem, em vez de "tudo OK".
+            "devices": rapid_devices,
+            "stoppedDevices": sum(1 for row in rapid_devices if row["status"] == "stopped"),
+            # R94-B2: sem prova (arquivo ausente, sessão expirada) não conta como parado.
+            "unknownDevices": sum(1 for row in rapid_devices if row["status"] == "unknown"),
         },
         "bridge": {
             "controlSocket": CONTROL_SOCKET,
