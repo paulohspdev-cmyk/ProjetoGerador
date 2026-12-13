@@ -80,6 +80,7 @@ export function ActivationProgressPanel({
     channelsBound: boundChannelCount(lifecycle != null, lifecycle?.binding),
     telemetry: generator
       ? {
+          status: generator.status,
           lastTelemetryAt: generator.lastTelemetryAt,
           telemetryStale: generator.telemetryStale,
           communicating: generator.communicating,
