@@ -46,6 +46,7 @@ from .config import (
 from .command_outcome import command_dispatch_failure, finalize_command
 from .control import COMMAND_ACTIONS, send_homologated_command
 from .diagnostics import system_diagnostics
+from .domain_routes import connection_refusal, queue_provision_on_create
 from .domain_routes import router as domain_router
 from .extra_routes import router as extra_router
 from .ops_schemas import (
@@ -493,6 +494,9 @@ def generator_get(generator_id: str, user: dict = Depends(require_view)):
 def generator_create(payload: GeneratorCreate, user: dict = Depends(require_create)):
     record = payload.to_db()
     actor_name = actor(user)
+    refusal = connection_refusal({**record, "enabled": record.get("enabled", 1)})
+    if refusal:  # RCG-09 CR-03: antes do INSERT; nada fica gravado
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
     approved_modem = None
     if record.get("transport") == "reverse_tcp":
         try:
@@ -516,7 +520,12 @@ def generator_create(payload: GeneratorCreate, user: dict = Depends(require_crea
                     f"Nenhum modem aprovado está associado à porta TCP {record.get('listen_port')}."
                 ),
             )
-    elif record.get("transport") in {"modbus_tcp_direct", "rtu_over_tcp"}:
+    elif record.get("transport") == "rtu_over_tcp" or (
+        record.get("transport") == "modbus_tcp_direct" and payload.modemId
+    ):
+        # RCG-09 Fase 2: "POR IP" (modbus_tcp_direct) usa só host/porta no provisionador, sem
+        # modem nem bridge; o modem é opcional e, se informado, validado e vinculado. O gateway
+        # Ethernet (rtu_over_tcp) mantém a exigência.
         try:
             approved_modem = platform_store.require_approved_inventory_modem(payload.modemId)
         except ValueError as exc:
@@ -537,7 +546,8 @@ def generator_create(payload: GeneratorCreate, user: dict = Depends(require_crea
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     domain_store.sync_legacy_generators()
-    return overlay_generators([created])[0]
+    provision = queue_provision_on_create(created, user)
+    return {**overlay_generators([created])[0], **provision}
 
 
 def _require_modem_link_allowed(modem_id: str, generator: dict) -> None:
@@ -602,6 +612,14 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
         )
     actor_name = actor(user)
     current = None
+    changes = payload.to_db()
+    if {"transport", "listen_port", "controller_model"} & changes.keys():
+        current = db.get_generator(generator_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="Gerador não encontrado")
+        refusal = connection_refusal({**current, **changes}, exclude_id=current["id"])
+        if refusal:  # RCG-09 CR-03: antes do UPDATE; nada fica gravado
+            raise HTTPException(status_code=refusal[0], detail=refusal[1])
     if payload.modemId:
         current = db.get_generator(generator_id)
         if not current:

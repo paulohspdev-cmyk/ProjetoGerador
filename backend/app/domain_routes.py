@@ -284,6 +284,71 @@ def pack_refusal(generator: dict) -> str:
     return ""
 
 
+def _framing_override_ports() -> set[int]:
+    """Portas com framing declarado em RC_RAPID_PORT_FRAMING_OVERRIDES (mesmo env da bridge).
+
+    A bridge aplica o override a todos os geradores reverse_tcp da porta, então ali não há
+    framing misto. A validação completa do valor é da bridge; aqui só interessa a porta.
+    """
+    ports: set[int] = set()
+    for token in os.environ.get("RC_RAPID_PORT_FRAMING_OVERRIDES", "").split(","):
+        port_raw = token.split("=", 1)[0].strip()
+        if port_raw.isdigit():
+            ports.add(int(port_raw))
+    return ports
+
+
+def _reverse_tcp_framing(generator: dict) -> str:
+    """Mesma regra da bridge (_remote_framing_for_generator): framing do pack, padrão modbus_tcp."""
+    from .controller_library import pack_for_model
+
+    pack = pack_for_model(generator.get("controller_model") or "") or {}
+    return str(pack.get("reverseTcpFraming") or "modbus_tcp").strip().lower()
+
+
+def connection_refusal(candidate: dict, exclude_id: str | None = None) -> tuple[int, str] | None:
+    """RCG-09 CR-03: recusa no cadastro o que o provisionador ou a bridge recusariam depois.
+
+    ``candidate`` é o gerador como ficaria gravado (chaves do banco). Devolve (status, motivo):
+    - 422: Controller Pack conhecido que não homologa o transporte (o provisionador recusaria);
+      modelo sem pack continua cadastrável para diagnóstico;
+    - 409: reverse_tcp ativo em porta onde outro gerador ativo usa framing diferente (a bridge
+      bloquearia a porta inteira), salvo porta com override explícito de framing.
+    """
+    from .controller_library import pack_for_model
+
+    transport = str(candidate.get("transport") or "")
+    pack = pack_for_model(candidate.get("controller_model") or "")
+    transports = (pack or {}).get("transports") or []
+    if pack and transports and transport not in transports:
+        return (
+            422,
+            f"Transporte {transport} não homologado pelo Controller Pack "
+            f"{pack.get('model') or candidate.get('controller_model')}; "
+            f"homologados: {', '.join(transports)}",
+        )
+    if transport != "reverse_tcp" or candidate.get("enabled") in (0, False):
+        return None
+    port = int(candidate.get("listen_port") or 0)
+    if port in _framing_override_ports():
+        return None
+    framing = _reverse_tcp_framing(candidate)
+    for other in db.list_generators():
+        if other["id"] == exclude_id or not other.get("enabled"):
+            continue
+        if other.get("transport") != "reverse_tcp" or int(other.get("listen_port") or 0) != port:
+            continue
+        other_framing = _reverse_tcp_framing(other)
+        if other_framing != framing:
+            return (
+                409,
+                f"Framing misto na porta reverse TCP {port}: {other['tag']} usa {other_framing} "
+                f"e esta controladora usa {framing}; a bridge bloquearia a porta inteira. "
+                "Use outra porta/modem",
+            )
+    return None
+
+
 def _assert_asset_not_legacy_mirror(asset_id: str) -> None:
     item = domain_store.get_asset(asset_id)
     if item and item.get("legacy_generator_id"):
@@ -363,6 +428,8 @@ def generator_lifecycle(generator_id: str, user: dict = Depends(require_view)):
         "binding": binding,
         "industrialStateConsistent": consistent,
         "canDeleteSafely": binding is None and consistent,
+        # RCG-09 CR-02: "" = o Controller Pack permite provisionar; texto = motivo da recusa.
+        "provisionRefusal": pack_refusal(generator),
     }
 
 
@@ -682,7 +749,43 @@ def generator_provision(
 ):
     if payload.confirmation.strip().upper() != "PROVISION":
         raise HTTPException(status_code=422, detail="Confirmação deve ser PROVISION")
+    return queue_generator_provision(generator_id, payload, user)
+
+
+def queue_generator_provision(generator_id: str, payload: ProvisionRequest, user: dict) -> dict:
+    """RCG-09 CR-02: provisão idempotente por gerador.
+
+    Com uma provisão já na fila ou em execução (por exemplo, a enfileirada pelo cadastro),
+    devolve essa operação: "tentar novamente" não duplica nem recebe 409. Outra operação
+    ativa (desprovisionar, reconfigurar, retirar) continua recusada pela fila com 409.
+    """
+    active = platform_store.get_active_lifecycle_operation(generator_id)
+    if active and active["kind"] == "provision":
+        return active
     return _queue_lifecycle_operation(generator_id, "provision", payload, user)
+
+
+def queue_provision_on_create(generator: dict, user: dict) -> dict:
+    """RCG-09 CR-02: o cadastro enfileira a provisão no backend, sem depender do navegador.
+
+    Só com Controller Pack production e transporte homologado (pack_refusal vazio) e cadastro
+    ativo. Serial fica de fora: baud/paridade/stop bits são gravados depois do cadastro, e a
+    provisão é pedida em seguida. Devolve provisionOperation e provisionRefusal; falha ao
+    enfileirar não desfaz o cadastro e fica em provisionError (a recuperação é pela edição).
+    """
+    refusal = pack_refusal(generator)
+    result: dict = {"provisionOperation": None, "provisionRefusal": refusal}
+    if refusal or generator.get("transport") == "modbus_rtu_serial":
+        return result
+    if generator.get("enabled") in (0, False):
+        return result
+    try:
+        result["provisionOperation"] = queue_generator_provision(
+            generator["id"], ProvisionRequest(confirmation="PROVISION"), user
+        )
+    except HTTPException as exc:
+        result["provisionError"] = str(exc.detail)
+    return result
 
 
 @router.post(
@@ -714,6 +817,15 @@ def generator_reconfigure(
     expected = f"RECONFIGURAR {generator['tag']}"
     if payload.confirmation.strip().upper() != expected.upper():
         raise HTTPException(status_code=422, detail=f"Confirmação deve ser {expected}")
+    candidate = {
+        **generator,
+        "transport": payload.transport,
+        "listen_port": payload.listenPort,
+        "enabled": generator.get("enabled") if payload.enabled is None else payload.enabled,
+    }
+    refusal = connection_refusal(candidate, exclude_id=generator["id"])
+    if refusal:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
     return _queue_lifecycle_operation(generator_id, "reconfigure", payload, user)
 
 

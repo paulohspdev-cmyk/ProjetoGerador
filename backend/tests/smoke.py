@@ -140,13 +140,16 @@ with TestClient(app) as client:
                 "transport": "reverse_tcp",
                 "listenPort": 15001,
                 "modbusUnit": 2,
-                "rapidDeviceNum": 200,
             },
         ),
         201,
     ).json()
     assert generator["tag"] == "GEN001"
-    assert generator["rapidDeviceNum"] == 200
+    # RCG-09 CR-01: o número do Rapid é do provisionamento, não do cadastro. O smoke representa
+    # o runtime provisionado como o provisionador o deixa: número no banco (abaixo) e binding vivo.
+    assert not generator.get("rapidDeviceNum")
+    db.update_generator(generator["id"], {"rapid_device_num": 200}, actor="rapid-provisioner")
+    generator["rapidDeviceNum"] = 200
 
     # CAD-13: PATCH genérico nunca pode alterar o estado de habilitação,
     # mesmo que o usuário possua permissão de edição cadastral.
@@ -224,7 +227,10 @@ with TestClient(app) as client:
         ),
         202,
     ).json()
-    assert operation["operationId"] == "op-smoke-http-0001"
+    # RCG-09 CR-02: o cadastro já enfileirou a provisão; pedir de novo devolve a mesma
+    # operação (idempotente), sem criar "op-smoke-http-0001".
+    assert queued_generator["provisionOperation"]["operationId"] == operation["operationId"]
+    assert operation["operationId"] != "op-smoke-http-0001"
     assert operation["status"] == "queued"
     operation_status = expect(
         client.get(
@@ -413,3 +419,51 @@ _fab0109 = _fab0109_subprocess.run(
 )
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Backup da configuração Rapid Server/Web/Agent (FAB-0109): OK")
+
+# RCG-09 CR-01: cadastro não grava rapid_device_num sem binding (processo separado).
+import subprocess as _cr01_subprocess  # noqa: E402
+import sys as _cr01_sys  # noqa: E402
+
+_cr01 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr01_device_num.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr01.returncode == 0, _cr01.stdout
+print("Cadastro sem rapid_device_num órfão (RCG-09 CR-01): OK")
+
+# RCG-09 CR-02: o cadastro enfileira a provisão e provisionar é idempotente (processo separado).
+_cr02 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr02_auto_provision.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr02.returncode == 0, _cr02.stdout
+print("Provisão enfileirada pelo cadastro e idempotente (RCG-09 CR-02): OK")
+
+# RCG-09 CR-03: cadastro recusa transporte não homologado e framing misto (processo separado).
+_cr03 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr03_connection_refusal.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr03.returncode == 0, _cr03.stdout
+print("Cadastro recusa transporte não homologado e framing misto (RCG-09 CR-03): OK")
+
+# RCG-09 CR-04: controllerType pelo fabricante do pack, sem mudar comando (processo separado).
+_cr04 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr04_controller_type.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _cr04.returncode == 0, _cr04.stdout
+print("controllerType pelo fabricante do pack, comando inalterado (RCG-09 CR-04): OK")
+
+# RCG-09 Fase 2: POR IP (modbus_tcp_direct) sem modem aprovado (processo separado).
+_f2ip = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_f2_direct_ip_no_modem.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _f2ip.returncode == 0, _f2ip.stdout
+print("POR IP sem modem aprovado (RCG-09 Fase 2): OK")
