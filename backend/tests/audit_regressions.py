@@ -1764,3 +1764,17 @@ _fab0126_lines = subprocess.run(
 )
 assert _fab0126_lines.returncode == 0, _fab0126_lines.stdout
 print("Linhas/devices Rapid parados visíveis (FAB-0126): OK")
+
+# RCG-09 CR-05: vínculo aguardando a 1ª amostra não vira offline (processo separado).
+_cr05 = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr05_awaiting_first_sample.py")],
+    cwd=Path(__file__).resolve().parents[1],
+    env={**os.environ},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    timeout=180,
+    check=False,
+)
+assert _cr05.returncode == 0, _cr05.stdout
+print("Aguardando 1ª amostra não é offline (RCG-09 CR-05): OK")

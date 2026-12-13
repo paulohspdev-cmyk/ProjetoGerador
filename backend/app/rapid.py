@@ -1376,6 +1376,8 @@ def _frontend_generator(
     ui_status = (
         "nao_configurado"
         if not enabled or status == "not_configured"
+        else "aguardando"
+        if status == "pending"
         else "online"
         if online
         else "alerta"
@@ -1397,7 +1399,11 @@ def _frontend_generator(
         "status": ui_status,
         "communicating": communicating,
         "communication": (
-            "online" if communicating else ui_status if ui_status in {"offline", "nao_configurado"} else "degraded"
+            "online"
+            if communicating
+            else ui_status
+            if ui_status in {"offline", "nao_configurado", "aguardando"}
+            else "degraded"
         ),
         "alarmState": alarm_state,
         "mode": _mode(generator, values),
@@ -1767,10 +1773,12 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
             # snapshot comprovado, se houver).
             health.update({"controller": "unknown", "telemetry": "pending"})
             _stale_values, _stale_defined, stale_at = last_known()
+            # RCG-09 CR-05: "pending" vira status/communication "aguardando", nunca offline
+            # (nada comprovou perda) nem alerta (nada comprovou alarme).
             row = _frontend_generator(
                 generator,
                 {},
-                "connected" if health.get("transport") == "connected" else "unknown",
+                "pending",
                 "Aguardando verificação do coletor Rapid"
                 if collector_pending
                 else "Aguardando primeira amostra do motor de telemetria",
@@ -2089,6 +2097,8 @@ def dashboard(generators):
         "alerts": sum(effective_status(g) == "alerta" for g in generators),
         "offline": sum(effective_status(g) == "offline" for g in generators),
         "notConfigured": sum(effective_status(g) == "nao_configurado" for g in generators),
+        # RCG-09 CR-05: vínculo novo aguardando a 1ª amostra; não é offline nem alerta.
+        "awaiting": sum(effective_status(g) == "aguardando" for g in generators),
         "running": sum(
             "rpm" in _current_metric_keys(g)
             and g.get("rpm") is not None
