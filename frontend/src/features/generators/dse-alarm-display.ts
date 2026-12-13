@@ -21,6 +21,7 @@ const ACK_LOCAL = "reconhecer no display da controladora";
 export type AlarmGen = {
   id: Generator["id"];
   status: Generator["status"];
+  enabled?: boolean | undefined;
   telemetryStale?: boolean | undefined;
   communicating?: boolean | undefined;
   communication?: Generator["communication"] | undefined;
@@ -32,6 +33,17 @@ export function isCommunicatingWithAlarm(gen: AlarmGen): boolean {
   return generatorState(gen) === "comunicando_alarme";
 }
 
+/**
+ * FAB-0129: alarme DSE só vale como ATIVO com leitura atual. Telemetria expirada, comunicação
+ * negada (offline/degraded/communicating=false), gerador retirado ou não configurado: o
+ * alarmState e o bitfield são leitura antiga, e nenhuma linha de alarme ativo é produzida.
+ * Campo de comunicação ausente (backend antigo) segue a decodificação local (estado "nd").
+ */
+function hasCurrentReading(gen: AlarmGen): boolean {
+  const state = generatorState(gen);
+  return state !== "sem_comunicacao" && state !== "retirado" && state !== "nao_configurado";
+}
+
 /** Rótulo curto do estado (pílula/cabeçalho do card). */
 export function communicationStatusLabel(gen: AlarmGen, fallback: string): string {
   return isCommunicatingWithAlarm(gen) ? "COMUNICANDO COM ALARME" : fallback;
@@ -39,7 +51,8 @@ export function communicationStatusLabel(gen: AlarmGen, fallback: string): strin
 
 /** Resumo de uma linha do alarme ativo, ou "" quando não há alarme DSE explicado. */
 export function dseAlarmSummary(gen: AlarmGen): string {
-  const state = gen.telemetryStale ? null : gen.alarmState;
+  if (!hasCurrentReading(gen)) return "";
+  const state = gen.alarmState;
   if (!state?.active) return "";
   if (state.named?.length) return state.named.map((item) => item.text).join("; ");
   return state.flags.map((item) => item.text).join("; ");
@@ -54,7 +67,8 @@ export function dseAlarmRows(
   legacyFlagsRaw: number | null | undefined,
   vendor: string,
 ): GeneratorAlarmRow[] {
-  const state = gen.telemetryStale ? null : gen.alarmState;
+  if (!hasCurrentReading(gen)) return [];
+  const state = gen.alarmState;
   if (state) {
     if (!state.active) return [];
     if (state.named?.length) {
