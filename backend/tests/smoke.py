@@ -449,3 +449,12 @@ _cr03 = _cr01_subprocess.run(
 )
 assert _cr03.returncode == 0, _cr03.stdout
 print("Cadastro recusa transporte não homologado e framing misto (RCG-09 CR-03): OK")
+
+# RCG-09 CR-04: controllerType pelo fabricante do pack, sem mudar comando (processo separado).
+_cr04 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr04_controller_type.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=600, check=False,
+)
+assert _cr04.returncode == 0, _cr04.stdout
+print("controllerType pelo fabricante do pack, comando inalterado (RCG-09 CR-04): OK")
