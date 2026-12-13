@@ -103,4 +103,31 @@ const unknown = build(undefined);
 assert.equal(unknown.hasMainsSource, true);
 assert.ok(titles(unknown).includes("Fases da concessionária"));
 console.log("3) topologia desconhecida segue a leitura real (nada é escondido nem inventado): OK");
+// 4) Q01 rev 120: topologia desconhecida/legada SEM leitura fresca mantém o bloco Rede com N/D
+//    (só genset_only explícito tira a rede); leitura antiga não vira valor
+const noReading = { ...base, metrics: {}, availableMetrics: [], metricStates: {} };
+const staleReading = { ...base, telemetryStale: true, dataAgeSeconds: 86400 };
+for (const [name, source] of [
+  ["sem leitura", noReading],
+  ["leitura antiga", staleReading],
+]) {
+  for (const topology of [undefined, "unknown"]) {
+    const m = model.buildGeneratorDetailModel({ ...source, powerTopology: topology });
+    assert.equal(m.hasMainsSource, true, `${name}/${topology}`);
+    assert.ok(m.mainsElectrical, `${name}/${topology}: bloco Rede sumiu`);
+    assert.equal(m.mainsElectrical.title, "Rede");
+    for (const key of ["voltages", "currents", "frequency", "power"]) {
+      assert.equal(
+        m.mainsElectrical[key],
+        "N/D",
+        `${name}/${topology}: ${key}=${m.mainsElectrical[key]}`,
+      );
+    }
+  }
+  const off = model.buildGeneratorDetailModel({ ...source, powerTopology: "genset_only" });
+  assert.equal(off.mainsElectrical, null, `${name}: genset_only explícito tira o bloco`);
+}
+console.log(
+  "4) desconhecido/legado sem leitura fresca (ou com leitura antiga): bloco Rede com N/D; só genset_only tira: OK",
+);
 console.log("RCG-09 Fase 4 detalhe: OK");

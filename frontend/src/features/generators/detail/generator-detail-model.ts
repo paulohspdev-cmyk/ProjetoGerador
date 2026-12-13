@@ -14,6 +14,14 @@ import {
   nominalPowerNumber,
 } from "../generator-metrics";
 import { hasPositiveMeasurement, isPositiveMeasurement } from "../generator-presence";
+import {
+  joinReadings,
+  mainsElectricalReadings,
+  reading,
+  type ElectricalReadings,
+} from "./detail-readings";
+
+export type { ElectricalReadings };
 
 export type ControllerFamily = "COMAP" | "DSE" | "UNKNOWN";
 export type BusEnergySource =
@@ -35,14 +43,6 @@ export type DetailSensor = {
   max: number | null;
   digits: number;
   color: string;
-};
-export type ElectricalReadings = {
-  title: string;
-  voltages: string;
-  currents: string;
-  frequency: string;
-  power: string;
-  powerFactor: string;
 };
 export type PhaseChart = {
   title: string;
@@ -78,20 +78,6 @@ function formatAutonomy(minutes: number | null) {
   const rest = minutes % 60;
   if (hours <= 0) return `${rest} min`;
   return `${hours} h ${String(rest).padStart(2, "0")} min`;
-}
-
-function reading(value: number | null, unit: string, digits: number) {
-  if (value == null || !Number.isFinite(value)) return "";
-  const formatted = value.toLocaleString("pt-BR", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
-  return unit ? `${formatted} ${unit}` : formatted;
-}
-
-function joinReadings(parts: string[]) {
-  const text = parts.filter(Boolean).join(" · ");
-  return text || "N/D";
 }
 
 const ALARM_LEVELS = new Set(["WARN", "WARNING", "ERROR", "FAULT", "CRITICAL", "ALARM"]);
@@ -403,23 +389,18 @@ export function buildGeneratorDetailModel(gen: Generator) {
         powerFactor: powerFactor == null ? "" : reading(powerFactor, "", 2),
       }
     : null;
-  const mainsElectrical: ElectricalReadings | null = mainsShown
-    ? {
-        title: "Rede",
-        voltages: joinReadings([
-          reading(mainsL1, "V", 0) && `L1 ${reading(mainsL1, "V", 0)}`,
-          reading(mainsL2, "V", 0) && `L2 ${reading(mainsL2, "V", 0)}`,
-          reading(mainsL3, "V", 0) && `L3 ${reading(mainsL3, "V", 0)}`,
-        ]),
-        currents: joinReadings([
-          reading(mainsI1, "A", 0) && `I1 ${reading(mainsI1, "A", 0)}`,
-          reading(mainsI2, "A", 0) && `I2 ${reading(mainsI2, "A", 0)}`,
-          reading(mainsI3, "A", 0) && `I3 ${reading(mainsI3, "A", 0)}`,
-        ]),
-        frequency: reading(mainsFrequency, "Hz", 1) || "N/D",
-        power: reading(mainsPower, "kW", 0) || "N/D",
-        powerFactor: mainsPowerFactor == null ? "" : reading(mainsPowerFactor, "", 2),
-      }
+  const mainsElectrical: ElectricalReadings | null = hasMainsSource
+    ? mainsElectricalReadings(mainsKnown, {
+        l1: mainsL1,
+        l2: mainsL2,
+        l3: mainsL3,
+        i1: mainsI1,
+        i2: mainsI2,
+        i3: mainsI3,
+        frequency: mainsFrequency,
+        power: mainsPower,
+        powerFactor: mainsPowerFactor,
+      })
     : null;
   const parameters: DetailParameter[] = [
     {
