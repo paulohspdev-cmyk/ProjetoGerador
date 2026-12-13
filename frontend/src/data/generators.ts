@@ -1,4 +1,5 @@
-export type GenStatus = "online" | "alerta" | "offline" | "nao_configurado";
+// RCG-09 CR-05: "aguardando" = vínculo novo sem a 1ª amostra (nem perda, nem alarme).
+export type GenStatus = "online" | "alerta" | "offline" | "nao_configurado" | "aguardando";
 export type GeneratorTransport =
   "reverse_tcp" | "modbus_tcp_direct" | "rtu_over_tcp" | "modbus_rtu_serial";
 
@@ -94,7 +95,7 @@ export type Generator = {
   lastError?: string;
   /** FAB-0123: controladora respondendo com telemetria atual, mesmo com alarme ativo. */
   communicating?: boolean;
-  communication?: "online" | "degraded" | "offline" | "nao_configurado";
+  communication?: "online" | "degraded" | "offline" | "nao_configurado" | "aguardando";
   /** FAB-0123: alarme DSE decodificado pelo backend (só leitura, FC03). */
   alarmState?: GeneratorAlarmState | null;
 };
@@ -160,6 +161,7 @@ export const statusLabel: Record<GenStatus, string> = {
   alerta: "ALERTA",
   offline: "OFFLINE",
   nao_configurado: "NÃO CONFIGURADO",
+  aguardando: "AGUARDANDO",
 };
 
 export type GeneratorDisplayStatus = GenStatus | "stale";
@@ -182,6 +184,7 @@ export function generatorDisplayStatus(generator: DisplayInput): GeneratorDispla
   if (generator.status === "nao_configurado" || generator.communication === "nao_configurado")
     return "nao_configurado";
   if (generator.telemetryStale) return "stale";
+  if (isAwaitingFirstSample(generator)) return "aguardando";
   if (
     generator.status === "offline" ||
     generator.communicating === false ||
@@ -223,12 +226,19 @@ export const recentEvents: EventItem[] = [];
 
 // Estado desconhecido nunca vira estado positivo (RCG-08, Q01 rev 94): sem prova, "Estado N/D".
 export type GeneratorState =
-  "online" | "comunicando_alarme" | "sem_comunicacao" | "nao_configurado" | "retirado" | "nd";
+  | "online"
+  | "comunicando_alarme"
+  | "sem_comunicacao"
+  | "aguardando_comunicacao"
+  | "nao_configurado"
+  | "retirado"
+  | "nd";
 
 export const generatorStateLabel: Record<GeneratorState, string> = {
   online: "Online",
   comunicando_alarme: "Comunicando com alarme",
   sem_comunicacao: "Sem comunicação",
+  aguardando_comunicacao: "Aguardando comunicação",
   nao_configurado: "Sem vínculo de telemetria",
   retirado: "Retirado",
   nd: "Estado N/D",
@@ -243,6 +253,19 @@ type StateInput = {
 };
 
 /**
+ * RCG-09 CR-05: vínculo novo esperando a 1ª amostra (backend: status/communication
+ * "aguardando"). Qualquer sinal negativo (stale, status offline) prevalece.
+ */
+function isAwaitingFirstSample(generator: DisplayInput): boolean {
+  return (
+    !generator.telemetryStale &&
+    generator.status !== "offline" &&
+    generator.communication !== "offline" &&
+    (generator.status === "aguardando" || generator.communication === "aguardando")
+  );
+}
+
+/**
  * Estado único do gerador (RCG-08, Q01 rev 94/95). Qualquer sinal negativo de comunicação
  * (stale, status offline, communicating=false, communication offline/degraded) PREVALECE sobre
  * status online/alerta: conflito nunca resolve para o lado positivo. Positivo só com prova:
@@ -252,6 +275,7 @@ export function generatorState(generator: StateInput): GeneratorState {
   if (generator.enabled === false) return "retirado";
   if (generator.status === "nao_configurado" || generator.communication === "nao_configurado")
     return "nao_configurado";
+  if (isAwaitingFirstSample(generator)) return "aguardando_comunicacao";
   if (
     generator.telemetryStale ||
     generator.status === "offline" ||
@@ -279,11 +303,13 @@ export function commandAvailability(generator: StateInput): { available: boolean
   const reason =
     state === "sem_comunicacao"
       ? "Indisponível: gerador sem comunicação"
-      : state === "nd"
-        ? "Indisponível: comunicação com o gerador não comprovada"
-        : state === "nao_configurado"
-          ? "Indisponível: gerador sem vínculo de telemetria"
-          : "Indisponível: gerador retirado";
+      : state === "aguardando_comunicacao"
+        ? "Indisponível: aguardando a primeira comunicação do gerador"
+        : state === "nd"
+          ? "Indisponível: comunicação com o gerador não comprovada"
+          : state === "nao_configurado"
+            ? "Indisponível: gerador sem vínculo de telemetria"
+            : "Indisponível: gerador retirado";
   return { available: false, reason };
 }
 
@@ -295,6 +321,7 @@ export function generatorStateCounts(list: StateInput[]): GeneratorStateCounts {
     online: 0,
     comunicando_alarme: 0,
     sem_comunicacao: 0,
+    aguardando_comunicacao: 0,
     nao_configurado: 0,
     retirado: 0,
     nd: 0,
@@ -367,6 +394,8 @@ export function generatorStateReason(
     }
     return userMessage(generator.lastError) || "Controlador em alarme — verificar no local";
   }
+  if (state === "aguardando_comunicacao")
+    return userMessage(generator.lastError) || "Aguardando a primeira leitura do gerador";
   if (state === "retirado") return "Desativado no cadastro";
   if (state === "nao_configurado") return "Sem vínculo de telemetria";
   if (state === "nd") return "Comunicação com a controladora não informada";

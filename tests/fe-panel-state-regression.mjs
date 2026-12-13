@@ -90,13 +90,20 @@ assert.deepEqual(counts(fleet), {
   online: 1,
   comunicando_alarme: 1,
   sem_comunicacao: 3,
+  aguardando_comunicacao: 0, // RCG-09 CR-05: estado próprio (nenhum nesta frota)
   nao_configurado: 1,
   retirado: 1,
   nd: 2,
 });
 const c = counts(fleet);
 assert.equal(
-  c.online + c.comunicando_alarme + c.sem_comunicacao + c.nao_configurado + c.retirado + c.nd,
+  c.online +
+    c.comunicando_alarme +
+    c.sem_comunicacao +
+    c.aguardando_comunicacao +
+    c.nao_configurado +
+    c.retirado +
+    c.nd,
   c.total,
 );
 console.log("2) contagens: cada gerador em exatamente um estado, soma = total: OK");
