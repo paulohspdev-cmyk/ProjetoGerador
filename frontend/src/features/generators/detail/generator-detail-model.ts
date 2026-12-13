@@ -1,6 +1,7 @@
 import type { Generator } from "@/data/generators";
 import type { IndustrialCommandAction } from "@/lib/api";
 
+import { isCommunicatingWithAlarm } from "../dse-alarm-display";
 import { readGeneratorTelemetry } from "../generator-health";
 import {
   displayGeneratorName,
@@ -92,7 +93,8 @@ function joinReadings(parts: string[]) {
 function statusText(gen: Generator, rotating: boolean | null) {
   if (gen.status === "nao_configurado") return "Não configurado";
   if (gen.status === "offline") return "Offline";
-  if (gen.status === "alerta") return "Alerta";
+  if (gen.status === "alerta")
+    return isCommunicatingWithAlarm(gen) ? "Comunicando · em alarme" : "Alerta";
   if (rotating === true) return "Running";
   if (rotating === false) return "Parado";
   return "Online";
@@ -445,6 +447,14 @@ export function buildGeneratorDetailModel(gen: Generator) {
     parameters.push({ label: "Partidas totais", value: String(Math.round(numberStarts)) });
 
   return {
+    // FAB-0123: estado de comunicação/alarme para a tabela de alarmes do detalhe.
+    alarmGen: {
+      id: gen.id,
+      status: gen.status,
+      telemetryStale: gen.telemetryStale,
+      communicating: gen.communicating,
+      alarmState: gen.alarmState,
+    },
     available: new Set(gen.definedMetrics ?? gen.availableMetrics ?? []),
     rpm,
     frequency,
