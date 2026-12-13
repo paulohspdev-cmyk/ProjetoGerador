@@ -563,42 +563,93 @@ def _normalize_fuel_capacity_l(value):
     return number
 
 
-# RCG-09 CR-03 (Q01 rev 116): regras de conexão que dependem dos OUTROS geradores (ex.: framing
-# misto numa porta reverse TCP) precisam ser checadas na mesma transação da gravação; checar antes
-# deixa duas gravações concorrentes passarem. A camada de produto registra o guard; o banco o chama
-# sob BEGIN IMMEDIATE (o SQLite serializa escritores) em toda gravação de gerador: criar, editar
-# (inclusive a reconfiguração industrial e o rollback dela) e a compensação CAS. O guard recebe o
-# registro como ficará gravado, o registro anterior (None ao criar) e os demais geradores, todos
-# lidos dentro da transação, e recusa com uma exceção (a transação é desfeita, nada fica gravado).
-# O anterior permite ao guard julgar só o que a gravação muda (editar o nome de um legado não
-# esbarra numa regra de conexão que ele já violava).
-_GENERATOR_WRITE_GUARDS: list = []
+# RCG-09 CR-03 (Q01 rev 116/119): framing misto numa porta reverse TCP (a bridge bloquearia a
+# porta inteira) é invariante do banco, checado sob BEGIN IMMEDIATE em toda gravação de gerador:
+# criar, editar (inclusive a reconfiguração industrial e o rollback dela), compensação CAS e
+# qualquer caminho que importe só app.db (ex.: ops/migrate_old_db.py). Não depende de registro nem
+# de import lateral. Lê só os geradores ativos da mesma porta. Só julga a gravação que muda a
+# identidade de conexão (criar, ou transporte/porta/modelo/habilitação): editar o nome de um legado
+# não esbarra num estado que ele já tinha. Porta com override de framing (mesmo env da bridge) fica
+# fora da regra, porque a bridge usa um só framing nela.
+class GeneratorFramingConflictError(sqlite3.IntegrityError):
+    """Framing misto na mesma porta reverse TCP (RCG-09 CR-03)."""
 
 
-def register_generator_write_guard(guard) -> None:
-    """Registra ``guard(record, previous, others)``; idempotente (registrar de novo não duplica)."""
-    if guard not in _GENERATOR_WRITE_GUARDS:
-        _GENERATOR_WRITE_GUARDS.append(guard)
+_CONNECTION_IDENTITY = ("transport", "listen_port", "controller_model", "enabled")
 
 
-_READ_PREVIOUS = object()
+def framing_override_ports() -> set[int]:
+    """Portas com framing declarado em RC_RAPID_PORT_FRAMING_OVERRIDES (mesmo env da bridge)."""
+    ports: set[int] = set()
+    for token in os.environ.get("RC_RAPID_PORT_FRAMING_OVERRIDES", "").split(","):
+        port_raw = token.split("=", 1)[0].strip()
+        if port_raw.isdigit():
+            ports.add(int(port_raw))
+    return ports
 
 
-def _run_generator_write_guards(conn, record: dict, previous=_READ_PREVIOUS) -> None:
-    """``previous`` padrão: lido agora, antes da gravação; quem já gravou passa o anterior."""
-    if not _GENERATOR_WRITE_GUARDS:
+def reverse_tcp_framing(generator: dict) -> str:
+    """Mesma regra da bridge (_remote_framing_for_generator): framing do pack, padrão modbus_tcp."""
+    from .controller_library import pack_for_model  # sem ciclo: controller_library não usa db
+
+    pack = pack_for_model(generator.get("controller_model") or "") or {}
+    return str(pack.get("reverseTcpFraming") or "modbus_tcp").strip().lower()
+
+
+def reverse_framing_conflict(record: dict, others) -> str:
+    """Motivo do conflito de framing de ``record`` contra ``others`` ("" = sem conflito)."""
+    if str(record.get("transport") or "") != "reverse_tcp" or not record.get("enabled", 1):
+        return ""
+    port = int(record.get("listen_port") or 0)
+    if port in framing_override_ports():
+        return ""
+    framing = reverse_tcp_framing(record)
+    for other in others:
+        if str(other.get("id") or "") == str(record.get("id") or "") or not other.get("enabled"):
+            continue
+        if other.get("transport") != "reverse_tcp" or int(other.get("listen_port") or 0) != port:
+            continue
+        other_framing = reverse_tcp_framing(other)
+        if other_framing != framing:
+            return (
+                f"Framing misto na porta reverse TCP {port}: {other['tag']} usa {other_framing} "
+                f"e esta controladora usa {framing}; a bridge bloquearia a porta inteira. "
+                "Use outra porta/modem"
+            )
+    return ""
+
+
+def _same_connection_identity(previous: dict, record: dict) -> bool:
+    for key in _CONNECTION_IDENTITY:
+        if key == "enabled":
+            if bool(previous.get(key)) != bool(record.get(key, 1)):
+                return False
+        elif str(previous.get(key) or "").strip() != str(record.get(key) or "").strip():
+            return False
+    return True
+
+
+def _validate_reverse_framing(conn, record: dict, previous: dict | None) -> None:
+    """Chamado DENTRO da transação de escrita, com ``previous`` lido nela (None ao criar)."""
+    if previous is not None and _same_connection_identity(previous, record):
         return
-    generator_id = str(record.get("id") or "")
-    if previous is _READ_PREVIOUS:
-        previous = _row(
-            conn.execute("SELECT * FROM generators WHERE id=?", (generator_id,)).fetchone()
-        )
+    if str(record.get("transport") or "") != "reverse_tcp":
+        return
     others = [
         _row(row)
-        for row in conn.execute("SELECT * FROM generators WHERE id<>?", (generator_id,)).fetchall()
+        for row in conn.execute(
+            "SELECT * FROM generators WHERE id<>? AND transport='reverse_tcp' AND listen_port=? "
+            "AND enabled=1",
+            (str(record.get("id") or ""), int(record.get("listen_port") or 0)),
+        ).fetchall()
     ]
-    for guard in list(_GENERATOR_WRITE_GUARDS):
-        guard(dict(record), previous, others)
+    reason = reverse_framing_conflict(record, others)
+    if reason:
+        raise GeneratorFramingConflictError(reason)
+
+
+def _generator_row(conn, generator_id: str):
+    return _row(conn.execute("SELECT * FROM generators WHERE id=?", (generator_id,)).fetchone())
 
 
 def create_generator(data, actor="system"):
@@ -630,7 +681,7 @@ def create_generator(data, actor="system"):
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _validate_domain_connection_conflicts(conn, record)
-        _run_generator_write_guards(conn, record)
+        _validate_reverse_framing(conn, record, None)
         conn.execute(
             """
             INSERT INTO generators (
@@ -677,6 +728,36 @@ def _normalized_generator_value(key, value):
     if key in {"name", "customer", "site", "controller_model", "transport", "host"}:
         return str(value).strip()
     return value
+
+
+def _comparable_generator_value(key, current_value):
+    if key in {"listen_port", "modbus_unit", "rapid_device_num"} and current_value is not None:
+        return int(current_value)
+    if key in {"tag", "controller_type"} and current_value is not None:
+        return str(current_value).strip().upper()
+    if key == "enabled":
+        return 1 if bool(current_value) else 0
+    if isinstance(current_value, str):
+        return current_value.strip()
+    return current_value
+
+
+def _assert_generator_patch_allowed(current, normalized_patch, industrial_identity, allow) -> None:
+    """Travas de identidade industrial e de habilitação contra o registro dado."""
+    if allow:
+        return
+    provisioned = int(current.get("rapid_device_num") or 0) > 0
+    for key, value in normalized_patch.items():
+        current_value = _comparable_generator_value(key, current.get(key))
+        if provisioned and key in industrial_identity and value != current_value:
+            raise sqlite3.IntegrityError(
+                "Identidade industrial de gerador provisionado não pode ser alterada diretamente. "
+                "Deprovisione com preservação de histórico antes de mudar tag/controladora/transporte/porta/Unit/Device."
+            )
+        if key == "enabled" and value != current_value:
+            raise sqlite3.IntegrityError(
+                "Estado de habilitação deve ser alterado pelo fluxo industrial de reconfiguração"
+            )
 
 
 def update_generator(
@@ -752,8 +833,19 @@ def update_generator(
     values.append(current["id"])
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        # RCG-09 CR-03 (Q01 rev 119): ``current`` foi lido antes da transação; outra gravação pode
+        # ter mudado o registro nesse meio tempo (ex.: o modelo). Relê aqui, revalida as travas e
+        # recalcula o estado prospectivo sobre o registro atual antes de validar e gravar.
+        fresh = _generator_row(conn, current["id"])
+        if not fresh:
+            return None
+        _assert_generator_patch_allowed(
+            fresh, normalized_patch, industrial_identity, allow_industrial_identity
+        )
+        prospective = {**fresh, **normalized_patch}
+        _validate_generator_network_identity(prospective)
         _validate_domain_connection_conflicts(conn, prospective)
-        _run_generator_write_guards(conn, prospective)
+        _validate_reverse_framing(conn, prospective, fresh)
         conn.execute(f"UPDATE generators SET {', '.join(fields)} WHERE id=?", values)
         conn.execute(
             "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
@@ -788,7 +880,7 @@ def revert_generator_fields(generator_id, expected: dict, restore: dict, actor="
     restored = []
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        before = _row(conn.execute("SELECT * FROM generators WHERE id=?", (generator_id,)).fetchone())
+        before = _generator_row(conn, generator_id)
         for key in keys:
             cursor = conn.execute(
                 f"UPDATE generators SET {key}=?, updated_at=? WHERE id=? AND {key} IS ?",
@@ -801,7 +893,7 @@ def revert_generator_fields(generator_id, expected: dict, restore: dict, actor="
             prospective = _row(row) or {}
             _validate_generator_network_identity(prospective)
             _validate_domain_connection_conflicts(conn, prospective)
-            _run_generator_write_guards(conn, prospective, before)
+            _validate_reverse_framing(conn, prospective, before)
             conn.execute(
                 "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
                 (now, actor, "revert", "generator", generator_id,
