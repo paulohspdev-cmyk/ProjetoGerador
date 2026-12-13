@@ -91,7 +91,9 @@ assert results == ["ok", "recusado"] and stored == 1, (results, stored)
 print("1) criações concorrentes: uma passa, a outra é recusada na transação: OK")
 
 # 2) edição: recusa dentro da transação e nada fica gravado
-other = db.create_generator(rec("C7103", "M-B", 7103, 3))
+# quem venceu a corrida na 7102 é aleatório; o outro gerador usa o modelo oposto ao vencedor
+winner = next(g for g in db.list_generators() if int(g["listen_port"]) == 7102)["controller_model"]
+other = db.create_generator(rec("C7103", "M-B" if winner == "M-A" else "M-A", 7103, 3))
 try:
     db.update_generator(other["id"], {"listen_port": 7102})
     raise AssertionError("update deveria ser recusado")
