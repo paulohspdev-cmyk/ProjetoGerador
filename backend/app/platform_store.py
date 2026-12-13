@@ -1210,6 +1210,18 @@ def get_lifecycle_operation(operation_id: str, generator_id: str | None = None) 
     return _operation_public(row)
 
 
+def get_active_lifecycle_operation(generator_id: str) -> dict | None:
+    """RCG-09 CR-02: a operação 'queued'/'running' do gerador (no máximo uma), ou None."""
+    with db.connect() as conn:
+        row = conn.execute(
+            """SELECT * FROM lifecycle_operations
+               WHERE generator_id=? AND status IN ('queued','running')
+               ORDER BY created_at LIMIT 1""",
+            (generator_id,),
+        ).fetchone()
+    return _operation_public(row)
+
+
 def claim_lifecycle_operation(lease_seconds: int = 900) -> dict | None:
     now = _now()
     lease_seconds = max(120, min(int(lease_seconds), 3600))
