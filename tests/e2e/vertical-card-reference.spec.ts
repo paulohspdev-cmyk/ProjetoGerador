@@ -278,6 +278,9 @@ test("vertical sem rede remove a concessionária do fluxo em ComAp e DSE", async
     await expect(card.locator('[role="button"][aria-label^="MCB"]')).toHaveCount(0);
     await expect(card.locator('[role="button"][aria-label^="GCB"]')).toHaveCount(1);
     await expect(card.getByText("CARGA", { exact: true })).toBeVisible();
+    // RCG-09 Fase 4: sem concessionária, sem medição de rede na tabela elétrica.
+    await expect(card.locator(".vref-data-row").filter({ hasText: "Rede (V)" })).toHaveCount(0);
+    await expect(card.locator(".vref-data-row").nth(1).locator("b")).toHaveCount(1);
   }
 });
 

@@ -249,16 +249,34 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
   const displayGcb = gen.gcb;
   const displayGcbKnown = gcbKnown;
 
+  // RCG-09 Fase 4: sem concessionária cadastrada (genset_only) não há medição de rede na tabela
+  // (o fluxo já tira torre e MCB); com rede ou desconhecido, a linha fica, com N/D sem leitura.
   const electricalRows = useMemo<ElectricalRow[]>(
     () => [
-      {
-        label: "Rede (V)",
-        values: [
-          { text: formatNumber(mainsKnown ? mainsL1 : null, 0), source: "mains", title: "L1-N" },
-          { text: formatNumber(mainsKnown ? mainsL2 : null, 0), source: "mains", title: "L2-N" },
-          { text: formatNumber(mainsKnown ? mainsL3 : null, 0), source: "mains", title: "L3-N" },
-        ],
-      },
+      ...(hasMainsSource
+        ? [
+            {
+              label: "Rede (V)",
+              values: [
+                {
+                  text: formatNumber(mainsKnown ? mainsL1 : null, 0),
+                  source: "mains" as const,
+                  title: "L1-N",
+                },
+                {
+                  text: formatNumber(mainsKnown ? mainsL2 : null, 0),
+                  source: "mains" as const,
+                  title: "L2-N",
+                },
+                {
+                  text: formatNumber(mainsKnown ? mainsL3 : null, 0),
+                  source: "mains" as const,
+                  title: "L3-N",
+                },
+              ],
+            },
+          ]
+        : []),
       {
         label: "Gerador (V)",
         values: [
@@ -271,11 +289,15 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         label: "Frequência (Hz)",
         alignRight: true,
         values: [
-          {
-            text: formatNumber(mainsKnown ? mainsFrequency : null, 1),
-            source: "mains",
-            title: "Rede",
-          },
+          ...(hasMainsSource
+            ? [
+                {
+                  text: formatNumber(mainsKnown ? mainsFrequency : null, 1),
+                  source: "mains" as const,
+                  title: "Rede",
+                },
+              ]
+            : []),
           { text: formatNumber(frequency, 1), source: "generator", title: "Gerador" },
         ],
       },
@@ -320,6 +342,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
       genL1,
       genL2,
       genL3,
+      hasMainsSource,
       mainsFrequency,
       mainsKnown,
       mainsL1,
