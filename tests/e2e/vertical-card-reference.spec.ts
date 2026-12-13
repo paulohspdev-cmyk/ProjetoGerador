@@ -133,7 +133,12 @@ test("vertical nasce diferente para ComAp e DSE", async ({ page }) => {
     );
     await expect(card.locator(".vref-data-row").nth(4).locator("b")).toHaveCount(3);
     await expect(card.locator(".vref-summary-grid")).toHaveCount(0);
-    await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(0);
+    // FAB-0126 traduziu a linha "Run Hours" do bloco do motor para "Horímetro"; o resumo antigo
+    // (summary-grid) continua fora do card.
+    await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(1);
+    await expect(
+      card.locator(".vref-engine-row").getByText("Horímetro", { exact: true }),
+    ).toHaveCount(1);
     await expect(card.getByText("Energia", { exact: true })).toHaveCount(0);
     await expect(card.getByText("Partidas", { exact: true })).toHaveCount(0);
     await expect(card.getByText(/ALARM LIST/)).toHaveCount(0);
