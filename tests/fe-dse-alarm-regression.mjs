@@ -106,6 +106,30 @@ assert.equal(isCommunicatingWithAlarm(stale), false);
 assert.equal(communicationStatusLabel(stale, "ALARME"), "ALARME");
 assert.deepEqual(dseAlarmRows(stale, null, "dse"), []);
 assert.equal(dseAlarmSummary(stale), "");
+// FAB-0129: a função isolada protege sozinha. Bitfield 4096 (Shutdown) com leitura antiga,
+// sem comunicação, retirado ou não configurado = nenhuma linha de alarme ativo.
+for (const [label, gen] of [
+  ["telemetryStale", { ...g191, telemetryStale: true }],
+  ["stale sem alarmState (backend antigo)", { id: "g", status: "alerta", telemetryStale: true }],
+  ["communicating=false", { ...g191, communicating: false }],
+  ["status offline", { id: "g", status: "offline", alarmState: undefined }],
+  ["communication offline", { id: "g", status: "alerta", communication: "offline" }],
+  ["communication degraded", { id: "g", status: "alerta", communication: "degraded" }],
+  ["retirado", { ...g191, enabled: false }],
+  ["não configurado", { id: "g", status: "nao_configurado" }],
+]) {
+  assert.deepEqual(
+    dseAlarmRows(gen, 4096, "dse"),
+    [],
+    `${label}: bitfield antigo virou alarme ativo`,
+  );
+  assert.deepEqual(
+    dseAlarmRows(gen, 0x3c00, "dse"),
+    [],
+    `${label}: bitfield antigo virou alarme ativo`,
+  );
+  assert.equal(dseAlarmSummary(gen), "", `${label}: resumo de alarme com leitura antiga`);
+}
 const partial = { ...g191, communicating: false };
 assert.equal(communicationStatusLabel(partial, "ALARME"), "ALARME");
 const online = {
