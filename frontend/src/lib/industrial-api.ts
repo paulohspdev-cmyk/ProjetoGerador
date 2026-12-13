@@ -85,6 +85,8 @@ export type GeneratorLifecycle = {
   binding?: unknown;
   industrialStateConsistent?: boolean;
   canDeleteSafely: boolean;
+  /** RCG-09 CR-02: "" = o Controller Pack permite provisionar; texto = motivo da recusa. */
+  provisionRefusal?: string | undefined;
 };
 
 export type LifecycleTransport =
