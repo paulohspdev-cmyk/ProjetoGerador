@@ -192,6 +192,38 @@ _COMAP_SENTINEL_KEYS = {
     "fuel_level",
     "maintenance_hours",
 }
+# RCG-08 F05-02: no InteliGen 200, 0x8000 (16 bits) e 0x80000000 (32 bits) = N/D, nunca número.
+# Fonte: controllers/production/comap/inteligen-200/MODBUS_EXPORT.md ("Regras de segurança") e
+# manifest.json ("notes"). Aqui entram os canais de medição do mapa do pack que ainda não estão em
+# _COMAP_SENTINEL_KEYS, fora das palavras de estado *_raw. Vale só para os modelos
+# cuja documentação confirma a regra; outros ComAp não são generalizados.
+_IG200_MODELS = frozenset({"inteligen 200", "ig200", "ig 200", "comap inteligen 200"})
+_IG200_SENTINEL_KEYS = frozenset({
+    "rpm",
+    "frequency",
+    "voltage_l1",
+    "voltage_l2",
+    "voltage_l3",
+    "voltage_l1_l2",
+    "voltage_l2_l3",
+    "voltage_l3_l1",
+    "current_l1",
+    "current_l2",
+    "current_l3",
+    "mains_frequency",
+    "mains_voltage_l1",
+    "mains_voltage_l2",
+    "mains_voltage_l3",
+    "mains_voltage_l1_l2",
+    "mains_voltage_l2_l3",
+    "mains_voltage_l3_l1",
+    "nominal_voltage",
+    "nominal_current",
+    "nominal_power_kw",
+    "number_starts",
+    "genset_kwh",
+    "run_hours",
+})
 RAPID_READER_TIMEOUT = _env_seconds("RC_RAPID_READER_TIMEOUT", 4.0, 1.0, 60.0)
 BRIDGE_STATUS_STALE_SECONDS = _env_seconds("RC_BRIDGE_STATUS_STALE_SECONDS", 15.0, 5.0, 3600.0)
 _CONTROLLER_HEALTH_KEYS = (
@@ -345,7 +377,12 @@ def _is_undefined_raw(generator, key, raw_value):
         return False
 
     if controller_type == "COMAP":
-        return key in _COMAP_SENTINEL_KEYS and value in _COMAP_UNDEFINED
+        if value not in _COMAP_UNDEFINED:
+            return False
+        if key in _COMAP_SENTINEL_KEYS:
+            return True
+        model = " ".join(str(generator.get("controller_model") or "").casefold().split())
+        return model in _IG200_MODELS and key in _IG200_SENTINEL_KEYS
     if controller_type == "DSE":
         return key not in _DSE_STATUS_KEYS and (
             value in _DSE_16_UNDEFINED or value in _DSE_32_UNDEFINED
@@ -1387,11 +1424,12 @@ def _frontend_generator(
         "maintenance": values.get("maintenance_hours"),
         "runHours": values.get("run_hours"),
         "latency": None,
+        # RCG-08 F06-03: sem alarm_count nem alarm_active, None (N/D), nunca 0.
         "alarms": int(values.get("alarm_count") or 0)
         if "alarm_count" in values
-        else 1
-        if values.get("alarm_active")
-        else 0,
+        else (1 if values.get("alarm_active") else 0)
+        if "alarm_active" in values
+        else None,
         "mcb": bool(values.get("mcb_closed", False)),
         "gcb": bool(values.get("gcb_closed", False)),
         "mains": {

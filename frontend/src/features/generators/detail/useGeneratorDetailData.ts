@@ -42,9 +42,14 @@ export function useGeneratorDetailData(gen: Generator) {
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
+    // FAB-0126 (1): ao trocar de gerador, nunca mostrar eventos do anterior enquanto carrega.
+    setEvents([]);
+    setEventError("");
     const load = async () => {
       try {
-        const rows = await rcApi.events.list(300, gen.id);
+        const rows = (await rcApi.events.list(300, gen.id)).filter(
+          (row) => row.generator_id === gen.id,
+        );
         if (!active) return;
         setEvents(rows);
         setEventError("");

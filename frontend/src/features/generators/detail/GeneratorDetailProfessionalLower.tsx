@@ -17,10 +17,12 @@ import {
 import { Pill } from "@/features/scada/kit";
 import type { EventItemApi } from "@/lib/api";
 import type { MaintenancePlan } from "@/lib/industrial-api";
+import { userMessage } from "@/data/generators";
 import { cn } from "@/lib/utils";
 
 import { dseAlarmRows } from "../dse-alarm-display";
-import type { GeneratorDetailModel } from "./generator-detail-model";
+import { detailAlarmPanel, maintenancePlanBadge } from "./detail-status-badges";
+import { detailAlarmEvents, type GeneratorDetailModel } from "./generator-detail-model";
 import { NeedleGauge } from "./GeneratorDetailProfessionalPrimitives";
 import {
   HistoryPanel,
@@ -86,22 +88,29 @@ export function GeneratorDetailProfessionalLower({
       ]
         .filter(Boolean)
         .join(" · ") || "N/D",
-    ok: plan.state === "ok" || plan.state == null,
+    badge: maintenancePlanBadge(plan.state),
   }));
 
-  const eventRows = events.slice(0, 3).map((event) => ({
-    time: new Date(event.created_at * 1000).toLocaleTimeString("pt-BR", {
-      hour: "2-digit",
-      minute: "2-digit",
-    }),
-    message: event.message,
-    tone:
-      event.level === "FAULT" || event.level === "ERROR"
-        ? ("err" as const)
-        : event.level === "WARN" || event.level === "WARNING"
-          ? ("warn" as const)
-          : ("info" as const),
-  }));
+  // FAB-0126 (1): o quadro ALARMES mostra só eventos DESTE gerador e só de nível de alarme
+  // (aviso/falha). Evento informativo (ex.: "Gerador G-213 cadastrado", que guarda a TAG do
+  // momento do cadastro) não é alarme. Data + hora, nunca só a hora.
+  const eventRows = detailAlarmEvents(events, model.alarmGen.id)
+    .slice(0, 3)
+    .map((event) => ({
+      time: new Date(event.created_at * 1000).toLocaleString("pt-BR", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      message: userMessage(event.message),
+      tone:
+        event.level === "FAULT" || event.level === "ERROR"
+          ? ("err" as const)
+          : event.level === "WARN" || event.level === "WARNING"
+            ? ("warn" as const)
+            : ("info" as const),
+    }));
 
   // FAB-0123: alarme DSE explicado pelo backend (page 154 quando lida; senão a classe do bitfield).
   const dseStatusRows = dseAlarmRows(model.alarmGen, model.controllerStatusFlagsRaw, "dse").map(
@@ -112,7 +121,8 @@ export function GeneratorDetailProfessionalLower({
     }),
   );
   const alarmRows = [...dseStatusRows, ...eventRows].slice(0, 3);
-  const alarmsOk = !alarmRows.length && (model.alarms == null || model.alarms <= 0);
+  const alarmPanel = detailAlarmPanel(alarmRows.length, model.alarms);
+  const alarmsOk = alarmPanel === "ok";
 
   const paramSkip = new Set([
     "modo de operação",
@@ -273,7 +283,7 @@ export function GeneratorDetailProfessionalLower({
 
         <section className="gen-detail-section min-h-0 overflow-hidden rounded-xl p-1.5 xl:col-span-5">
           <div className="mb-0.5 flex items-center justify-between gap-2">
-            <h2 className="text-[11px] font-extrabold">ENGINE STATUS</h2>
+            <h2 className="text-[11px] font-extrabold">ESTADO DO MOTOR</h2>
             <span
               className={cn(
                 "rounded-sm border px-1.5 py-0.5 text-[9px] font-bold tracking-wider",
@@ -282,47 +292,53 @@ export function GeneratorDetailProfessionalLower({
                   : "border-border bg-muted text-muted-foreground",
               )}
             >
-              {model.runningKnown ? (model.running ? "RUNNING" : "STOPPED") : "N/D"}
+              {model.runningKnown ? (model.running ? "EM FUNCIONAMENTO" : "PARADO") : "N/D"}
             </span>
           </div>
           <EngineRow
             icon={<Gauge className="size-3" />}
-            label="Oil Pressure"
+            label="Pressão do óleo"
             value={unitText(model.oil, model.oilUnit, 1)}
           />
           <EngineRow
             icon={<Thermometer className="size-3" />}
-            label="Coolant Temp."
+            label="Temperatura da água"
             value={unitText(model.temp, model.tempUnit, 0)}
           />
           <EngineRow
             icon={<Fuel className="size-3" />}
-            label="Fuel Level"
+            label="Nível de combustível"
             value={unitText(model.fuel, model.fuelUnit, 0)}
           />
           <EngineRow
             icon={<Battery className="size-3" />}
-            label="Battery"
+            label="Bateria"
             value={unitText(model.batt, "V", 1)}
           />
           <EngineRow
             icon={<Zap className="size-3" />}
-            label="Alternator"
+            label="Alternador de carga (D+)"
             value={unitText(model.alt, "V", 1)}
           />
           <EngineRow
             icon={<Clock3 className="size-3" />}
-            label="Run Hours"
+            label="Horímetro"
             value={unitText(model.runHours, "h", 1)}
           />
           <EngineRow
             icon={<Wrench className="size-3" />}
-            label="Maintenance"
-            value={unitText(model.maintenance, "h", 0)}
+            label="Manutenção"
+            value={
+              model.maintenance != null &&
+              Number.isFinite(model.maintenance) &&
+              model.maintenance < 0
+                ? "Vencida"
+                : unitText(model.maintenance, "h", 0)
+            }
           />
           <EngineRow
             icon={<Fuel className="size-3" />}
-            label="Autonomy"
+            label="Autonomia"
             value={model.autonomyLabel || "N/D"}
           />
         </section>
@@ -345,6 +361,7 @@ export function GeneratorDetailProfessionalLower({
             configuredTrendMetrics={configuredTrendMetrics}
             trendErrors={trendErrors}
             loading={trendsLoading}
+            unavailableReason={model.historyUnavailable}
           />
         ))}
       </div>
@@ -400,6 +417,14 @@ export function GeneratorDetailProfessionalLower({
           ) : null}
           {alarmsOk ? (
             <p className="text-[11px] text-muted-foreground">Sem alarmes ativos</p>
+          ) : alarmPanel === "nd" ? (
+            <p className="text-[11px] text-muted-foreground">
+              Alarmes: N/D (sem leitura comprovada)
+            </p>
+          ) : alarmPanel === "count" ? (
+            <p className="text-[11px] text-alert">
+              {model.alarms} alarme(s) ativo(s) na controladora, sem detalhe
+            </p>
           ) : (
             <ul className="space-y-0.5 overflow-hidden">
               {alarmRows.map((event) => (
@@ -447,7 +472,7 @@ export function GeneratorDetailProfessionalLower({
                 >
                   <span className="min-w-0 truncate font-semibold">{plan.name}</span>
                   <span className="shrink-0 text-muted-foreground">{plan.next}</span>
-                  <Pill tone={plan.ok ? "ok" : "warn"}>{plan.ok ? "OK" : "Próx."}</Pill>
+                  <Pill tone={plan.badge.tone}>{plan.badge.label}</Pill>
                 </div>
               ))}
             </div>

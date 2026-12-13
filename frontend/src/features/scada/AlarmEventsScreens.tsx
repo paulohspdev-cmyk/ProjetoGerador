@@ -1,3 +1,4 @@
+import { userMessage } from "@/data/generators";
 import { useEffect, useMemo, useState } from "react";
 import { Activity, BellRing, CalendarDays, CirclePlay, Radio, Search } from "lucide-react";
 
@@ -59,7 +60,7 @@ export function AlarmsScreen() {
                   <Pill tone={r.severity === "falha" ? "err" : "warn"}>{r.severity}</Pill>
                 ),
               },
-              { label: "Mensagem", render: (r) => r.message },
+              { label: "Mensagem", render: (r) => userMessage(r.message) },
               { label: "Desde", render: (r) => <span className="num">{r.since}</span> },
               {
                 label: "ACK",
@@ -139,17 +140,17 @@ export function EventsScreen() {
 
   const hourBuckets = useMemo(() => {
     const result = Array.from({ length: 24 }, (_, index) => {
-      const date = new Date(Date.now() - (23 - index) * 3600_000);
+      // FAB-0126 (13): hora no fuso da operação (America/Sao_Paulo, offset de hora cheia).
+      const at = Date.now() - (23 - index) * 3600_000;
       return {
-        key: `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}-${date.getHours()}`,
-        label: `${String(date.getHours()).padStart(2, "0")}:00`,
+        key: Math.floor(at / 3600_000),
+        label: `${new Date(at).toLocaleTimeString("pt-BR", { hour: "2-digit" }).slice(0, 2)}:00`,
         count: 0,
       };
     });
     const byKey = new Map(result.map((bucket) => [bucket.key, bucket]));
     for (const row of last24h) {
-      const date = new Date(row.created_at * 1000);
-      const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}-${date.getHours()}`;
+      const key = Math.floor((row.created_at * 1000) / 3600_000);
       const bucket = byKey.get(key);
       if (bucket) bucket.count += 1;
     }
@@ -247,7 +248,9 @@ export function EventsScreen() {
                       <td className="border-b border-border/45 px-3 py-2.5">
                         <Pill tone={levelTone(row.level)}>{row.level}</Pill>
                       </td>
-                      <td className="border-b border-border/45 px-3 py-2.5">{row.message}</td>
+                      <td className="border-b border-border/45 px-3 py-2.5">
+                        {userMessage(row.message)}
+                      </td>
                       <td className="border-b border-border/45 px-3 py-2.5 text-muted-foreground">
                         {row.site || "—"}
                       </td>
@@ -396,7 +399,7 @@ export function EventsScreen() {
                     <Pill tone="err">{row.level}</Pill>
                   </div>
                   <p className="mt-1 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
-                    {row.message}
+                    {userMessage(row.message)}
                   </p>
                 </div>
               ))}
