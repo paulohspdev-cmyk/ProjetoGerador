@@ -167,7 +167,11 @@ _DSE_16_UNDEFINED = {float(value) for value in range(0xFFF8, 0x10000)} | {
 _DSE_32_UNDEFINED = {float(value) for value in range(0xFFFFFFF8, 0x100000000)} | {
     float(value) for value in range(0x7FFFFFF8, 0x80000000)
 }
-_DSE_STATUS_KEYS = {"controller_mode_raw", "controller_status_flags_raw"}
+DSE_NAMED_ALARM_COUNT_KEY = "dse_named_alarm_count"
+DSE_NAMED_ALARM_WORD_KEYS = tuple(f"dse_named_alarm_{offset}" for offset in range(1, 16))
+DSE_NAMED_ALARM_KEYS = frozenset({DSE_NAMED_ALARM_COUNT_KEY, *DSE_NAMED_ALARM_WORD_KEYS})
+# Bitfields/palavras de estado: todo valor 0..0xFFFF é válido (na page 154, 0xF = "unimplemented").
+_DSE_STATUS_KEYS = {"controller_mode_raw", "controller_status_flags_raw", *DSE_NAMED_ALARM_KEYS}
 
 _COMAP_SENTINEL_KEYS = {
     "fuel_rate",
@@ -1040,27 +1044,192 @@ def _derive_breaker_feedback(values):
     return ["mcb_closed", "gcb_closed"]
 
 
+# FAB-0123: decodificação somente leitura dos alarmes DSE GenComm. Duas fontes, ambas lidas por
+# FC03 pelo motor de telemetria (nunca escrita/reset):
+# 1. page 3/offset 6 (controller_status_flags_raw): diz QUAL classe de alarme está ativa
+#    (warning, electrical trip, shutdown, control-unit failure), mas não qual alarme;
+# 2. page 154 (registro 39424, 16 palavras), "named alarm conditions" do DSE61xx MKII
+#    (modelNumber 32807 = DSE6120 MKII): palavra 0 = quantidade; palavras 1..15 = 4 alarmes por
+#    palavra, 4 bits cada, com o código de condição. Mesmo mapa da sonda
+#    controllers/tools/dse_gencomm_probe.py. Canais: dse_named_alarm_count e dse_named_alarm_1.._15.
+#    Só decodificados por nome em modelo 61xx MKII com a página completa; nada é inventado.
+# page 3 / offset 6. 0x0200 (telemetry alarm) não é alarme de processo: fica de fora.
+_DSE_STATUS_FLAG_BITS = (
+    (0x2000, "control_unit_failure", "fault", "Falha da unidade de controle (Control Unit Failure)"),
+    (0x1000, "shutdown", "fault", "Parada por alarme (Shutdown)"),
+    (0x0800, "electrical_trip", "alarm", "Desarme elétrico (Electrical Trip)"),
+    (0x0400, "warning", "warning", "Aviso (Warning)"),
+)
+
+DSE61XX_MKII_NAMED_ALARMS = {
+    1: ("Emergency stop", "Low oil pressure", "High coolant temperature", "Low coolant temperature"),
+    2: ("Under speed", "Over speed", "Generator under frequency", "Generator over frequency"),
+    3: ("Generator low voltage", "Generator high voltage", "Battery low voltage", "Battery high voltage"),
+    4: ("Charge alternator failure", "Fail to start", "Fail to stop", "Generator fail to close"),
+    5: ("Mains fail to close", "Oil pressure sender fault", "Loss of magnetic pickup", "Magnetic pickup open circuit"),
+    6: ("Generator high current", "Calibration lost", "Low fuel level", "CAN ECU Warning"),
+    7: ("CAN ECU Shutdown", "CAN ECU Data fail", "Low oil level switch", "High temperature switch"),
+    8: ("Low fuel level switch", "Expansion unit watchdog alarm", "kW overload alarm", "Negative phase sequence current alarm"),
+    9: ("Earth fault trip alarm", "Generator phase rotation alarm", "Auto Voltage Sense Fail", "Maintenance alarm"),
+    10: ("Loading frequency alarm", "Loading voltage alarm", "Fuel usage running", "Fuel usage stopped"),
+    11: ("Protections disabled", "Protections blocked", "Generator Short Circuit", "Mains High Current"),
+    12: ("Mains Earth Fault", "Mains Short Circuit", "ECU protect", "ECU Malfunction"),
+    13: ("ECU Information", "ECU Shutdown", "ECU Warning", "ECU Electrical Trip"),
+    14: ("ECU After treatment", "ECU Water In Fuel", "Generator Reverse Power", "Generator Positive VAr"),
+    15: ("Generator Negative VAr", "LCD Heater Low Voltage", "LCD Heater High Voltage", "DEF Level Low"),
+}
+
+# Código de condição (4 bits) da page 154, conforme GenComm (Q01 rev 92):
+# 2/3/4 = alarme ativo (warning, shutdown, electrical trip). 10 = indicação ativa: só
+# informativa, nunca conta como alarme. 5 e demais códigos reservados/inativos são ignorados.
+_DSE_NAMED_ALARM_CONDITIONS = {
+    2: ("warning", "warning", "aviso"),
+    3: ("shutdown", "fault", "parada"),
+    4: ("electrical_trip", "alarm", "desarme elétrico"),
+}
+_DSE_NAMED_INDICATION_CODE = 10
+
+_DSE61XX_MKII_MODELS = {"DSE6110MKII", "DSE6120MKII", "6110MKII", "6120MKII"}
+
+
+def _is_dse(generator) -> bool:
+    return str(generator.get("controller_type") or "").strip().upper() == "DSE"
+
+
+def _dse_has_named_alarm_map(generator) -> bool:
+    model = "".join(str(generator.get("controller_model") or "").upper().split())
+    return model.replace("-", "") in _DSE61XX_MKII_MODELS
+
+
+def _dse_word(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number != int(number) or not 0 <= number <= 0xFFFF:
+        return None
+    return int(number)  # bitfield: sem sentinela (ver _DSE_STATUS_KEYS)
+
+
+def dse_status_flag_alarms(raw):
+    """Bits de alarme ativos em page 3/offset 6, do mais grave ao menos grave."""
+    flags = _dse_word(raw)
+    if flags is None:
+        return None
+    return [
+        {"code": f"0x{mask:04X}", "kind": kind, "severity": severity, "text": text}
+        for mask, kind, severity, text in _DSE_STATUS_FLAG_BITS
+        if flags & mask
+    ]
+
+
+def _dse_page154(generator, values):
+    """(alarmes, indicações) ativos da page 154, ou None se a página não está disponível."""
+    if not _is_dse(generator) or not _dse_has_named_alarm_map(generator):
+        return None
+    words = {offset: _dse_word(values.get(key)) for offset, key in enumerate(DSE_NAMED_ALARM_WORD_KEYS, start=1)}
+    if any(word is None for word in words.values()):
+        return None  # página incompleta: não afirma ausência de alarme
+    alarms, indications = [], []
+    for offset, word in words.items():
+        states = ((word >> 12) & 0xF, (word >> 8) & 0xF, (word >> 4) & 0xF, word & 0xF)
+        for name, state in zip(DSE61XX_MKII_NAMED_ALARMS[offset], states):
+            if state in _DSE_NAMED_ALARM_CONDITIONS:
+                kind, severity, label = _DSE_NAMED_ALARM_CONDITIONS[state]
+                alarms.append(
+                    {
+                        "name": name,
+                        "condition": kind,
+                        "conditionCode": state,
+                        "severity": severity,
+                        "text": f"{name} ({label})",
+                        "registerOffset": offset,
+                    }
+                )
+            elif state == _DSE_NAMED_INDICATION_CODE:
+                indications.append(
+                    {
+                        "name": name,
+                        "condition": "active_indication",
+                        "conditionCode": state,
+                        "severity": "info",
+                        "text": f"{name} (indicação)",
+                        "registerOffset": offset,
+                    }
+                )
+    return alarms, indications
+
+
+def dse_named_alarms(generator, values):
+    """Alarmes nomeados ativos da page 154 (sem indicações), ou None se a página não está disponível."""
+    page = _dse_page154(generator, values)
+    return None if page is None else page[0]
+
+
+def dse_named_indications(generator, values):
+    """Indicações ativas da page 154 (só informativas), ou None se a página não está disponível."""
+    page = _dse_page154(generator, values)
+    return None if page is None else page[1]
+
+
+def dse_alarm_state(generator, values):
+    """Estado de alarme DSE para a API. None quando não há bitfield nem page 154."""
+    if not _is_dse(generator):
+        return None
+    flags = dse_status_flag_alarms(values.get("controller_status_flags_raw"))
+    named = dse_named_alarms(generator, values)
+    if flags is None and named is None:
+        return None
+    flags = flags or []
+    active = bool(flags) or bool(named)
+    if named:
+        source = "dse_page154"
+        text = "; ".join(item["text"] for item in named)
+    elif flags:
+        source = "dse_status_flags"
+        text = "; ".join(item["text"] for item in flags)
+        text += (
+            " — alarme específico não disponível (page 154 não lida para este perfil)"
+            if named is None
+            else " — nenhum alarme nomeado ativo na page 154"
+        )
+    else:
+        source = "dse_page154" if named is not None else "dse_status_flags"
+        text = ""
+    return {
+        "active": active,
+        "source": source,
+        "flags": flags,
+        "named": named,
+        # indicações da page 154: só informativas, nunca contam como alarme
+        "indications": dse_named_indications(generator, values),
+        "text": text,
+        "acknowledgeLocally": active,  # reconhecimento/reset só no display da controladora
+    }
+
+
 def _derive_dse_status(generator, values):
     """Deriva apenas estados DSE inequívocos do bitfield GenComm page 3/offset 6.
 
     O bit de telemetry alarm (0x0200) não representa necessariamente um alarme
     de processo. Warning, electrical trip, shutdown e control-unit failure são
     tratados como condição ativa. A contagem exata exige page 154; portanto só
-    materializamos alarm_count=0 quando o bitfield garante ausência desses estados.
+    materializamos alarm_count=0 quando o bitfield garante ausência desses estados,
+    ou a contagem real quando a page 154 (FAB-0123) foi lida por inteiro.
     """
-    if str(generator.get("controller_type") or "").strip().upper() != "DSE":
+    if not _is_dse(generator):
         return []
-    raw = values.get("controller_status_flags_raw")
-    if raw is None:
+    flags = dse_status_flag_alarms(values.get("controller_status_flags_raw"))
+    named = dse_named_alarms(generator, values)
+    if flags is None and named is None:
         return []
-    try:
-        flags = int(raw)
-    except (TypeError, ValueError, OverflowError):
-        return []
-    active = bool(flags & 0x3C00)  # warning, electrical trip, shutdown, unit failure
+    active = bool(flags) or bool(named)
     values["alarm_active"] = 1 if active else 0
     derived = ["alarm_active"]
-    if not active:
+    if named:
+        values["alarm_count"] = len(named)
+        derived.append("alarm_count")
+    elif not active:
         values["alarm_count"] = 0
         derived.append("alarm_count")
     return derived
@@ -1100,6 +1269,15 @@ def _frontend_generator(
 ):
     enabled = bool(generator.get("enabled"))
     online = status == "online"
+    # FAB-0123: comunicação e alarme são eixos separados. Uma controladora que responde com
+    # telemetria atual está comunicando mesmo com alarme ativo (status "alerta", nunca offline).
+    communicating = bool(
+        enabled
+        and status in {"online", "fault"}
+        and (health or {}).get("controller") == "responding"
+        and not telemetry_stale
+    )
+    alarm_state = dse_alarm_state(generator, values) if not telemetry_stale else None
     warning = status in {"fault", "connected", "partial"}
     defined_metrics = sorted(set(defined or []))
     configured_metrics = sorted(set(configured_metrics or []))
@@ -1180,6 +1358,11 @@ def _frontend_generator(
         "site": generator.get("site") or "",
         "enabled": enabled,
         "status": ui_status,
+        "communicating": communicating,
+        "communication": (
+            "online" if communicating else ui_status if ui_status in {"offline", "nao_configurado"} else "degraded"
+        ),
+        "alarmState": alarm_state,
         "mode": _mode(generator, values),
         "ip": generator.get("host")
         or (f"TCP {generator.get('listen_port')}" if generator.get("listen_port") else "—"),
@@ -1857,6 +2040,14 @@ def dashboard(generators):
     return {
         "total": len(generators),
         "online": sum(effective_status(g) == "online" for g in generators),
+        # FAB-0123: comunicando = online + em alarme mas respondendo (não some como offline).
+        "communicating": sum(
+            bool(g.get("communicating")) and not g.get("telemetryStale") for g in generators
+        ),
+        "onlineWithAlarm": sum(
+            bool(g.get("communicating")) and not g.get("telemetryStale") and effective_status(g) == "alerta"
+            for g in generators
+        ),
         "alerts": sum(effective_status(g) == "alerta" for g in generators),
         "offline": sum(effective_status(g) == "offline" for g in generators),
         "notConfigured": sum(effective_status(g) == "nao_configurado" for g in generators),
