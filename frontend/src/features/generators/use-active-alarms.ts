@@ -147,8 +147,3 @@ export function useActiveIndustrialAlarmsState(pollMs = 15000): ActiveAlarmsSnap
 
   return snapshot;
 }
-
-/** Shared active industrial alarms list (backward-compatible wrapper). */
-export function useActiveIndustrialAlarms(pollMs = 15000): IndustrialAlarm[] {
-  return useActiveIndustrialAlarmsState(pollMs).alarms;
-}
