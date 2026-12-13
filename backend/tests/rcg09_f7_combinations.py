@@ -84,11 +84,19 @@ with TestClient(app) as client:
           "gravados, provisão enfileirada, nada provisionado nem comunicando só por salvar: OK")
 
     # 2) falha da provisão: a operação termina com erro; sem vínculo, sem sucesso falso
-    # a mais antiga na fila é a 1ª combinação; o executor a assume e ela falha
+    # O executor assume operações da fila até chegar à desta combinação; ela falha. A ordem da
+    # fila (created_at em segundos) pode empatar, então o teste não depende dela (Q01 rev 125).
+    # As demais assumidas terminam sem tocar nesta combinação.
     row, op = created["DSE/porta/com rede"]
     gid = row["id"]
-    claimed = platform_store.claim_lifecycle_operation()
-    assert claimed and claimed["operationId"] == op["operationId"], claimed
+    for _ in range(len(created)):
+        claimed = platform_store.claim_lifecycle_operation()
+        assert claimed, "operação da combinação não estava na fila"
+        if claimed["operationId"] == op["operationId"]:
+            break
+        assert platform_store.finish_lifecycle_operation(claimed["operationId"], error="fora deste teste")
+    else:
+        raise AssertionError("operação da combinação não foi assumida")
     assert platform_store.finish_lifecycle_operation(op["operationId"], error="Rapid SCADA indisponível")
     failed = platform_store.get_lifecycle_operation(op["operationId"], gid)
     assert failed["status"] == "failed", failed
