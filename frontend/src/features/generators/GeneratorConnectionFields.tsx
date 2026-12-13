@@ -29,8 +29,6 @@ type Props = {
   setListenPort: (value: string) => void;
   modbusUnit: string;
   setModbusUnit: (value: string) => void;
-  rapidDeviceNum: string;
-  setRapidDeviceNum: (value: string) => void;
   baudRate: string;
   setBaudRate: (value: string) => void;
   parity: string;
@@ -207,13 +205,6 @@ export function GeneratorConnectionFields(props: Props) {
             value={props.modbusUnit}
             numeric
             onChange={props.setModbusUnit}
-          />
-          <Field
-            label="Identificador de telemetria"
-            value={props.rapidDeviceNum}
-            placeholder="Automático"
-            numeric
-            onChange={props.setRapidDeviceNum}
           />
 
           {isSerial && (
