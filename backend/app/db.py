@@ -563,6 +563,44 @@ def _normalize_fuel_capacity_l(value):
     return number
 
 
+# RCG-09 CR-03 (Q01 rev 116): regras de conexão que dependem dos OUTROS geradores (ex.: framing
+# misto numa porta reverse TCP) precisam ser checadas na mesma transação da gravação; checar antes
+# deixa duas gravações concorrentes passarem. A camada de produto registra o guard; o banco o chama
+# sob BEGIN IMMEDIATE (o SQLite serializa escritores) em toda gravação de gerador: criar, editar
+# (inclusive a reconfiguração industrial e o rollback dela) e a compensação CAS. O guard recebe o
+# registro como ficará gravado, o registro anterior (None ao criar) e os demais geradores, todos
+# lidos dentro da transação, e recusa com uma exceção (a transação é desfeita, nada fica gravado).
+# O anterior permite ao guard julgar só o que a gravação muda (editar o nome de um legado não
+# esbarra numa regra de conexão que ele já violava).
+_GENERATOR_WRITE_GUARDS: list = []
+
+
+def register_generator_write_guard(guard) -> None:
+    """Registra ``guard(record, previous, others)``; idempotente (registrar de novo não duplica)."""
+    if guard not in _GENERATOR_WRITE_GUARDS:
+        _GENERATOR_WRITE_GUARDS.append(guard)
+
+
+_READ_PREVIOUS = object()
+
+
+def _run_generator_write_guards(conn, record: dict, previous=_READ_PREVIOUS) -> None:
+    """``previous`` padrão: lido agora, antes da gravação; quem já gravou passa o anterior."""
+    if not _GENERATOR_WRITE_GUARDS:
+        return
+    generator_id = str(record.get("id") or "")
+    if previous is _READ_PREVIOUS:
+        previous = _row(
+            conn.execute("SELECT * FROM generators WHERE id=?", (generator_id,)).fetchone()
+        )
+    others = [
+        _row(row)
+        for row in conn.execute("SELECT * FROM generators WHERE id<>?", (generator_id,)).fetchall()
+    ]
+    for guard in list(_GENERATOR_WRITE_GUARDS):
+        guard(dict(record), previous, others)
+
+
 def create_generator(data, actor="system"):
     now = int(time.time())
     generator_id = data.get("id") or f"gen-{uuid.uuid4().hex[:12]}"
@@ -592,6 +630,7 @@ def create_generator(data, actor="system"):
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _validate_domain_connection_conflicts(conn, record)
+        _run_generator_write_guards(conn, record)
         conn.execute(
             """
             INSERT INTO generators (
@@ -714,6 +753,7 @@ def update_generator(
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _validate_domain_connection_conflicts(conn, prospective)
+        _run_generator_write_guards(conn, prospective)
         conn.execute(f"UPDATE generators SET {', '.join(fields)} WHERE id=?", values)
         conn.execute(
             "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
@@ -748,6 +788,7 @@ def revert_generator_fields(generator_id, expected: dict, restore: dict, actor="
     restored = []
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        before = _row(conn.execute("SELECT * FROM generators WHERE id=?", (generator_id,)).fetchone())
         for key in keys:
             cursor = conn.execute(
                 f"UPDATE generators SET {key}=?, updated_at=? WHERE id=? AND {key} IS ?",
@@ -760,6 +801,7 @@ def revert_generator_fields(generator_id, expected: dict, restore: dict, actor="
             prospective = _row(row) or {}
             _validate_generator_network_identity(prospective)
             _validate_domain_connection_conflicts(conn, prospective)
+            _run_generator_write_guards(conn, prospective, before)
             conn.execute(
                 "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
                 (now, actor, "revert", "generator", generator_id,

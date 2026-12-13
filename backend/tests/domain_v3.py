@@ -625,3 +625,12 @@ _fab0109_cas = _fab0109_cas_subprocess.run(
 )
 assert _fab0109_cas.returncode == 0, _fab0109_cas.stdout
 print("Reversão de gerador com compare-and-swap (FAB-0109 M9): OK")
+
+# RCG-09 CR-03 (Q01 rev 116): guard de gravação de gerador na transação (processo separado).
+_rcg09_cr03_db = _fab0109_cas_subprocess.run(
+    [_fab0109_cas_sys.executable, str(_Fab0109CasPath(__file__).resolve().parent / "rcg09_cr03_db_write_guard.py")],
+    cwd=_Fab0109CasPath(__file__).resolve().parents[1], stdout=_fab0109_cas_subprocess.PIPE,
+    stderr=_fab0109_cas_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _rcg09_cr03_db.returncode == 0, _rcg09_cr03_db.stdout
+print("Guard de gravação de gerador na transação (RCG-09 CR-03): OK")
