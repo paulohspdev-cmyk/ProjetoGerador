@@ -11,6 +11,13 @@ import {
   Zap,
 } from "lucide-react";
 
+// FAB-0126 (10): horas até a manutenção. Negativo ou zero nunca vira "-0 h".
+export function maintenanceText(value: number | null) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value < 0) return "Vencida";
+  return valueText(Math.round(value), "h", 0);
+}
+
 function valueText(value: number | null, unit: string, digits = 0) {
   if (value == null || !Number.isFinite(value)) return "—";
   return (
@@ -64,49 +71,51 @@ export function VerticalEngine({
   return (
     <section className="vref-section vref-engine">
       <div className="vref-engine-heading">
-        <h4>ENGINE STATUS</h4>
+        <h4>ESTADO DO MOTOR</h4>
         <span className={cn(!runningKnown ? "is-unknown" : running ? "is-running" : "is-stopped")}>
-          {!runningKnown ? "N/D" : running ? "RUNNING" : "STOPPED"}
+          {!runningKnown ? "N/D" : running ? "EM FUNCIONAMENTO" : "PARADO"}
         </span>
       </div>
       <div className="vref-engine-row">
         <Gauge />
-        <span>Oil Pressure</span>
+        <span>Pressão do óleo</span>
         <b>{valueText(oil, oilUnit, 1)}</b>
       </div>
       <div className="vref-engine-row">
         <Thermometer />
-        <span>Coolant Temp.</span>
+        <span>Temperatura da água</span>
         <b>{valueText(coolant, coolantUnit, 0)}</b>
       </div>
       <div className="vref-engine-row" data-quality={fuelOutOfRange ? "out-of-range" : "normal"}>
         <Fuel />
-        <span>Fuel Level</span>
+        <span>Nível de combustível</span>
         <b>{valueText(fuel, fuelUnit, 0)}</b>
       </div>
       <div className="vref-engine-row">
         <Battery />
-        <span>Battery Voltage</span>
+        <span>Bateria</span>
         <b>{valueText(battery, "V", 1)}</b>
       </div>
       <div className="vref-engine-row">
         <Zap />
-        <span>Alternator</span>
+        <span title="Tensão do alternador de carga (terminal D+), não a tensão gerada">
+          Alternador de carga (D+)
+        </span>
         <b>{valueText(alternator, "V", 1)}</b>
       </div>
       <div className="vref-engine-row">
         <Clock3 />
-        <span>Run Hours</span>
+        <span>Horímetro</span>
         <b>{valueText(runHours, "h", 1)}</b>
       </div>
       <div className="vref-engine-row">
         <Wrench />
-        <span>Maintenance</span>
-        <b>{valueText(maintenance, "h", 0)}</b>
+        <span>Manutenção</span>
+        <b>{maintenanceText(maintenance)}</b>
       </div>
       <div className="vref-engine-row">
         <Fuel />
-        <span>Autonomy</span>
+        <span>Autonomia</span>
         <b>{autonomyText(autonomyHours)}</b>
       </div>
     </section>
@@ -143,7 +152,7 @@ export function VerticalTables({
   return (
     <div className="vref-measurements">
       <div className="vref-table-heading">
-        <h4>ELECTRICAL</h4>
+        <h4>ELÉTRICA</h4>
       </div>
       <div className="vref-data-table">
         {electricalRows.map((row) => (
@@ -165,7 +174,7 @@ export function VerticalTables({
       </div>
       <div className="vref-alarms" aria-label="Alarmes do gerador">
         <div className="vref-alarms-heading">
-          <h4>ALARMS</h4>
+          <h4>ALARMES</h4>
           <span className={alarms.length ? "is-active" : "is-clear"}>
             {alarms.length ? String(alarms.length) : "OK"}
           </span>

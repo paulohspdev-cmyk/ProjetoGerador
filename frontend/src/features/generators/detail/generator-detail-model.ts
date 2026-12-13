@@ -1,4 +1,9 @@
-import type { Generator } from "@/data/generators";
+import {
+  generatorState,
+  generatorStateLabel,
+  isGeneratorConnected,
+  type Generator,
+} from "@/data/generators";
 import type { IndustrialCommandAction } from "@/lib/api";
 
 import { readGeneratorTelemetry } from "../generator-health";
@@ -89,13 +94,39 @@ function joinReadings(parts: string[]) {
   return text || "N/D";
 }
 
+const ALARM_LEVELS = new Set(["WARN", "WARNING", "ERROR", "FAULT", "CRITICAL", "ALARM"]);
+
+/** FAB-0126 (1): eventos do quadro ALARMES — só deste gerador e só de nível de alarme.
+ *  Evento informativo (ex.: "Gerador G-213 cadastrado", que guarda a TAG do momento do
+ *  cadastro) não é alarme. */
+export function detailAlarmEvents<T extends { generator_id: string | null; level: string }>(
+  events: T[],
+  generatorId: string,
+): T[] {
+  return events.filter(
+    (event) =>
+      event.generator_id === generatorId && ALARM_LEVELS.has(String(event.level).toUpperCase()),
+  );
+}
+
 function statusText(gen: Generator, rotating: boolean | null) {
-  if (gen.status === "nao_configurado") return "Não configurado";
-  if (gen.status === "offline") return "Offline";
-  if (gen.status === "alerta") return "Alerta";
-  if (rotating === true) return "Running";
+  // FAB-0126 (8): mesmo vocabulário das outras telas.
+  const state = generatorState(gen);
+  if (state !== "online") return generatorStateLabel[state];
+  if (rotating === true) return "Em funcionamento";
   if (rotating === false) return "Parado";
   return "Online";
+}
+
+/**
+ * FAB-0126 (9) / FAB-0125b: geradores coletados pelo IB-COM web não têm série histórica (só o
+ * snapshot ao vivo vai ao banco; os gráficos leem o arquivo do Rapid). Em vez de "Sem pontos",
+ * explicar o motivo até existir o histórico IB-COM.
+ */
+export function historyUnavailableReason(gen: Pick<Generator, "telemetrySource">) {
+  return gen.telemetrySource === "ibcom_web"
+    ? "Histórico não disponível para este gerador (coleta via IB-COM web)"
+    : undefined;
 }
 
 export function buildGeneratorDetailModel(gen: Generator) {
@@ -445,6 +476,15 @@ export function buildGeneratorDetailModel(gen: Generator) {
     parameters.push({ label: "Partidas totais", value: String(Math.round(numberStarts)) });
 
   return {
+    historyUnavailable: historyUnavailableReason(gen),
+    // FAB-0123: estado de comunicação/alarme para a tabela de alarmes do detalhe.
+    alarmGen: {
+      id: gen.id,
+      status: gen.status,
+      telemetryStale: gen.telemetryStale,
+      communicating: gen.communicating,
+      alarmState: gen.alarmState,
+    },
     available: new Set(gen.definedMetrics ?? gen.availableMetrics ?? []),
     rpm,
     frequency,
@@ -525,9 +565,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
     parameters,
     ready: statusText(gen, running),
     name: displayGeneratorName(gen),
-    comm:
-      gen.telemetrySource === "rapid_scada" &&
-      !gen.telemetryStale &&
-      (gen.status === "online" || gen.status === "alerta"),
+    // R95-01: comunicação pela regra única (sinal negativo prevalece sobre status online).
+    comm: gen.telemetrySource === "rapid_scada" && isGeneratorConnected(gen),
   };
 }

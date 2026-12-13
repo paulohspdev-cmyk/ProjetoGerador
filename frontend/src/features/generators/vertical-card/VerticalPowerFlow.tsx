@@ -184,7 +184,7 @@ export function VerticalPowerFlow({
   return (
     <section className="vref-section vref-flow vref-flow-controller">
       <div className="vref-flow-controller-heading">
-        <h4>POWER FLOW</h4>
+        <h4>FLUXO DE ENERGIA</h4>
         <span>
           {modeLabel} · {sourceLabel}
         </span>
