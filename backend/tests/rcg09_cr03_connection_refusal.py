@@ -56,7 +56,7 @@ with TestClient(app) as client:
         "/api/auth/login", json={"email": "admin@test.local", "password": "Teste-Seguro-123"}
     ).status_code == 200
     modems = {}
-    for port in (15401, 15402, 15403, 502, 15404, 15405, 15406, 15407, 15408):
+    for port in (15401, 15402, 15403, 502, 15404, 15405, 15406, 15407, 15409):
         created = client.post(
             "/api/field-devices",
             json={
@@ -177,15 +177,16 @@ with TestClient(app) as client:
 
     a = create("G-955", "IG4 200", "reverse_tcp", 15406)
     b = create("G-956", "InteliGen 200", "reverse_tcp", 15407)
-    target = create("G-957", "DSE GenComm Genset", "reverse_tcp", 15408)
-    assert a.status_code == b.status_code == target.status_code == 201, (a.text, b.text, target.text)
+    assert a.status_code == b.status_code == 201, (a.text, b.text)
+    # porta 15409 vazia: as duas checagens antes da gravação passam; só o guard decide
+    assert not [g for g in db.list_generators() if int(g.get("listen_port") or 0) == 15409]
     codes, texts = race([
-        lambda: client.patch(f"/api/generators/{a.json()['id']}", json={"listenPort": 15408, "modbusUnit": 2}),
-        lambda: client.patch(f"/api/generators/{b.json()['id']}", json={"listenPort": 15408, "modbusUnit": 3}),
+        lambda: client.patch(f"/api/generators/{a.json()['id']}", json={"listenPort": 15409, "modbusUnit": 2}),
+        lambda: client.patch(f"/api/generators/{b.json()['id']}", json={"listenPort": 15409, "modbusUnit": 3}),
     ])
-    assert codes[0] == 200 and codes[1] == 409, (codes, texts)
-    assert len(set(domain_routes._reverse_tcp_framing(g) for g in db.list_generators()
-                   if g.get("enabled") and int(g.get("listen_port") or 0) == 15408)) == 1
+    assert codes == [200, 409], (codes, texts)
+    assert any("framing" in text.lower() for text in texts), texts
+    assert len(on_port(15409)) == 1, on_port(15409)
     print("5c) 2 PATCH concorrentes para a mesma porta: um passa, o outro 409; porta sem mistura: OK")
 
     # reconfiguração: a fila aceitou, o estado mudou depois; a gravação do worker revalida.
