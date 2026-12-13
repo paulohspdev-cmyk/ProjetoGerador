@@ -1,4 +1,6 @@
+import { ActivationProgressPanel } from "./ActivationProgressPanel";
 import { GeneratorCardPreview } from "./GeneratorCardPreview";
+import { useActivation } from "./use-activation";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 
@@ -36,11 +38,6 @@ type LibraryWithCatalog = {
   catalog?: CatalogController[];
 };
 
-function provisionMessage(error: unknown) {
-  const detail = error instanceof Error ? `: ${error.message}` : ".";
-  return `Gerador cadastrado; configuração pendente${detail}`;
-}
-
 export function RegisterGeneratorButton({
   collapsed,
   touchFriendly,
@@ -72,6 +69,7 @@ export function RegisterGeneratorButton({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [createdId, setCreatedId] = useState<string | null>(null);
+  const activation = useActivation(refresh);
 
   const preview = useMemo(() => nextGeneratorTag(generators), [generators]);
   const gensetCatalog = useMemo(
@@ -130,6 +128,7 @@ export function RegisterGeneratorButton({
   }, [open]);
 
   const reset = () => {
+    activation.reset();
     setStep(1);
     setSite("");
     setName("");
@@ -178,22 +177,9 @@ export function RegisterGeneratorButton({
     }
   }, [transportAllowed, transportOptions]);
 
+  // RCG-09 Fase 6: repetir usa o /provision idempotente (CR-02); não duplica nada.
   const retryProvision = async () => {
-    if (!createdId) return;
-    setSaving(true);
-    setError(null);
-    try {
-      if (selectedController?.provisionable) {
-        await industrialApi.lifecycle.provision(createdId);
-      }
-      await refresh();
-      reset();
-      setOpen(false);
-    } catch (provisionError) {
-      setError(provisionMessage(provisionError));
-    } finally {
-      setSaving(false);
-    }
+    if (createdId) await activation.run(() => industrialApi.lifecycle.provision(createdId));
   };
 
   const onSubmit = async (event: FormEvent) => {
@@ -206,7 +192,11 @@ export function RegisterGeneratorButton({
       return;
     }
     if (createdId) {
-      await retryProvision();
+      if (activation.operation === "failed") await retryProvision();
+      else {
+        reset();
+        setOpen(false);
+      }
       return;
     }
     if (!site.trim() || !controller || !selectedController) {
@@ -258,20 +248,15 @@ export function RegisterGeneratorButton({
       await refresh();
 
       if (selectedController?.provisionable) {
-        try {
-          // RCG-09 CR-02: o backend já enfileira a provisão ao salvar; aqui só acompanhamos.
-          // Backend antigo (sem provisionOperation): o formulário pede a provisão como antes.
-          const queuedOperation = created.provisionOperation?.operationId;
-          if (queuedOperation) await industrialApi.lifecycle.follow(created.id, queuedOperation);
-          else await industrialApi.lifecycle.provision(created.id);
-          await refresh();
-          reset();
-          setOpen(false);
-          return;
-        } catch (provisionError) {
-          setError(provisionMessage(provisionError));
-          return;
-        }
+        // RCG-09 CR-02/Fase 6: o backend já enfileira a provisão ao salvar; o diálogo fica aberto
+        // com os 7 passos (salvar não é comunicação). Backend antigo: pede a provisão.
+        const queued = created.provisionOperation?.operationId;
+        void activation.run(() =>
+          queued
+            ? industrialApi.lifecycle.follow(created.id, queued)
+            : industrialApi.lifecycle.provision(created.id),
+        );
+        return;
       }
 
       // Todo modelo de gerador presente no catálogo pode ser cadastrado com sua
@@ -475,9 +460,11 @@ export function RegisterGeneratorButton({
                   </p>
                 )}
                 {createdId && (
-                  <p className="mt-4 rounded-lg border border-alert/40 bg-alert/10 p-3 text-sm text-alert">
-                    Cadastro salvo. Tente novamente a configuração.
-                  </p>
+                  <ActivationProgressPanel
+                    generatorId={createdId}
+                    operation={activation.operation}
+                    operationError={activation.error}
+                  />
                 )}
               </div>
             )}
@@ -513,7 +500,9 @@ export function RegisterGeneratorButton({
                   {saving
                     ? "Configurando…"
                     : createdId
-                      ? "Tentar configuração novamente"
+                      ? activation.operation === "failed"
+                        ? "Tentar configuração novamente"
+                        : "Fechar"
                       : isLabReadOnly
                         ? "Cadastrar para homologação"
                         : isCatalogRegistration
