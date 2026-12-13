@@ -1,4 +1,4 @@
-import { Database, Network, Router, Signal, TriangleAlert } from "lucide-react";
+import { Database, Network, Router, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { rcApi, type BridgeSession, type FieldDevice, type SystemDiagnostics } from "@/lib/api";
@@ -48,13 +48,6 @@ function sessionName(session: BridgeSession) {
   if (session.generators.length)
     return session.generators.map((generator) => generator.tag).join(", ");
   return `Conexão ${session.remotePort}`;
-}
-
-function diagnosisTone(session: BridgeSession) {
-  if (session.diagnosis?.origin === "none") return "ok" as const;
-  if (session.diagnosis?.origin === "controller" || session.diagnosis?.origin === "configuration")
-    return "warn" as const;
-  return "err" as const;
 }
 
 export function ConnectivityScreen() {

@@ -9,13 +9,7 @@ import {
   type ControllerRow,
   type ConnectionRow,
 } from "./controller-lifecycle-state";
-import {
-  domainApi,
-  type AssetV3,
-  type ControllerConnectionV3,
-  type ControllerInstanceV3,
-  type TopologyV3,
-} from "@/lib/domain-api";
+import { domainApi, type AssetV3, type TopologyV3 } from "@/lib/domain-api";
 import { ControllersV3Screen } from "./ControllersV3Screen";
 import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats } from "./kit";
 
