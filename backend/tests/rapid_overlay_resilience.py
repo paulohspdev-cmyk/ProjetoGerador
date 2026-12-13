@@ -273,6 +273,15 @@ _ibcom = _subprocess.run(
 assert _ibcom.returncode == 0, _ibcom.stdout
 print("Produtor de snapshot inclui IB-COM (FAB-0099): OK")
 
+# RCG-08 Fase 05 (FAB-0125-L121): IB-COM sem medição nunca vira 0 até a API.
+_absent = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "ibcom_absent_not_zero.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _absent.returncode == 0, _absent.stdout
+print("IB-COM ausência ≠ zero (RCG-08 Fase 05): OK")
+
 # FAB-0106 A7: janela de mutação gravada pelo provision (root) legível pela API/worker.
 _mode = _subprocess.run(
     [_sys.executable, str(Path(__file__).resolve().parent / "rapid_mutation_window_mode.py")],
@@ -292,3 +301,12 @@ _fab0109m7 = _subprocess.run(
 )
 assert _fab0109m7.returncode == 0, _fab0109m7.stdout
 print("Retirada do Rapid resistente a SIGTERM (FAB-0109 M7): OK")
+
+# FAB-0123: DSE comunicando com alarme não é offline; alarme ativo explicado (processo separado).
+_fab0123 = _subprocess.run(
+    [_sys.executable, str(Path(__file__).resolve().parent / "dse_alarm_state.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _fab0123.returncode == 0, _fab0123.stdout
+print("DSE comunicando com alarme explicado (FAB-0123): OK")

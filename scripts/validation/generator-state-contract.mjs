@@ -40,6 +40,22 @@ const CASES = [
   ],
   [{ status: "online" }, ["nd", "sem_comunicacao"], "online sem prova de comunicação"],
   [{ status: "online", communicating: true }, ["online"], "online comprovado"],
+  // Q01 rev 96: degraded, nao_configurado e conflito communicating=false × communication=online
+  [
+    { status: "online", communicating: true, communication: "degraded" },
+    ["sem_comunicacao"],
+    "online com communication=degraded",
+  ],
+  [
+    { status: "online", communicating: true, communication: "nao_configurado" },
+    ["nao_configurado"],
+    "online com communication=nao_configurado",
+  ],
+  [
+    { status: "online", communicating: false, communication: "online" },
+    ["sem_comunicacao"],
+    "conflito communicating=false × communication=online",
+  ],
 ];
 
 // R95-01 (M01): generatorDisplayStatus/isGeneratorConnected (vocabulário legado de ~20 telas)
@@ -49,6 +65,19 @@ const DISPLAY_CASES = [
   [{ status: "online", communication: "offline" }, "online com communication=offline"],
   [{ status: "online" }, "online sem prova de comunicação"],
   [{ status: "alerta", communicating: false }, "alerta com communicating=false"],
+  // Q01 rev 96
+  [
+    { status: "online", communicating: true, communication: "degraded" },
+    "online com communication=degraded",
+  ],
+  [
+    { status: "online", communicating: true, communication: "nao_configurado" },
+    "online com communication=nao_configurado",
+  ],
+  [
+    { status: "online", communicating: false, communication: "online" },
+    "conflito communicating=false × communication=online",
+  ],
 ];
 
 /** Devolve a lista de violações do contrato para o código-fonte de data/generators.ts. */

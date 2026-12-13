@@ -55,7 +55,10 @@ async function createGenerator(
         rapidDeviceNum: body.rapidDeviceNum,
       }),
     });
-    if (body.tag === "VERTTRUTH" && !response.ok) throw new Error(await response.text());
+    // 409 = asset da tentativa anterior (retry do CI no mesmo banco): o teste reaproveita e
+    // confere a linha pela TAG; qualquer outra falha interrompe.
+    if (body.tag === "VERTTRUTH" && !response.ok && response.status !== 409)
+      throw new Error(await response.text());
     return response.status;
   }, payload);
 }
@@ -99,37 +102,46 @@ test("vertical nasce diferente para ComAp e DSE", async ({ page }) => {
     const card = page.locator(`[data-controller-vendor="${vendor}"]`).filter({ hasText: tag });
     await expect(card).toBeVisible();
     await expect(card.getByRole("heading", { name: "KW", exact: true })).toBeVisible();
-    await expect(card.getByText("POWER FLOW")).toBeVisible();
+    await expect(card.getByText("FLUXO DE ENERGIA")).toBeVisible();
     await expect(card.locator(".vref-clock")).toHaveCount(0);
     await expect(card.locator(".vref-power")).not.toContainText("%");
     await expect(card.locator(".vref-flow")).not.toContainText(/RPM/);
-    await expect(card.getByText("ENGINE STATUS")).toBeVisible();
+    await expect(card.getByText("ESTADO DO MOTOR")).toBeVisible();
     await expect(card.getByRole("heading", { name: "RPM" })).toBeVisible();
     await expect(card.locator(".vref-data-table")).toBeVisible();
     await expect(card.locator(".vref-data-row")).toHaveCount(5);
     await expect(
-      card.locator(".vref-table-heading").getByText("MAINS", { exact: true }),
+      card.locator(".vref-table-heading").getByText("Rede (V)", { exact: true }),
     ).toHaveCount(0);
-    await expect(card.locator(".vref-table-heading").getByText("GEN", { exact: true })).toHaveCount(
-      0,
-    );
-    await expect(card.locator(".vref-data-row").nth(0).locator("> span")).toHaveText("MAINS");
+    await expect(
+      card.locator(".vref-table-heading").getByText("Gerador (V)", { exact: true }),
+    ).toHaveCount(0);
+    await expect(card.locator(".vref-data-row").nth(0).locator("> span")).toHaveText("Rede (V)");
     await expect(card.locator(".vref-data-row").nth(0).locator("b")).toHaveCount(3);
-    await expect(card.locator(".vref-data-row").nth(1).locator("> span")).toHaveText("GEN");
+    await expect(card.locator(".vref-data-row").nth(1).locator("> span")).toHaveText("Gerador (V)");
     await expect(card.locator(".vref-data-row").nth(1).locator("b")).toHaveCount(3);
-    await expect(card.locator(".vref-data-row").nth(2).locator("> span")).toHaveText("Frequency");
+    await expect(card.locator(".vref-data-row").nth(2).locator("> span")).toHaveText(
+      "Frequência (Hz)",
+    );
     await expect(card.locator(".vref-data-row").nth(2).locator("b")).toHaveCount(2);
     await expect(card.locator(".vref-data-row").nth(2).locator(".vref-data-values")).toHaveClass(
       /is-right/,
     );
     await expect(card.locator(".vref-data-row").nth(3).locator("> span")).toHaveText(
-      "Power Factor",
+      "Fator de potência",
     );
     await expect(card.locator(".vref-data-row").nth(3).locator("b")).toHaveCount(3);
-    await expect(card.locator(".vref-data-row").nth(4).locator("> span")).toHaveText("Current (A)");
+    await expect(card.locator(".vref-data-row").nth(4).locator("> span")).toHaveText(
+      "Corrente (A)",
+    );
     await expect(card.locator(".vref-data-row").nth(4).locator("b")).toHaveCount(3);
     await expect(card.locator(".vref-summary-grid")).toHaveCount(0);
-    await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(0);
+    // FAB-0126 traduziu a linha "Run Hours" do bloco do motor para "Horímetro"; o resumo antigo
+    // (summary-grid) continua fora do card.
+    await expect(card.getByText("Horímetro", { exact: true })).toHaveCount(1);
+    await expect(
+      card.locator(".vref-engine-row").getByText("Horímetro", { exact: true }),
+    ).toHaveCount(1);
     await expect(card.getByText("Energia", { exact: true })).toHaveCount(0);
     await expect(card.getByText("Partidas", { exact: true })).toHaveCount(0);
     await expect(card.getByText(/ALARM LIST/)).toHaveCount(0);
@@ -418,7 +430,7 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
   page,
 }) => {
   await login(page);
-  expect(201).toBe(
+  expect([201, 409]).toContain(
     await createGenerator(page, {
       tag: "VERTTRUTH",
       controller: "DSE DSE8620 MKII",
@@ -430,6 +442,7 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
   const response = await page.request.get("/api/generators");
   expect(response.ok()).toBe(true);
   const rows = await response.json();
+  expect(rows.some((gen: Record<string, unknown>) => gen.tag === "VERTTRUTH")).toBe(true);
   let simulatedRpm = 0;
   await page.route("**/api/generators", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
@@ -439,6 +452,9 @@ test("vertical não infere GCB pela carga e valida matriz START/STOP de feedback
           ? {
               ...gen,
               status: "online",
+              // R95 (RCG-08): comando só com prova positiva de comunicação.
+              communicating: true,
+              communication: "online",
               telemetryStale: false,
               powerTopology: "genset_only",
               metrics: { rpm: simulatedRpm, power_kw: 50, current_l1: 20, voltage_l1: 220 },
@@ -628,7 +644,7 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
   page,
 }) => {
   await login(page);
-  expect(201).toBe(
+  expect([201, 409]).toContain(
     await createGenerator(page, {
       tag: "VERTINPROG",
       controller: "DSE DSE8620 MKII",
@@ -649,6 +665,10 @@ test("card vertical trata state=in_progress como aviso e bloqueia repetição du
           ? {
               ...gen,
               status: "online",
+              // R95 (RCG-08): comando só com prova positiva de comunicação; o backend real
+              // devolve communicating=false para o cadastro sem Rapid.
+              communicating: true,
+              communication: "online",
               telemetryStale: false,
               powerTopology: "genset_only",
               metrics: { rpm: simulatedRpm, power_kw: 0, current_l1: 0, voltage_l1: 0 },

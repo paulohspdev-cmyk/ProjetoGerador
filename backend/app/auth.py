@@ -8,6 +8,7 @@ from typing import Callable
 from fastapi import Depends, HTTPException, Request, Response, status
 
 from . import db, platform_store
+from .local_time import format_local
 from .config import (
     AUTH_COOKIE_NAME,
     AUTH_COOKIE_SECURE,
@@ -118,7 +119,9 @@ def public_user(user: dict) -> dict:
         "email": user["email"],
         "role": user["role"],
         "active": bool(user.get("active")),
-        "lastAccess": time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(last_access)) if last_access else None,
+        # FAB-0126 (13): fuso da operação, não o do servidor (UTC).
+        "lastAccess": format_local(last_access) if last_access else None,
+        "lastAccessAt": int(last_access) if last_access else None,
         "twoFactorEnabled": two_factor_enabled(user),
     }
 
