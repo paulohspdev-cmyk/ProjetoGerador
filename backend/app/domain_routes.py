@@ -306,7 +306,11 @@ def _reverse_tcp_framing(generator: dict) -> str:
     return str(pack.get("reverseTcpFraming") or "modbus_tcp").strip().lower()
 
 
-def connection_refusal(candidate: dict, exclude_id: str | None = None) -> tuple[int, str] | None:
+def connection_refusal(
+    candidate: dict,
+    exclude_id: str | None = None,
+    others: list[dict] | None = None,
+) -> tuple[int, str] | None:
     """RCG-09 CR-03: recusa no cadastro o que o provisionador ou a bridge recusariam depois.
 
     ``candidate`` é o gerador como ficaria gravado (chaves do banco). Devolve (status, motivo):
@@ -314,6 +318,9 @@ def connection_refusal(candidate: dict, exclude_id: str | None = None) -> tuple[
       modelo sem pack continua cadastrável para diagnóstico;
     - 409: reverse_tcp ativo em porta onde outro gerador ativo usa framing diferente (a bridge
       bloquearia a porta inteira), salvo porta com override explícito de framing.
+    ``others``: demais geradores já lidos (o guard da transação passa os lidos nela); sem eles,
+    lê do banco. Esta chamada antes da gravação é só a resposta rápida: a garantia contra
+    gravações concorrentes é ``connection_write_guard``, na transação.
     """
     from .controller_library import pack_for_model
 
@@ -327,13 +334,21 @@ def connection_refusal(candidate: dict, exclude_id: str | None = None) -> tuple[
             f"{pack.get('model') or candidate.get('controller_model')}; "
             f"homologados: {', '.join(transports)}",
         )
+    return _framing_refusal(candidate, exclude_id, others)
+
+
+def _framing_refusal(
+    candidate: dict, exclude_id: str | None, others: list[dict] | None
+) -> tuple[int, str] | None:
+    """409 se a porta reverse_tcp ativa já tem outro gerador ativo com framing diferente."""
+    transport = str(candidate.get("transport") or "")
     if transport != "reverse_tcp" or candidate.get("enabled") in (0, False):
         return None
     port = int(candidate.get("listen_port") or 0)
     if port in _framing_override_ports():
         return None
     framing = _reverse_tcp_framing(candidate)
-    for other in db.list_generators():
+    for other in db.list_generators() if others is None else others:
         if other["id"] == exclude_id or not other.get("enabled"):
             continue
         if other.get("transport") != "reverse_tcp" or int(other.get("listen_port") or 0) != port:
@@ -347,6 +362,38 @@ def connection_refusal(candidate: dict, exclude_id: str | None = None) -> tuple[
                 "Use outra porta/modem",
             )
     return None
+
+
+_CONNECTION_IDENTITY = ("transport", "listen_port", "controller_model", "enabled")
+
+
+def connection_write_guard(record: dict, previous: dict | None, others: list[dict]) -> None:
+    """RCG-09 CR-03 (Q01 rev 116): revalida o framing misto DENTRO da transação da gravação.
+
+    db chama sob BEGIN IMMEDIATE em criar, editar (inclusive a reconfiguração e o rollback dela)
+    e na compensação CAS, com os demais geradores lidos na própria transação; duas gravações
+    concorrentes não passam juntas. Só julga a gravação que muda a identidade de conexão
+    (criar, ou transporte/porta/modelo/habilitação): editar o nome de um legado não esbarra num
+    estado que ele já tinha. Só o framing depende dos outros geradores (corrida); o transporte
+    homologado pelo pack é estático e fica na checagem antes da gravação.
+    """
+    if previous is not None and all(
+        str(previous.get(key)) == str(record.get(key))
+        if key != "enabled"
+        else bool(previous.get(key)) == bool(record.get(key))
+        for key in _CONNECTION_IDENTITY
+    ):
+        return
+    refusal = _framing_refusal(
+        {**record, "enabled": record.get("enabled", 1)},
+        str(record.get("id") or ""),
+        others,
+    )
+    if refusal:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
+
+
+db.register_generator_write_guard(connection_write_guard)
 
 
 def _assert_asset_not_legacy_mirror(asset_id: str) -> None:

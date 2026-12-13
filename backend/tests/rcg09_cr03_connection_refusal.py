@@ -6,10 +6,15 @@
    e a bridge bloqueava a porta inteira, derrubando os dois geradores);
 3. mesmo framing na mesma porta continua aceito; porta com override explícito de framing
    (RC_RAPID_PORT_FRAMING_OVERRIDES) não sofre a regra, porque a bridge usa um só framing;
-4. PATCH e reconfiguração que levariam ao mesmo estado também são recusados.
+4. PATCH e reconfiguração que levariam ao mesmo estado também são recusados;
+5. (Q01 rev 116) concorrência: as duas checagens antes da gravação passam juntas (barreira) e
+   mesmo assim só uma gravação passa, porque o guard revalida na transação do INSERT/UPDATE;
+   a gravação da reconfiguração (worker) também é recusada se o estado mudou depois da fila.
+   Contraprova: sem o guard registrado, as duas gravações concorrentes passam.
 """
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 tmp = tempfile.TemporaryDirectory(prefix="rc-rcg09-cr03-")
@@ -33,6 +38,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import db  # noqa: E402
 from app.auth import hash_password  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+
+from app import domain_routes, main  # noqa: E402
 from app.main import app  # noqa: E402
 
 db.init_db()
@@ -48,7 +56,7 @@ with TestClient(app) as client:
         "/api/auth/login", json={"email": "admin@test.local", "password": "Teste-Seguro-123"}
     ).status_code == 200
     modems = {}
-    for port in (15401, 15402, 15403, 502):
+    for port in (15401, 15402, 15403, 502, 15404, 15405, 15406, 15407, 15408):
         created = client.post(
             "/api/field-devices",
             json={
@@ -110,5 +118,97 @@ with TestClient(app) as client:
     # o 409 tem de ser do framing (G-938 também tem a provisão do cadastro na fila, CR-02)
     assert "framing" in reconf.text.lower(), reconf.text
     print("4) PATCH e reconfiguração para framing misto: 409, banco intacto: OK")
+
+    # 5) concorrência: as checagens antes da gravação passam juntas; o guard decide na transação
+    original_refusal = main.connection_refusal
+
+    def race(requests):
+        barrier = threading.Barrier(len(requests), timeout=20)
+
+        def gated(*args, **kwargs):
+            result = original_refusal(*args, **kwargs)
+            barrier.wait()  # as duas checagens terminam antes de qualquer gravação
+            return result
+
+        main.connection_refusal = gated
+        codes, texts = [], []
+
+        def run(call):
+            response = call()
+            codes.append(response.status_code)
+            texts.append(response.text)
+
+        threads = [threading.Thread(target=run, args=(call,)) for call in requests]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        finally:
+            main.connection_refusal = original_refusal
+        return sorted(codes), texts
+
+    def on_port(port):
+        return sorted(
+            g["controller_model"] for g in db.list_generators()
+            if g.get("enabled") and int(g.get("listen_port") or 0) == port
+        )
+
+    # contraprova: sem o guard, as duas criações concorrentes gravam framing misto
+    db._GENERATOR_WRITE_GUARDS.remove(domain_routes.connection_write_guard)
+    try:
+        codes, _ = race([
+            lambda: create("G-951", "IG4 200", "reverse_tcp", 15404),
+            lambda: create("G-952", "InteliGen 200", "reverse_tcp", 15404, unit=2),
+        ])
+    finally:
+        db.register_generator_write_guard(domain_routes.connection_write_guard)
+    assert codes == [201, 201] and len(on_port(15404)) == 2, (codes, on_port(15404))
+    print("5a) contraprova: sem o guard, 2 criações concorrentes gravam framing misto: OK")
+
+    codes, texts = race([
+        lambda: create("G-953", "IG4 200", "reverse_tcp", 15405),
+        lambda: create("G-954", "InteliGen 200", "reverse_tcp", 15405, unit=2),
+    ])
+    assert codes == [201, 409], (codes, texts)
+    assert any("framing" in text.lower() for text in texts), texts
+    assert len(on_port(15405)) == 1, on_port(15405)
+    print("5b) 2 criações concorrentes, framings diferentes: uma 201, outra 409 na transação: OK")
+
+    a = create("G-955", "IG4 200", "reverse_tcp", 15406)
+    b = create("G-956", "InteliGen 200", "reverse_tcp", 15407)
+    target = create("G-957", "DSE GenComm Genset", "reverse_tcp", 15408)
+    assert a.status_code == b.status_code == target.status_code == 201, (a.text, b.text, target.text)
+    codes, texts = race([
+        lambda: client.patch(f"/api/generators/{a.json()['id']}", json={"listenPort": 15408, "modbusUnit": 2}),
+        lambda: client.patch(f"/api/generators/{b.json()['id']}", json={"listenPort": 15408, "modbusUnit": 3}),
+    ])
+    assert codes[0] == 200 and codes[1] == 409, (codes, texts)
+    assert len(set(domain_routes._reverse_tcp_framing(g) for g in db.list_generators()
+                   if g.get("enabled") and int(g.get("listen_port") or 0) == 15408)) == 1
+    print("5c) 2 PATCH concorrentes para a mesma porta: um passa, o outro 409; porta sem mistura: OK")
+
+    # reconfiguração: a fila aceitou, o estado mudou depois; a gravação do worker revalida.
+    # Porta 15401 tem framing modbus_rtu fixo (G-933/G-935); G-956 (InteliGen 200) é modbus_tcp.
+    moved = db.get_generator(b.json()["id"])
+    assert domain_routes._reverse_tcp_framing(moved) != domain_routes._reverse_tcp_framing(
+        db.get_generator(rtu.json()["id"])
+    )
+    try:
+        db.update_generator(
+            moved["id"], {"listen_port": 15401, "modbus_unit": 9, "transport": "reverse_tcp"},
+            actor="worker", allow_industrial_identity=True,
+        )
+        raise AssertionError("gravação da reconfiguração deveria ser recusada")
+    except HTTPException as exc:
+        assert exc.status_code == 409 and "framing" in str(exc.detail).lower(), exc.detail
+    assert int(db.get_generator(moved["id"])["listen_port"]) == int(moved["listen_port"])
+    print("5d) gravação da reconfiguração recusada na transação; registro intacto: OK")
+
+    # editar o nome de um legado em porta já mista (5a) continua permitido
+    legacy = next(g for g in db.list_generators() if g["tag"] == "G-951")
+    renamed = client.patch(f"/api/generators/{legacy['id']}", json={"name": "Legado misto"})
+    assert renamed.status_code == 200, renamed.text
+    print("5e) editar nome de legado em porta já mista não é recusado: OK")
 
 print("RCG-09 CR-03 cadastro recusa combinação que a bridge/provisionador recusariam: OK")
