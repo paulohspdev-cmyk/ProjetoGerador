@@ -274,7 +274,11 @@ export function RegisterGeneratorButton({
 
       if (selectedController?.provisionable) {
         try {
-          await industrialApi.lifecycle.provision(created.id);
+          // RCG-09 CR-02: o backend já enfileira a provisão ao salvar; aqui só acompanhamos.
+          // Backend antigo (sem provisionOperation): o formulário pede a provisão como antes.
+          const queuedOperation = created.provisionOperation?.operationId;
+          if (queuedOperation) await industrialApi.lifecycle.follow(created.id, queuedOperation);
+          else await industrialApi.lifecycle.provision(created.id);
           await refresh();
           reset();
           setOpen(false);

@@ -12,6 +12,7 @@ import {
 } from "@/design-system/ui/dialog";
 import type { Generator } from "@/data/generators";
 import { industrialApi, type LifecycleTransport } from "@/lib/industrial-api";
+import { ProvisionRecoveryPanel } from "./ProvisionRecoveryPanel";
 import { useGenerators } from "./GeneratorsProvider";
 import { NetworkDiscoveryPanel } from "./NetworkDiscoveryPanel";
 
@@ -368,6 +369,8 @@ export function GeneratorEditDialog({
               <p>Identificador interno: {generator.rapidDeviceNum ?? "não provisionado"}</p>
             </div>
           </details>
+
+          <ProvisionRecoveryPanel generator={generator} />
 
           {error && <p className="text-sm text-offline">{error}</p>}
 
