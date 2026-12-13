@@ -40,8 +40,12 @@ export function isCommunicatingWithAlarm(gen: AlarmGen): boolean {
  * Campo de comunicação ausente (backend antigo) segue a decodificação local (estado "nd").
  */
 function hasCurrentReading(gen: AlarmGen): boolean {
-  const state = generatorState(gen);
-  return state !== "sem_comunicacao" && state !== "retirado" && state !== "nao_configurado";
+  // RCG-09 CR-05: "aguardando_comunicacao" (vínculo sem 1ª amostra) também não tem leitura atual;
+  // comparado como string porque o estado entra em GeneratorState no PR de semântica (2/2).
+  const state: string = generatorState(gen);
+  return !["sem_comunicacao", "retirado", "nao_configurado", "aguardando_comunicacao"].includes(
+    state,
+  );
 }
 
 /** Rótulo curto do estado (pílula/cabeçalho do card). */
