@@ -191,7 +191,6 @@ test("compacto videowall acomoda até 30 cards sem recorte", async ({ browser, p
         transport: "reverse_tcp",
         listenPort: 15990,
         modbusUnit: 90,
-        rapidDeviceNum: 490,
       }),
     });
     return response.status;

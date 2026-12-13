@@ -33,7 +33,6 @@ test("detalhe do gerador usa tendências reais em linha e não barras gigantes",
         transport: "reverse_tcp",
         listenPort: 15621,
         modbusUnit: 81,
-        rapidDeviceNum: 521,
       }),
     });
     if (!response.ok && response.status !== 409) {

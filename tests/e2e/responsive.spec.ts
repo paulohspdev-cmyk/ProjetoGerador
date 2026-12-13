@@ -146,7 +146,6 @@ test("tablet usa cards e TV 4K preserva densidade do console", async ({ browser 
         transport: "reverse_tcp",
         listenPort: 15001,
         modbusUnit: 2,
-        rapidDeviceNum: 299,
       }),
     });
     return response.status;
