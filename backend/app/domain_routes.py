@@ -284,6 +284,71 @@ def pack_refusal(generator: dict) -> str:
     return ""
 
 
+def _framing_override_ports() -> set[int]:
+    """Portas com framing declarado em RC_RAPID_PORT_FRAMING_OVERRIDES (mesmo env da bridge).
+
+    A bridge aplica o override a todos os geradores reverse_tcp da porta, então ali não há
+    framing misto. A validação completa do valor é da bridge; aqui só interessa a porta.
+    """
+    ports: set[int] = set()
+    for token in os.environ.get("RC_RAPID_PORT_FRAMING_OVERRIDES", "").split(","):
+        port_raw = token.split("=", 1)[0].strip()
+        if port_raw.isdigit():
+            ports.add(int(port_raw))
+    return ports
+
+
+def _reverse_tcp_framing(generator: dict) -> str:
+    """Mesma regra da bridge (_remote_framing_for_generator): framing do pack, padrão modbus_tcp."""
+    from .controller_library import pack_for_model
+
+    pack = pack_for_model(generator.get("controller_model") or "") or {}
+    return str(pack.get("reverseTcpFraming") or "modbus_tcp").strip().lower()
+
+
+def connection_refusal(candidate: dict, exclude_id: str | None = None) -> tuple[int, str] | None:
+    """RCG-09 CR-03: recusa no cadastro o que o provisionador ou a bridge recusariam depois.
+
+    ``candidate`` é o gerador como ficaria gravado (chaves do banco). Devolve (status, motivo):
+    - 422: Controller Pack conhecido que não homologa o transporte (o provisionador recusaria);
+      modelo sem pack continua cadastrável para diagnóstico;
+    - 409: reverse_tcp ativo em porta onde outro gerador ativo usa framing diferente (a bridge
+      bloquearia a porta inteira), salvo porta com override explícito de framing.
+    """
+    from .controller_library import pack_for_model
+
+    transport = str(candidate.get("transport") or "")
+    pack = pack_for_model(candidate.get("controller_model") or "")
+    transports = (pack or {}).get("transports") or []
+    if pack and transports and transport not in transports:
+        return (
+            422,
+            f"Transporte {transport} não homologado pelo Controller Pack "
+            f"{pack.get('model') or candidate.get('controller_model')}; "
+            f"homologados: {', '.join(transports)}",
+        )
+    if transport != "reverse_tcp" or candidate.get("enabled") in (0, False):
+        return None
+    port = int(candidate.get("listen_port") or 0)
+    if port in _framing_override_ports():
+        return None
+    framing = _reverse_tcp_framing(candidate)
+    for other in db.list_generators():
+        if other["id"] == exclude_id or not other.get("enabled"):
+            continue
+        if other.get("transport") != "reverse_tcp" or int(other.get("listen_port") or 0) != port:
+            continue
+        other_framing = _reverse_tcp_framing(other)
+        if other_framing != framing:
+            return (
+                409,
+                f"Framing misto na porta reverse TCP {port}: {other['tag']} usa {other_framing} "
+                f"e esta controladora usa {framing}; a bridge bloquearia a porta inteira. "
+                "Use outra porta/modem",
+            )
+    return None
+
+
 def _assert_asset_not_legacy_mirror(asset_id: str) -> None:
     item = domain_store.get_asset(asset_id)
     if item and item.get("legacy_generator_id"):
@@ -752,6 +817,15 @@ def generator_reconfigure(
     expected = f"RECONFIGURAR {generator['tag']}"
     if payload.confirmation.strip().upper() != expected.upper():
         raise HTTPException(status_code=422, detail=f"Confirmação deve ser {expected}")
+    candidate = {
+        **generator,
+        "transport": payload.transport,
+        "listen_port": payload.listenPort,
+        "enabled": generator.get("enabled") if payload.enabled is None else payload.enabled,
+    }
+    refusal = connection_refusal(candidate, exclude_id=generator["id"])
+    if refusal:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
     return _queue_lifecycle_operation(generator_id, "reconfigure", payload, user)
 
 
