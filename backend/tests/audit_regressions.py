@@ -1747,6 +1747,15 @@ _fab0109 = _fab0109_subprocess.run(
 assert _fab0109.returncode == 0, _fab0109.stdout
 print("Números do ambiente do produto validados (FAB-0109 M16): OK")
 
+# FAB-0126 (13): horário exibido no fuso da operação (processo separado, TZ=UTC como a VM).
+_fab0126_tz = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "display_timezone.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT, text=True, timeout=120, check=False,
+)
+assert _fab0126_tz.returncode == 0, _fab0126_tz.stdout
+print("Horário exibido em America/Sao_Paulo (FAB-0126): OK")
+
 # FAB-0126 (14): linhas/devices Rapid parados visíveis no Motor de telemetria (processo separado).
 _fab0126_lines = subprocess.run(
     [sys.executable, str(Path(__file__).resolve().parent / "rapid_device_states.py")],

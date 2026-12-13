@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .config import DATA_DIR
 from . import ops_store, platform_store
+from .local_time import format_local
 
 
 def _supported(g: dict, metric: str) -> bool:
@@ -74,7 +75,7 @@ def generate_report(report: dict, generators: list[dict]) -> dict:
     fmt = str(report.get("format") or "CSV").upper()
     report_id = report["id"]
     generated_at = int(time.time())
-    generated_label = time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(generated_at))
+    generated_label = format_local(generated_at) or "—"  # FAB-0126 (13): fuso da operação
     title = _safe_text(report.get("name") or "Relatório RC Geradores")
 
     extension = {"CSV": "csv", "XLSX": "xlsx", "PDF": "pdf"}.get(fmt)

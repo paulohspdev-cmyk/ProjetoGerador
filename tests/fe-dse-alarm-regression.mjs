@@ -9,8 +9,20 @@ const src = readFileSync("frontend/src/features/generators/dse-alarm-display.ts"
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 });
+// R95-01: o módulo usa a regra única de estado (data/generators.ts real, transpilada)
+const semantics = { exports: {} };
+vm.runInNewContext(
+  ts.transpileModule(readFileSync("frontend/src/data/generators.ts", "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText,
+  { module: semantics, exports: semantics.exports, require: () => ({}) },
+);
 const mod = { exports: {} };
-vm.runInNewContext(outputText, { module: mod, exports: mod.exports, require: () => ({}) });
+vm.runInNewContext(outputText, {
+  module: mod,
+  exports: mod.exports,
+  require: (name) => (name === "@/data/generators" ? semantics.exports : {}),
+});
 const { communicationStatusLabel, dseAlarmSummary, isCommunicatingWithAlarm } = mod.exports;
 // arrays do contexto vm têm outro protótipo: normaliza para comparar por valor
 const dseAlarmRows = (...args) => JSON.parse(JSON.stringify(mod.exports.dseAlarmRows(...args)));
@@ -33,7 +45,7 @@ const g191 = {
   },
 };
 assert.equal(isCommunicatingWithAlarm(g191), true);
-assert.equal(communicationStatusLabel(g191, "ALARME"), "COMUNICANDO · EM ALARME");
+assert.equal(communicationStatusLabel(g191, "ALARME"), "COMUNICANDO COM ALARME");
 assert.equal(dseAlarmSummary(g191), "Parada por alarme (Shutdown)");
 let rows = dseAlarmRows(g191, 4096, "dse");
 assert.equal(rows.length, 1);
@@ -42,7 +54,7 @@ assert.equal(rows[0].severity, "fault");
 assert.match(rows[0].message, /Parada por alarme \(Shutdown\); alarme específico não disponível/);
 assert.match(rows[0].message, /reconhecer no display da controladora/);
 console.log(
-  "1) G-191 (0x1000): 'COMUNICANDO · EM ALARME' e linha 'Parada por alarme (Shutdown)' com aviso de que o alarme específico não foi lido: OK",
+  "1) G-191 (0x1000): 'COMUNICANDO COM ALARME' e linha 'Parada por alarme (Shutdown)' com aviso de que o alarme específico não foi lido: OK",
 );
 
 // page 154 lida: alarme exato

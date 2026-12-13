@@ -1,13 +1,13 @@
 from contextlib import asynccontextmanager
 import logging
 import sqlite3
-import time
 import uuid
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import db, domain_store, ibcom_web, ops_store, platform_store, transport_store
+from .local_time import format_local
 from .auth import (
     authenticate,
     can,
@@ -209,7 +209,7 @@ def _backup_public(item: dict) -> dict:
     size = int(item.get("size_bytes") or 0)
     return {
         **item,
-        "when": time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(created)) if created else "—",
+        "when": format_local(created) or "—",  # FAB-0126 (13): fuso da operação
         "size": f"{size / (1024 * 1024):.1f} MB" if size else "0 MB",
         "type": item.get("type") or "Manual",
         "result": item.get("result") or "—",

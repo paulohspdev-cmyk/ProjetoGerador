@@ -1,4 +1,4 @@
-import type { Generator } from "@/data/generators";
+import { generatorState, type Generator } from "@/data/generators";
 import type { GeneratorAlarmRow } from "./vertical-card/VerticalTelemetrySections";
 
 /**
@@ -23,16 +23,18 @@ export type AlarmGen = {
   status: Generator["status"];
   telemetryStale?: boolean | undefined;
   communicating?: boolean | undefined;
+  communication?: Generator["communication"] | undefined;
   alarmState?: Generator["alarmState"] | undefined;
 };
 
 export function isCommunicatingWithAlarm(gen: AlarmGen): boolean {
-  return gen.status === "alerta" && gen.communicating === true && !gen.telemetryStale;
+  // R95-01: mesma regra única (sinal negativo de comunicação prevalece).
+  return generatorState(gen) === "comunicando_alarme";
 }
 
 /** Rótulo curto do estado (pílula/cabeçalho do card). */
 export function communicationStatusLabel(gen: AlarmGen, fallback: string): string {
-  return isCommunicatingWithAlarm(gen) ? "COMUNICANDO · EM ALARME" : fallback;
+  return isCommunicatingWithAlarm(gen) ? "COMUNICANDO COM ALARME" : fallback;
 }
 
 /** Resumo de uma linha do alarme ativo, ou "" quando não há alarme DSE explicado. */

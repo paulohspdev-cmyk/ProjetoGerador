@@ -409,7 +409,13 @@ export function OperationCenter() {
                     {generator.ip || generator.transport || "Endpoint N/D"}
                   </span>
                 </div>
-                <StatusPill status={generator.status} telemetryStale={generator.telemetryStale} />
+                <StatusPill
+                  status={generator.status}
+                  telemetryStale={generator.telemetryStale}
+                  communicating={generator.communicating}
+                  communication={generator.communication}
+                  enabled={generator.enabled}
+                />
               </div>
             ))}
             {!visibleGenerators.length && (
