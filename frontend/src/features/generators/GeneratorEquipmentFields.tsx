@@ -8,6 +8,8 @@ export type CatalogController = {
   registerable?: boolean;
   onboardingMode?: "production" | "lab_read_only" | "inventory";
   packLifecycle?: string | null;
+  /** RCG-09 CR-03: transportes que o Controller Pack homologa (vem do catálogo). */
+  transports?: string[] | undefined;
 };
 
 export function GeneratorEquipmentFields({

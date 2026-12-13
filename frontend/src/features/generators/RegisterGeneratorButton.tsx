@@ -11,9 +11,14 @@ import {
 } from "@/design-system/ui/dialog";
 import { nextGeneratorTag } from "@/data/generators";
 import { industrialApi } from "@/lib/industrial-api";
-import { rcApi, type FieldDevice, type GeneratorTransport } from "@/lib/api";
+import { rcApi, type FieldDevice } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { connectionOptions, GeneratorConnectionFields } from "./GeneratorConnectionFields";
+import {
+  allowedConnectionOptions,
+  connectionOptions,
+  GeneratorConnectionFields,
+  type RegistrationTransport,
+} from "./GeneratorConnectionFields";
 import { GeneratorEquipmentFields, type CatalogController } from "./GeneratorEquipmentFields";
 import {
   approvedModems as selectApprovedModems,
@@ -46,14 +51,11 @@ export function RegisterGeneratorButton({
   const [site, setSite] = useState("");
   const [name, setName] = useState("");
   const [controller, setController] = useState("");
-  const [transport, setTransport] = useState<GeneratorTransport>("reverse_tcp");
+  const [transport, setTransport] = useState<RegistrationTransport>("reverse_tcp");
   const [host, setHost] = useState("");
   const [tag, setTag] = useState("");
   const [listenPort, setListenPort] = useState("");
   const [modbusUnit, setModbusUnit] = useState("1");
-  const [baudRate, setBaudRate] = useState("");
-  const [parity, setParity] = useState("");
-  const [stopBits, setStopBits] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const [catalog, setCatalog] = useState<CatalogController[]>([]);
   const [sites, setSites] = useState<string[]>([]);
@@ -131,9 +133,6 @@ export function RegisterGeneratorButton({
     setTag("");
     setListenPort("");
     setModbusUnit("1");
-    setBaudRate("");
-    setParity("");
-    setStopBits("");
     setAdvanced(false);
     setSaving(false);
     setError(null);
@@ -141,44 +140,41 @@ export function RegisterGeneratorButton({
   };
 
   const effectiveTag = (tag.trim() || preview.tag).toUpperCase();
-  const isSerial = transport === "modbus_rtu_serial";
-  const effectivePort = Number(
-    transport === "reverse_tcp"
-      ? modemAdmissionPort(selectedModem)
-      : listenPort || (transport === "modbus_tcp_direct" || transport === "rtu_over_tcp" ? 502 : 0),
-  );
+  const byPort = transport === "reverse_tcp";
+  const effectivePort = Number(byPort ? modemAdmissionPort(selectedModem) : listenPort || 502);
   const effectiveUnit = Number(modbusUnit || 1);
-  const effectiveBaud = Number(baudRate);
+  // RCG-09 CR-03/Fase 2: só as formas de conexão que o Controller Pack homologa.
+  const transportOptions = useMemo(
+    () => allowedConnectionOptions(selectedController?.transports),
+    [selectedController],
+  );
+  const transportAllowed = transportOptions.some((option) => option.id === transport);
 
   const isLabReadOnly = selectedController?.onboardingMode === "lab_read_only";
   const isCatalogRegistration = Boolean(
     selectedController && !selectedController.provisionable && !isLabReadOnly,
   );
   const canContinueStep1 = Boolean(site.trim() && controller && selectedController);
-  const canContinueStep2 = isSerial
-    ? Boolean(
-        host.trim() && Number.isInteger(effectiveBaud) && effectiveBaud > 0 && parity && stopBits,
-      )
-    : transport === "reverse_tcp"
+  const canContinueStep2 =
+    transportAllowed &&
+    (byPort
       ? Boolean(selectedModem && effectivePort > 0)
-      : Boolean(selectedModem && host.trim() && effectivePort > 0);
+      : Boolean(host.trim() && effectivePort > 0));
 
-  const applyTransportConfig = async (generatorId: string) => {
-    if (!isSerial) return;
-    await rcApi.generators.setTransportConfig(generatorId, {
-      baudRate: effectiveBaud,
-      dataBits: 8,
-      parity,
-      stopBits,
-    });
-  };
+  // Controladora trocada: se a forma escolhida não é homologada, passa para a que é.
+  useEffect(() => {
+    const first = transportOptions[0];
+    if (!transportAllowed && first) {
+      setTransport(first.id);
+      setListenPort(first.id === "modbus_tcp_direct" ? "502" : "");
+    }
+  }, [transportAllowed, transportOptions]);
 
   const retryProvision = async () => {
     if (!createdId) return;
     setSaving(true);
     setError(null);
     try {
-      await applyTransportConfig(createdId);
       if (selectedController?.provisionable) {
         await industrialApi.lifecycle.provision(createdId);
       }
@@ -209,34 +205,24 @@ export function RegisterGeneratorButton({
       setError("Escolha a unidade e a controladora.");
       return;
     }
-    if (!isSerial && !selectedModem) {
+    if (!transportAllowed) {
+      setError("Esta controladora não homologa a forma de conexão escolhida.");
+      return;
+    }
+    if (byPort && !selectedModem) {
       setError("Selecione um modem aprovado antes de cadastrar o gerador.");
       return;
     }
-    if (transport !== "reverse_tcp" && !host.trim()) {
-      setError(
-        isSerial
-          ? "Informe o dispositivo serial."
-          : "Informe o endereço da controladora ou gateway.",
-      );
+    if (!byPort && !host.trim()) {
+      setError("Informe o IP da controladora.");
       return;
     }
-    if (
-      !isSerial &&
-      (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535)
-    ) {
+    if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) {
       setError("A porta informada não é válida.");
       return;
     }
     if (!Number.isInteger(effectiveUnit) || effectiveUnit < 1 || effectiveUnit > 247) {
       setError("O endereço Modbus deve ficar entre 1 e 247.");
-      return;
-    }
-    if (
-      isSerial &&
-      (!Number.isInteger(effectiveBaud) || effectiveBaud <= 0 || !parity || !stopBits)
-    ) {
-      setError("Informe baud rate, paridade e stop bits para a conexão serial.");
       return;
     }
 
@@ -248,28 +234,13 @@ export function RegisterGeneratorButton({
         name: name.trim() || effectiveTag,
         controller,
         site: site.trim(),
-        modemId: !isSerial && selectedModem ? selectedModem.id : undefined,
+        modemId: selectedModem ? selectedModem.id : undefined,
         transport,
-        listenPort: isSerial ? 0 : effectivePort,
+        listenPort: effectivePort,
         modbusUnit: effectiveUnit,
-        ...(transport !== "reverse_tcp" && host.trim() ? { ip: host.trim() } : {}),
+        ...(!byPort ? { ip: host.trim() } : {}),
       });
       setCreatedId(created.id);
-
-      try {
-        await applyTransportConfig(created.id);
-      } catch (transportError) {
-        await refresh();
-        setError(
-          provisionMessage(
-            transportError instanceof Error
-              ? new Error(`falha ao salvar parâmetros de transporte: ${transportError.message}`)
-              : transportError,
-          ),
-        );
-        return;
-      }
-
       await refresh();
 
       if (selectedController?.provisionable) {
@@ -391,6 +362,7 @@ export function RegisterGeneratorButton({
               <GeneratorConnectionFields
                 transport={transport}
                 setTransport={setTransport}
+                allowedTransports={selectedController?.transports}
                 approvedModems={approvedModems}
                 selectedModemId={selectedModemId}
                 setSelectedModemId={setSelectedModemId}
@@ -402,12 +374,6 @@ export function RegisterGeneratorButton({
                 setListenPort={setListenPort}
                 modbusUnit={modbusUnit}
                 setModbusUnit={setModbusUnit}
-                baudRate={baudRate}
-                setBaudRate={setBaudRate}
-                parity={parity}
-                setParity={setParity}
-                stopBits={stopBits}
-                setStopBits={setStopBits}
                 suggestedTag={preview.tag}
                 advanced={advanced}
                 setAdvanced={setAdvanced}
@@ -448,11 +414,12 @@ export function RegisterGeneratorButton({
                       </dd>
                     </div>
                   )}
-                  {isSerial && (
-                    <div className="sm:col-span-2">
-                      <dt className="text-xs text-muted-foreground">Serial</dt>
+                  {!byPort && (
+                    <div>
+                      <dt className="text-xs text-muted-foreground">IP / Unit ID</dt>
                       <dd className="font-bold">
-                        {host} · {effectiveBaud} baud · {parity} · {stopBits}
+                        {host.trim()}:{effectivePort} · Unit {effectiveUnit}
+                        {selectedModem ? ` · ${selectedModem.name}` : ""}
                       </dd>
                     </div>
                   )}

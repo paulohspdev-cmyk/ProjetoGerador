@@ -223,10 +223,18 @@ export function GeneratorEditDialog({
                   }}
                   className="mt-1.5 h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
                 >
-                  <option value="reverse_tcp">Modem iniciando conexão (TCP reverso)</option>
-                  <option value="modbus_tcp_direct">Controladora por IP / VPN</option>
-                  <option value="rtu_over_tcp">Gateway RTU sobre TCP</option>
-                  <option value="modbus_rtu_serial">Serial Modbus RTU local</option>
+                  {/* RCG-09 Fase 2: só POR PORTA e POR IP. Cadastro antigo em gateway ou serial
+                      continua mostrando (e mantendo) o seu transporte. */}
+                  <option value="reverse_tcp">POR PORTA (modem 4G)</option>
+                  <option value="modbus_tcp_direct">POR IP (MikroTik / VPN)</option>
+                  {normalizedTransport(generator) === "rtu_over_tcp" && (
+                    <option value="rtu_over_tcp">Gateway RTU sobre TCP (cadastro antigo)</option>
+                  )}
+                  {normalizedTransport(generator) === "modbus_rtu_serial" && (
+                    <option value="modbus_rtu_serial">
+                      Serial Modbus RTU local (cadastro antigo)
+                    </option>
+                  )}
                 </select>
               </label>
 

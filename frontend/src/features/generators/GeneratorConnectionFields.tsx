@@ -1,23 +1,43 @@
 import { Settings2 } from "lucide-react";
 
-import type { FieldDevice, GeneratorTransport } from "@/lib/api";
+import type { FieldDevice } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { NetworkDiscoveryPanel } from "./NetworkDiscoveryPanel";
 
+/**
+ * RCG-09 Fase 2: o cadastro oferece só duas formas de conexão. Gateway Ethernet (rtu_over_tcp)
+ * e Serial local (modbus_rtu_serial) saíram do formulário; o backend continua aceitando os
+ * cadastros existentes nesses transportes.
+ */
+export type RegistrationTransport = "reverse_tcp" | "modbus_tcp_direct";
+
 export const connectionOptions: Array<{
-  id: GeneratorTransport;
+  id: RegistrationTransport;
   title: string;
   description: string;
 }> = [
-  { id: "reverse_tcp", title: "Modem / 4G", description: "O modem inicia a conexão." },
-  { id: "modbus_tcp_direct", title: "Ethernet / VPN", description: "Acesso direto por IP." },
-  { id: "rtu_over_tcp", title: "Gateway Ethernet", description: "Barramento RTU via TCP." },
-  { id: "modbus_rtu_serial", title: "Serial local", description: "Modbus RTU em porta serial." },
+  {
+    id: "reverse_tcp",
+    title: "POR PORTA",
+    description: "O modem 4G liga para o servidor em uma porta TCP.",
+  },
+  {
+    id: "modbus_tcp_direct",
+    title: "POR IP",
+    description: "O servidor acessa a controladora pelo IP (MikroTik / VPN).",
+  },
 ];
 
+/** Opções que o Controller Pack homologa. Sem lista (modelo sem pack), as duas. */
+export function allowedConnectionOptions(allowedTransports: string[] | undefined) {
+  if (!allowedTransports?.length) return connectionOptions;
+  return connectionOptions.filter((option) => allowedTransports.includes(option.id));
+}
+
 type Props = {
-  transport: GeneratorTransport;
-  setTransport: (value: GeneratorTransport) => void;
+  transport: RegistrationTransport;
+  setTransport: (value: RegistrationTransport) => void;
+  allowedTransports?: string[] | undefined;
   approvedModems: FieldDevice[];
   selectedModemId: string;
   setSelectedModemId: (value: string) => void;
@@ -29,12 +49,6 @@ type Props = {
   setListenPort: (value: string) => void;
   modbusUnit: string;
   setModbusUnit: (value: string) => void;
-  baudRate: string;
-  setBaudRate: (value: string) => void;
-  parity: string;
-  setParity: (value: string) => void;
-  stopBits: string;
-  setStopBits: (value: string) => void;
   suggestedTag: string;
   advanced: boolean;
   setAdvanced: (value: boolean) => void;
@@ -43,36 +57,21 @@ type Props = {
 };
 
 export function GeneratorConnectionFields(props: Props) {
-  const isSerial = props.transport === "modbus_rtu_serial";
-  const effectivePort = Number(
-    props.listenPort ||
-      (props.transport === "modbus_tcp_direct" || props.transport === "rtu_over_tcp" ? 502 : 0),
-  );
+  const byPort = props.transport === "reverse_tcp";
+  const options = allowedConnectionOptions(props.allowedTransports);
+  const effectivePort = Number(props.listenPort || (byPort ? 0 : 502));
   return (
     <div className="space-y-4">
       <div>
         <p className="text-sm font-semibold">Como este gerador se conecta?</p>
-        <div className="mt-2 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-          {connectionOptions.map((option) => (
+        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+          {options.map((option) => (
             <button
               key={option.id}
               type="button"
               onClick={() => {
                 props.setTransport(option.id);
-                if (
-                  (option.id === "modbus_tcp_direct" || option.id === "rtu_over_tcp") &&
-                  !props.listenPort
-                ) {
-                  props.setListenPort("502");
-                }
-                if (option.id === "reverse_tcp") {
-                  props.setListenPort("");
-                }
-                if (option.id === "modbus_rtu_serial") {
-                  props.setSelectedModemId("");
-                  props.setListenPort("");
-                  props.setAdvanced(true);
-                }
+                props.setListenPort(option.id === "modbus_tcp_direct" ? "502" : "");
                 props.setError(null);
               }}
               className={cn(
@@ -87,90 +86,94 @@ export function GeneratorConnectionFields(props: Props) {
             </button>
           ))}
         </div>
+        {!options.length && (
+          <p className="mt-2 text-xs text-alert">
+            Esta controladora não tem conexão por porta nem por IP homologada no Controller Pack.
+          </p>
+        )}
       </div>
 
-      {!isSerial && (
-        <div className="rounded-xl border border-border bg-background/35 p-3">
-          <label className="block text-sm font-semibold">
-            Modem aprovado
-            <select
-              value={props.selectedModemId}
-              onChange={(event) => {
-                const modemId = event.target.value;
-                props.setSelectedModemId(modemId);
-                const modem = props.approvedModems.find((item) => item.id === modemId);
-                const port = Number(modem?.metadata?.["admissionPort"] || 0);
-                if (props.transport === "reverse_tcp") {
-                  props.setListenPort(port > 0 ? String(port) : "");
-                }
-                props.setError(null);
-              }}
-              className="mt-2 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm"
-              required
-            >
-              <option value="">Selecione um modem aprovado</option>
-              {props.approvedModems.map((modem) => {
-                const port = Number(modem.metadata?.["admissionPort"] || 0);
-                const route = String(modem.host || modem.metadata?.["configuredIp"] || "").trim();
-                const detail =
-                  props.transport === "reverse_tcp" && port > 0
-                    ? `TCP ${port}`
-                    : route || "VPN / rota cadastrada";
-                return (
-                  <option key={modem.id} value={modem.id}>
-                    {modem.name} · {detail}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
-          {!props.approvedModems.length && (
-            <p className="mt-2 text-xs text-alert">
-              Nenhum modem aprovado está disponível. Vá em Comunicação → Modems e aprove primeiro a
-              conexão recebida.
-            </p>
-          )}
-          {!!props.selectedModemId && (
-            <p className="mt-2 text-xs text-muted-foreground">
-              {props.transport === "reverse_tcp"
-                ? "A porta TCP vem do modem aprovado. Informe abaixo somente o Unit ID da controladora."
-                : "O gerador ficará vinculado a este modem/VPN. Informe abaixo o IP da controladora e o Unit ID."}
-            </p>
-          )}
-        </div>
-      )}
+      <div className="rounded-xl border border-border bg-background/35 p-3">
+        <label className="block text-sm font-semibold">
+          {byPort ? "Modem aprovado" : "Modem / VPN (opcional)"}
+          <select
+            value={props.selectedModemId}
+            onChange={(event) => {
+              const modemId = event.target.value;
+              props.setSelectedModemId(modemId);
+              const modem = props.approvedModems.find((item) => item.id === modemId);
+              const port = Number(modem?.metadata?.["admissionPort"] || 0);
+              if (byPort) props.setListenPort(port > 0 ? String(port) : "");
+              props.setError(null);
+            }}
+            className="mt-2 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm"
+            required={byPort}
+          >
+            <option value="">
+              {byPort ? "Selecione um modem aprovado" : "Sem modem (rota MikroTik / VPN)"}
+            </option>
+            {props.approvedModems.map((modem) => {
+              const port = Number(modem.metadata?.["admissionPort"] || 0);
+              const route = String(modem.host || modem.metadata?.["configuredIp"] || "").trim();
+              const detail = byPort && port > 0 ? `TCP ${port}` : route || "VPN / rota cadastrada";
+              return (
+                <option key={modem.id} value={modem.id}>
+                  {modem.name} · {detail}
+                </option>
+              );
+            })}
+          </select>
+        </label>
+        {byPort && !props.approvedModems.length && (
+          <p className="mt-2 text-xs text-alert">
+            Nenhum modem aprovado está disponível. Vá em Comunicação → Modems e aprove primeiro a
+            conexão recebida.
+          </p>
+        )}
+        {byPort && !!props.selectedModemId && (
+          <p className="mt-2 text-xs text-muted-foreground">
+            A porta TCP vem do modem aprovado. Informe abaixo o endereço Modbus da controladora.
+          </p>
+        )}
+      </div>
 
-      {props.transport !== "reverse_tcp" && (
+      {!byPort && (
         <>
           <label className="block text-sm font-semibold">
-            {isSerial ? "Dispositivo serial" : "Endereço do equipamento"}
+            IP da controladora
             <input
               value={props.host}
               onChange={(event) => props.setHost(event.target.value)}
-              placeholder={isSerial ? "/dev/ttyUSB0" : "IP da controladora ou gateway"}
+              placeholder="Ex.: 10.8.0.20 (rota MikroTik / VPN)"
               className="mt-2 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm"
               required
             />
           </label>
-          {props.canScan &&
-            (props.transport === "modbus_tcp_direct" || props.transport === "rtu_over_tcp") && (
-              <NetworkDiscoveryPanel
-                port={effectivePort || 502}
-                onSelect={props.setHost}
-                onError={props.setError}
-              />
-            )}
+          {props.canScan && (
+            <NetworkDiscoveryPanel
+              port={effectivePort || 502}
+              onSelect={props.setHost}
+              onError={props.setError}
+            />
+          )}
         </>
       )}
 
+      {/* RCG-09: o endereço Modbus fica visível. Escondido nas opções avançadas, o padrão 1
+          levava a cadastro com endereço errado quando a controladora estava em outro. */}
+      <Field
+        label="Endereço Modbus (Unit ID)"
+        value={props.modbusUnit}
+        numeric
+        onChange={props.setModbusUnit}
+      />
+
       <div className="rounded-xl border border-online/30 bg-online/8 p-3 text-sm">
-        <b>{isSerial ? "Parâmetros seriais explícitos" : "Configuração automática"}</b>
+        <b>Configuração automática</b>
         <p className="mt-1 text-xs text-muted-foreground">
-          {isSerial
-            ? "Informe baud rate, paridade e stop bits conforme a controladora. O sistema não adivinha parâmetros seriais."
-            : props.transport === "reverse_tcp"
-              ? "A porta vem do modem aprovado. Cada controladora é diferenciada pelo Unit ID."
-              : "O sistema escolhe identificação e canal. Use o modo avançado quando a instalação exigir valores específicos."}
+          {byPort
+            ? "A porta vem do modem aprovado. Cada controladora na mesma porta é diferenciada pelo endereço Modbus."
+            : "O servidor acessa a controladora pelo IP informado, na porta 502 (altere nas opções avançadas se a instalação usar outra)."}
         </p>
       </div>
 
@@ -191,7 +194,7 @@ export function GeneratorConnectionFields(props: Props) {
             placeholder={props.suggestedTag}
             onChange={(value) => props.setTag(value.toUpperCase())}
           />
-          {!isSerial && props.transport !== "reverse_tcp" && (
+          {!byPort && (
             <Field
               label="Porta TCP"
               value={props.listenPort}
@@ -199,52 +202,6 @@ export function GeneratorConnectionFields(props: Props) {
               numeric
               onChange={props.setListenPort}
             />
-          )}
-          <Field
-            label="Unit ID Modbus"
-            value={props.modbusUnit}
-            numeric
-            onChange={props.setModbusUnit}
-          />
-
-          {isSerial && (
-            <>
-              <Field
-                label="Baud rate"
-                value={props.baudRate}
-                placeholder="9600"
-                numeric
-                onChange={props.setBaudRate}
-              />
-              <label className="text-xs font-semibold">
-                Paridade
-                <select
-                  value={props.parity}
-                  onChange={(event) => props.setParity(event.target.value)}
-                  className="mt-1.5 h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="">Selecione</option>
-                  <option value="None">None</option>
-                  <option value="Even">Even</option>
-                  <option value="Odd">Odd</option>
-                  <option value="Mark">Mark</option>
-                  <option value="Space">Space</option>
-                </select>
-              </label>
-              <label className="text-xs font-semibold">
-                Stop bits
-                <select
-                  value={props.stopBits}
-                  onChange={(event) => props.setStopBits(event.target.value)}
-                  className="mt-1.5 h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="">Selecione</option>
-                  <option value="One">1</option>
-                  <option value="Two">2</option>
-                  <option value="OnePointFive">1,5</option>
-                </select>
-              </label>
-            </>
           )}
         </div>
       )}
@@ -266,7 +223,7 @@ function Field({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="text-xs font-semibold">
+    <label className="block text-xs font-semibold">
       {label}
       <input
         inputMode={numeric ? "numeric" : undefined}
