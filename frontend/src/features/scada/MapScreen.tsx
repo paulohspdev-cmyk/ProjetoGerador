@@ -330,6 +330,8 @@ export function MapScreen() {
                         status={generator.status}
                         telemetryStale={generator.telemetryStale}
                         communicating={generator.communicating}
+                        communication={generator.communication}
+                        enabled={generator.enabled}
                       />
                       <span className="num min-w-16 text-right text-muted-foreground">
                         {(() => {

@@ -179,6 +179,19 @@ assert not re.search(r"write|reset|FC0?[56]\b|FC1[56]\b|socket|subprocess|reques
 print("6) o decodificador DSE só decodifica valores já lidos por FC03; nenhuma escrita/reset ao gerador: OK")
 print("FAB-0123 estado de alarme DSE: OK")
 
+# RCG-08 F05-02: sentinela documentada do InteliGen 200 = N/D (mesma família de filtro).
+import subprocess as _f0502_subprocess  # noqa: E402
+import sys as _f0502_sys  # noqa: E402
+from pathlib import Path as _F0502Path  # noqa: E402
+
+_f0502 = _f0502_subprocess.run(
+    [_f0502_sys.executable, str(_F0502Path(__file__).resolve().parent / "ig200_sentinel_nd.py")],
+    cwd=_F0502Path(__file__).resolve().parents[1], stdout=_f0502_subprocess.PIPE,
+    stderr=_f0502_subprocess.STDOUT, text=True, timeout=180, check=False,
+)
+assert _f0502.returncode == 0, _f0502.stdout
+print("IG200 sentinela = N/D (RCG-08 F05-02): OK")
+
 # RCG-08 F06-03: sem canal de alarme, a API envia alarms=None (N/D), nunca 0.
 import subprocess as _f0603_subprocess  # noqa: E402
 import sys as _f0603_sys  # noqa: E402

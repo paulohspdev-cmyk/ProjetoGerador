@@ -1,4 +1,4 @@
-import type { Generator } from "@/data/generators";
+import { generatorDisplayStatus, isGeneratorConnected, type Generator } from "@/data/generators";
 
 export function fmt(n: number | null | undefined, d = 1) {
   return n == null || !Number.isFinite(n) ? "—" : n.toFixed(d).replace(".", ",");
@@ -37,13 +37,13 @@ export function gensBySite(list: Generator[] = []): SiteAggregate[] {
   return [...map.entries()].map(([name, gens]) => {
     const loadRows = gens.filter(
       (g) =>
-        !g.telemetryStale &&
+        isGeneratorConnected(g) &&
         (g.definedMetrics ?? g.availableMetrics ?? []).includes("power_kw") &&
         g.load != null,
     );
     const fuelRows = gens.filter(
       (g) =>
-        !g.telemetryStale &&
+        isGeneratorConnected(g) &&
         (g.definedMetrics ?? g.availableMetrics ?? []).includes("fuel_level") &&
         g.fuelLevel != null,
     );
@@ -67,9 +67,10 @@ export function gensBySite(list: Generator[] = []): SiteAggregate[] {
       lng: null,
       gens,
       total: gens.length,
-      online: gens.filter((g) => g.status === "online").length,
-      alerta: gens.filter((g) => g.status === "alerta").length,
-      offline: gens.filter((g) => g.status === "offline").length,
+      // R95-01: mesma regra única; comunicação negada/não comprovada ou stale = offline.
+      online: gens.filter((g) => generatorDisplayStatus(g) === "online").length,
+      alerta: gens.filter((g) => generatorDisplayStatus(g) === "alerta").length,
+      offline: gens.filter((g) => ["offline", "stale"].includes(generatorDisplayStatus(g))).length,
       // Compatibilidade com telas legadas. Zero aqui significa ausência de soma
       // exibível; measuredLoad/measuredFuel preservam a distinção N/D.
       load: measuredLoad ?? 0,
@@ -96,7 +97,8 @@ export type ScadaAlarm = {
  */
 export function buildAlarms(list: Generator[]): ScadaAlarm[] {
   return list.flatMap<ScadaAlarm>((g) => {
-    if (g.status === "offline") {
+    // R95-01: comunicação negada prevalece sobre status online/alerta.
+    if (["offline", "stale"].includes(generatorDisplayStatus(g))) {
       return [
         {
           id: `COMM-${g.id}`,
@@ -187,7 +189,7 @@ export function buildControllers(list: Generator[]) {
     fw: "—",
     proto: g.telemetrySource === "rapid_scada" ? "Telemetria" : "—",
     ip: g.ip,
-    online: g.status === "online" || g.status === "alerta",
+    online: isGeneratorConnected(g),
   }));
 }
 export const controllers: ReturnType<typeof buildControllers> = [];
