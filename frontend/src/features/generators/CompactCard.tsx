@@ -195,16 +195,36 @@ export function CompactCard({ gen }: { gen: Generator }) {
   );
   const currentKnown = genCurrentValues.length > 0;
 
+  // RCG-09 Fase 4: sem concessionária cadastrada (genset_only) não há linha nem frequência de
+  // rede; desconhecido continua mostrando (com N/D), como no card vertical e no detalhe.
+  const hasMainsSource = gen.powerTopology !== "genset_only";
+
   const electricalRows = useMemo(
     () => [
-      {
-        label: "MAINS",
-        values: [
-          { text: formatNumber(mainsKnown ? mainsL1 : null, 0), source: "mains", title: "L1-N" },
-          { text: formatNumber(mainsKnown ? mainsL2 : null, 0), source: "mains", title: "L2-N" },
-          { text: formatNumber(mainsKnown ? mainsL3 : null, 0), source: "mains", title: "L3-N" },
-        ],
-      },
+      ...(hasMainsSource
+        ? [
+            {
+              label: "MAINS",
+              values: [
+                {
+                  text: formatNumber(mainsKnown ? mainsL1 : null, 0),
+                  source: "mains",
+                  title: "L1-N",
+                },
+                {
+                  text: formatNumber(mainsKnown ? mainsL2 : null, 0),
+                  source: "mains",
+                  title: "L2-N",
+                },
+                {
+                  text: formatNumber(mainsKnown ? mainsL3 : null, 0),
+                  source: "mains",
+                  title: "L3-N",
+                },
+              ],
+            },
+          ]
+        : []),
       {
         label: "GEN",
         values: [
@@ -217,11 +237,15 @@ export function CompactCard({ gen }: { gen: Generator }) {
         label: "Frequency",
         alignRight: true,
         values: [
-          {
-            text: formatNumber(mainsKnown ? mainsFrequency : null, 1),
-            source: "mains",
-            title: "MAINS",
-          },
+          ...(hasMainsSource
+            ? [
+                {
+                  text: formatNumber(mainsKnown ? mainsFrequency : null, 1),
+                  source: "mains",
+                  title: "MAINS",
+                },
+              ]
+            : []),
           { text: formatNumber(frequency, 1), source: "generator", title: "GEN" },
         ],
       },
@@ -266,6 +290,7 @@ export function CompactCard({ gen }: { gen: Generator }) {
       genPowerFactorL1,
       genPowerFactorL2,
       genPowerFactorL3,
+      hasMainsSource,
       mainsFrequency,
       mainsKnown,
       mainsL1,
@@ -277,6 +302,7 @@ export function CompactCard({ gen }: { gen: Generator }) {
   return (
     <article
       data-power-factor={formatNumber(powerFactor, 2)}
+      data-power-topology={gen.powerTopology ?? "unknown"}
       className={cn(
         "compact-card flex min-w-0 min-h-0 flex-col overflow-hidden rounded-lg border bg-card p-1.5",
         connected && "border-online/55 [box-shadow:var(--glow-online)]",
