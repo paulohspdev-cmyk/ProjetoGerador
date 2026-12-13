@@ -122,7 +122,8 @@ console.log("FAB-0126 card vertical: OK");
   assert.match(card, /state === "nd"\s*\?\s*"ESTADO N\/D"/);
   assert.match(
     card,
-    /state === "retirado" \|\| state === "nao_configurado" \|\| state === "nd"\s*\?\s*"is-unconfigured"/,
+    // RCG-09 CR-05: "aguardando comunicação" também é neutro
+    /state === "retirado" \|\| state === "nao_configurado" \|\| state === "nd"(?: \|\| awaiting)?\s*\?\s*"is-unconfigured"/,
   );
   console.log(
     "5) card Vertical: START/STOP/modos só com comunicação comprovada (alerta+sem comunicação bloqueia, inclusive no handler); N/D neutro no cabeçalho: OK",
