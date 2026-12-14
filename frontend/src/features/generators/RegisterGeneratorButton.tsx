@@ -51,7 +51,6 @@ export function RegisterGeneratorButton({
   const [tag, setTag] = useState("");
   const [listenPort, setListenPort] = useState("");
   const [modbusUnit, setModbusUnit] = useState("1");
-  const [rapidDeviceNum, setRapidDeviceNum] = useState("");
   const [baudRate, setBaudRate] = useState("");
   const [parity, setParity] = useState("");
   const [stopBits, setStopBits] = useState("");
@@ -132,7 +131,6 @@ export function RegisterGeneratorButton({
     setTag("");
     setListenPort("");
     setModbusUnit("1");
-    setRapidDeviceNum("");
     setBaudRate("");
     setParity("");
     setStopBits("");
@@ -255,7 +253,6 @@ export function RegisterGeneratorButton({
         listenPort: isSerial ? 0 : effectivePort,
         modbusUnit: effectiveUnit,
         ...(transport !== "reverse_tcp" && host.trim() ? { ip: host.trim() } : {}),
-        ...(rapidDeviceNum ? { rapidDeviceNum: Number(rapidDeviceNum) } : {}),
       });
       setCreatedId(created.id);
 
@@ -401,8 +398,6 @@ export function RegisterGeneratorButton({
                 setListenPort={setListenPort}
                 modbusUnit={modbusUnit}
                 setModbusUnit={setModbusUnit}
-                rapidDeviceNum={rapidDeviceNum}
-                setRapidDeviceNum={setRapidDeviceNum}
                 baudRate={baudRate}
                 setBaudRate={setBaudRate}
                 parity={parity}
