@@ -26,6 +26,59 @@ class UserUpdate(BaseModel):
 # RCG-09 CR-01: rapid_device_num é o número que o provisionamento aloca no Rapid e, no backend,
 # também a marca de "provisionado". Gravado pelo cadastro sem binding, travava provision,
 # reconfigure e retire com 409 (estado do G-169). O cadastro não informa o número: recusa explícita.
+_COMAP_MARKERS = (
+    "comap",
+    "inteligen",
+    "intelisys",
+    "inteli compact",
+    "inteli lite",
+    "inteli drive",
+    "inteli mains",
+    "inteli vision",
+)
+
+# RCG-09 CR-04: o gate de comando IG4 (ig4_prod/ig4_lab.is_target) exige controller_type COMAP.
+# Reclassificar estes modelos habilitaria START/STOP de IG4 cadastrado pelo formulário quando
+# allowlistado, e comando sem homologação é proibido. DECISÃO M01 (RCG-09): manter esta exceção
+# e não desacoplar o gate. PENDÊNCIA DO DIRETOR: homologação de comando IG4 em campo. Só depois
+# dela a exceção pode sair. tests/rcg09_cr04_controller_type.py (seção 3) trava a exceção.
+_COMMAND_GATED_BY_CONTROLLER_TYPE = {"ig4 200", "ig4-200", "inteligen4 200", "inteligen 4 200"}
+
+
+def legacy_controller_type(controller: str) -> str:
+    """Classificação anterior à RCG-09 (marcadores de texto), mantida para comparação e IG4."""
+    text = " ".join(controller.strip().lower().replace("-", " ").split())
+    if any(marker in text for marker in _COMAP_MARKERS):
+        return "COMAP"
+    if text.startswith("dse") or text.startswith("deep sea") or "deep sea electronics" in text:
+        return "DSE"
+    return "GENERIC"
+
+
+def classify_controller_type(controller: str) -> str:
+    """RCG-09 CR-04: família pelo fabricante do Controller Pack ou do catálogo.
+
+    Os marcadores de texto não reconheciam "InteliCompact NT", "IG-NT" e "InteliLite 4 AMF 25"
+    (GENERIC), o que desligava sentinelas ComAp, ambiguidade de barramento e identidade ComAp.
+    Modelo sem pack/catálogo e modelos com gate de comando por controller_type: regra anterior.
+    """
+    from .controller_library import catalog_for_model, pack_for_model
+
+    legacy = legacy_controller_type(controller)
+    model = " ".join(controller.strip().casefold().split())
+    if model.startswith("comap "):
+        model = model[6:].strip()
+    if model in _COMMAND_GATED_BY_CONTROLLER_TYPE:
+        return legacy
+    source = pack_for_model(controller) or catalog_for_model(controller) or {}
+    manufacturer = str(source.get("manufacturer") or "").strip().casefold()
+    if manufacturer == "comap":
+        return "COMAP"
+    if manufacturer in {"dse", "deep sea electronics"}:
+        return "DSE"
+    return legacy
+
+
 RAPID_DEVICE_BY_PROVISIONING = (
     "O identificador de telemetria (Rapid Device) é alocado pelo provisionamento; "
     "não informe no cadastro"
@@ -92,23 +145,7 @@ class GeneratorCreate(BaseModel):
         if self.transport == "modbus_rtu_serial" and not str(self.ip or "").strip():
             raise ValueError("Transporte serial exige dispositivo, por exemplo /dev/ttyUSB0")
         if not self.controllerType:
-            text = " ".join(self.controller.strip().lower().replace("-", " ").split())
-            comap_markers = (
-                "comap",
-                "inteligen",
-                "intelisys",
-                "inteli compact",
-                "inteli lite",
-                "inteli drive",
-                "inteli mains",
-                "inteli vision",
-            )
-            if any(marker in text for marker in comap_markers):
-                self.controllerType = "COMAP"
-            elif text.startswith("dse") or text.startswith("deep sea") or "deep sea electronics" in text:
-                self.controllerType = "DSE"
-            else:
-                self.controllerType = "GENERIC"
+            self.controllerType = classify_controller_type(self.controller)
         else:
             self.controllerType = self.controllerType.strip().upper()
         return self
