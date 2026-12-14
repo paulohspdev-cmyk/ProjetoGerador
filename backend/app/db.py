@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -766,6 +767,98 @@ def revert_generator_fields(generator_id, expected: dict, restore: dict, actor="
                  "; ".join(f"{key}={restore[key]}" for key in restored)),
             )
     return restored
+
+
+class GeneratorRenameError(ValueError):
+    """Pedido de troca de tag inválido para o estado atual do cadastro (FAB-0133)."""
+
+
+def _assert_tag_unreferenced(conn, tags: tuple[str, str]) -> None:
+    """Token de API e regra de automação aceitam a tag no lugar do id: a permissão seguiria a tag."""
+    present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    wanted = {tag.lower() for tag in tags}
+    if "api_tokens" in present:
+        for row in conn.execute("SELECT id, allowed_generators FROM api_tokens WHERE active=1"):
+            if wanted & {item.strip().lower() for item in str(row[1] or "").splitlines()}:
+                raise GeneratorTagConflictError(
+                    f"O token de API {row[0]} cita a tag {' ou '.join(tags)}; "
+                    "revogue-o ou recrie-o pelo id do gerador antes de renomear"
+                )
+    if "automation_rules" in present:
+        # Tag inteira em qualquer sintaxe aceita pelo motor (JSON ou "gatilho:TAG").
+        pattern = re.compile(
+            r"(?<![\w-])(?:" + "|".join(re.escape(tag) for tag in tags) + r")(?![\w-])", re.IGNORECASE
+        )
+        for row in conn.execute("SELECT id, trigger_text, action_text FROM automation_rules"):
+            if pattern.search(f"{row[1]} {row[2]}"):
+                raise GeneratorTagConflictError(
+                    f"A regra de automação {row[0]} cita a tag {' ou '.join(tags)}; "
+                    "ajuste a regra para o id do gerador antes de renomear"
+                )
+
+
+def rename_generator_tag(generator_id, expected_tag, new_tag, actor="system", *, reason, dry_run=False) -> dict:
+    """FAB-0133: troca SÓ a tag do gerador e do asset espelho; os dois mudam juntos ou nenhum muda.
+
+    Existe porque a tag de gerador provisionado é identidade industrial e ``update_generator`` a
+    recusa. Conexão, Unit, Line, Device, canais e bindings casam por ``generator_id`` e não são
+    tocados: nada reinicia, e o histórico continua no mesmo id. Os nomes dentro do Rapid só
+    mudam na próxima reconciliação do gerador. Desfazer é a mesma chamada no sentido inverso.
+
+    ``dry_run`` executa a transação inteira e a desfaz: o ensaio passa pelas mesmas recusas.
+    """
+    old = str(expected_tag or "").strip().upper()
+    new = str(new_tag or "").strip().upper()
+    reason = str(reason or "").strip()
+    if not new:
+        raise GeneratorRenameError("A tag nova não pode ser vazia")
+    if len(new) > 32:
+        raise GeneratorRenameError("A tag nova passa de 32 caracteres")
+    if not reason:
+        raise GeneratorRenameError("Informe o motivo da troca de tag")
+    now = int(time.time())
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT id, tag FROM generators WHERE id=?", (str(generator_id),)).fetchone()
+        if not row:
+            raise LookupError(f"Gerador não encontrado pelo id: {generator_id}")
+        current = str(row["tag"])
+        if current.upper() != old:
+            raise GeneratorRenameError(f"A tag atual é {current}, não {old or '(vazia)'}; nada foi feito")
+        if current == new:
+            raise GeneratorRenameError(f"A tag já é {new}")
+        taken = conn.execute(
+            "SELECT id FROM generators WHERE id<>? AND (tag=? COLLATE NOCASE OR id=? COLLATE NOCASE)",
+            (row["id"], new, new),
+        ).fetchone()
+        if taken:
+            raise GeneratorTagConflictError(f"Tag {new} já é usada pelo gerador {taken[0]}")
+        _validate_generator_tag_against_assets(conn, {"id": row["id"], "tag": new})
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifecycle_operations'"
+        ).fetchone():
+            active = conn.execute(
+                "SELECT id FROM lifecycle_operations WHERE generator_id=? AND status IN ('queued','running')",
+                (row["id"],),
+            ).fetchone()
+            if active:
+                raise GeneratorTagConflictError(f"A operação {active[0]} deste gerador ainda está em andamento")
+        _assert_tag_unreferenced(conn, (current, new))
+        mirror = conn.execute("SELECT id FROM assets WHERE legacy_generator_id=?", (row["id"],)).fetchone()
+        if not mirror:
+            raise GeneratorRenameError("O gerador não tem asset espelho; sincronize o cadastro antes de renomear")
+        conn.execute("UPDATE generators SET tag=?, updated_at=? WHERE id=?", (new, now, row["id"]))
+        conn.execute("UPDATE assets SET tag=?, updated_at=? WHERE id=?", (new, now, mirror["id"]))
+        conn.execute(
+            "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
+            (now, actor, "rename_tag", "generator", row["id"], json.dumps(
+                {"antes": current, "depois": new, "motivo": reason, "asset": mirror["id"]},
+                ensure_ascii=False, sort_keys=True)),
+        )
+        result = _row(conn.execute("SELECT * FROM generators WHERE id=?", (row["id"],)).fetchone())
+        if dry_run:
+            conn.rollback()
+    return result
 
 
 def delete_generator(generator_id, actor="system"):

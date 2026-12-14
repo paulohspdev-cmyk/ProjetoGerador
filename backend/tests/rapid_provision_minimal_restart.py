@@ -271,6 +271,47 @@ for label, setup in (("restart falha", lambda: FAIL.update(reload=1)),
     print(f"4{'b' if label.startswith('restart') else 'c'}) rollback com recarga que {label}: RollbackIncomplete, "
           "journal mantido; a retomada recarrega, confirma ativo e só então apaga o journal: OK")
 
+# ---------------------------------------------------------------- 4d. FAB-0133: renomear a tag
+# Renomear não toca no Rapid nem no binding; os nomes antigos lá dentro não são divergência, e a
+# reconciliação futura reaproveita Line, Device e canais, trocando só nomes e códigos.
+from app import domain_store  # noqa: E402
+from rapid_dat import read_table  # noqa: E402
+
+domain_store.sync_legacy_generators()
+
+
+def cnl_rows():
+    _fields, rows = read_table(str(DAT / "cnl.dat"))[:2]
+    return {row["CnlNum"]: {k: v for k, v in row.items() if k not in {"Name", "Code"}} for row in rows}
+
+
+def industrial(binding):
+    return {k: v for k, v in binding.items() if k not in {"tag", "reconciled_at"}}
+
+
+def bound():
+    items = json.loads(pg.RUNTIME_BINDINGS.read_text(encoding="utf-8"))
+    return items, next(b for b in items if b["generator_id"] == gen_a["id"])
+
+
+pg.provision(gen_a["id"])  # estado de partida limpo (o passo 4c deixou o delay divergente)
+files, channels = snapshot_files(), cnl_rows()
+bindings_bytes, (_items, first) = pg.RUNTIME_BINDINGS.read_bytes(), bound()
+for old_tag, new_tag in (("GENA", "GENX"), ("GENX", "GENA")):  # renomear e desfazer
+    files, bindings_bytes = snapshot_files(), pg.RUNTIME_BINDINGS.read_bytes()
+    calls.clear()
+    renamed = db.rename_generator_tag(gen_a["id"], old_tag, new_tag, actor="test", reason="ensaio")
+    assert snapshot_files() == files and pg.RUNTIME_BINDINGS.read_bytes() == bindings_bytes and not calls, calls
+    items, current = bound()
+    assert current["tag"] == old_tag and rapid.binding_for(renamed, items) == current
+    result = pg.provision(gen_a["id"])
+    items, current = bound()
+    assert result["existing"] is True and current["tag"] == new_tag
+    assert industrial(current) == industrial(first), "Line, Device, canais ou conexão mudaram"
+    assert cnl_rows() == channels, "canal criado, removido ou religado"
+    assert not any(c.startswith(("channel.add", "channel.restore", "channel.orphaned")) for c in result["changes"])
+print("4d) renomear a tag: Rapid e binding intactos; reconciliação futura mantém Line/Device/canais: OK")
+
 # ---------------------------------------------------------------- 5. overlay com a janela
 os.environ["RC_ENVIRONMENT"] = "production"
 logs = root / "commlog"
