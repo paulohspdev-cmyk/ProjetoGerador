@@ -1,0 +1,21 @@
+# DEIF AGC 150, controlador GEN (genset): registradores FC04 usados por este pack
+# Fonte oficial: DEIF 4189341212 UK, revisao Z, aplicavel ao software 1.39.0, aba 'Input register (04)', coluna GEN.
+# https://www.deif.com/documentation/agc-150-generator-mains-btb
+# SHA-256 da planilha lida em 14/12/2026: c0d8e885acfa30ce4d2b275eaf81d2445dfb976652df7d17f686a9cd06e0b5b8
+# Endereco = coluna 'Modbus address' (base zero; PLC address = 300001 + endereco). Somente fatos, nao e copia da planilha.
+# endereco metrica tipo formato escala unidade plc nome
+501 voltage_l1_l2 int16 AB scale=1 unit=V plc=300502 name="Generator voltage L1-L2"
+502 voltage_l2_l3 int16 AB scale=1 unit=V plc=300503 name="Generator voltage L2-L3"
+503 voltage_l3_l1 int16 AB scale=1 unit=V plc=300504 name="Generator voltage L3-L1"
+504 voltage_l1 int16 AB scale=1 unit=V plc=300505 name="Generator voltage L1-N"
+505 voltage_l2 int16 AB scale=1 unit=V plc=300506 name="Generator voltage L2-N"
+506 voltage_l3 int16 AB scale=1 unit=V plc=300507 name="Generator voltage L3-N"
+507 frequency int16 AB scale=0.01 unit=Hz plc=300508 name="Generator frequency L1"
+513 current_l1 int16 AB scale=1 unit=A plc=300514 name="Generator current L1"
+514 current_l2 int16 AB scale=1 unit=A plc=300515 name="Generator current L2"
+515 current_l3 int16 AB scale=1 unit=A plc=300516 name="Generator current L3"
+519 power_kw int16 AB scale=1 unit=kW plc=300520 name="Generator power"
+554 run_hours int32 ABCD scale=1 unit=h plc=300555 name="Absolute running hours"
+558 alarm_count int16 AB scale=1 unit=- plc=300559 name="No. of alarms"
+567 battery_voltage int16 AB scale=0.1 unit=V plc=300568 name="DC supply term. 1-2"
+576 rpm int16 AB scale=1 unit=rpm plc=300577 name="RPM (revolutions per minute)"

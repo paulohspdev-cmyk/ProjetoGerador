@@ -179,3 +179,12 @@ basebox_suspend = subprocess.run(
 )
 assert basebox_suspend.returncode == 0, basebox_suspend.stdout
 print("Comando BaseBox sem bloquear o loop (FAB-0106 A1): OK")
+
+# FAB-0139: DEIF AGC 150 somente leitura, nenhum comando por nenhuma allowlist (processo separado).
+agc150 = subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "fab0139_deif_agc150_read_only.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    text=True, timeout=180, check=False,
+)
+assert agc150.returncode == 0, agc150.stdout
+print("DEIF AGC 150 somente leitura (FAB-0139): OK")
