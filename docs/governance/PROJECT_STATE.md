@@ -1,5 +1,11 @@
 # Estado oficial do projeto
 
+## DEIF AGC 150 GEN, produção documental somente leitura (14/12/2026, FAB-0139)
+
+- Pack em [controllers/production/deif/agc150-gen](../../controllers/production/deif/agc150-gen/MODEL_EVIDENCE.md): 15 registradores FC04 da planilha oficial DEIF 4189341212, coluna GEN. Nenhum comando.
+- Autorizado pelo diretor com a comparação no visor pendente. Não é homologação de campo.
+- Modo, estado do motor, disjuntor, combustível, óleo e temperatura ficam N/D. Rollback: deprovisionar o gerador e reverter o PR.
+
 ## Frontend: controles administrativos de geradores (13/11/2026; PR encadeado)
 
 - A caixa "Cadastro ativo" da tela Editar gerador agora é interativa apenas para administradores. O perfil "cadastro", que pode editar nome, unidade e dados cadastrais, vê o estado como leitura e não solicita reconfiguração industrial.

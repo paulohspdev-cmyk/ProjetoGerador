@@ -312,6 +312,22 @@ for old_tag, new_tag in (("GENA", "GENX"), ("GENX", "GENA")):  # renomear e desf
     assert not any(c.startswith(("channel.add", "channel.restore", "channel.orphaned")) for c in result["changes"])
 print("4d) renomear a tag: Rapid e binding intactos; reconciliação futura mantém Line/Device/canais: OK")
 
+# ---------------------------------------------------------------- 4e. FAB-0139: DEIF AGC 150 (GEN)
+agc = db.create_generator({
+    "tag": "GDEIF", "site": "Teste", "controller_type": "DEIF", "controller_model": "AGC 150",
+    "transport": "modbus_tcp_direct", "host": "192.0.2.12", "listen_port": 502, "modbus_unit": 1, "enabled": True,
+})
+agc_binding = pg.provision(agc["id"])["binding"]
+agc_line = next(line for line in ET.parse(CFG).getroot().iter("Line")
+                if any(d.get("number") == str(agc_binding["rapid_device_num"]) for d in line.iter("Device")))
+agc_channel = {o.get("name"): o.get("value") for o in agc_line.find("Channel").findall("Option")}
+assert (agc_channel["Host"], agc_channel["TcpPort"]) == ("192.0.2.12", "502"), agc_channel
+assert agc_line.findtext("LineOptions/CmdEnabled") == "false", "linha do AGC 150 aceitaria comando"
+agc_template = ET.parse(CFG.parent / "DrvModbus_RC_AGC150GEN.xml").getroot()
+assert len(agc_template.find("Cmds")) == 0 and not agc_template.findall(".//Cmd")
+assert len(agc_binding["channels"]) == 15, agc_binding["channels"]
+print("4e) DEIF AGC 150: provision oficial cria Line TCP direta e 15 canais, sem comando: OK")
+
 # ---------------------------------------------------------------- 5. overlay com a janela
 os.environ["RC_ENVIRONMENT"] = "production"
 logs = root / "commlog"
@@ -398,5 +414,41 @@ rapid_apply.MUTATION_FILE.write_text(json.dumps({"startedAt": time.time() - 90, 
 assert rapid._mutation_window() is None
 rapid_apply.MUTATION_FILE.unlink()
 print("Dentro da janela amostra velha segue stale; janela vencida ou acima do teto é ignorada: OK")
+
+# 6. FAB-0139: leitura do AGC 150 parado, com os valores lidos em campo em 14/12/2026 (bruto).
+RAW = {"battery_voltage": 243, "run_hours": 87, "alarm_count": 2}  # o resto leu zero de verdade
+agc_raw = {int(c["cnl"]): RAW.get(k, 0) for k, c in agc_binding["channels"].items()}
+
+
+def agc_row(missing=()):
+    def read(nums):
+        at = time.time()
+        skip = {int(agc_binding["channels"][k]["cnl"]) for k in missing}
+        channels = {n: {"val": agc_raw[n], "stat": 1, "defined": n not in skip, "at": at} for n in nums if n in agc_raw}
+        with rapid._cache_lock:
+            rapid._channel_store.clear()
+            rapid._channel_store.update({n: dict(item) for n, item in channels.items()})
+        return channels, ""
+
+    rapid.read_channels = read
+    SYSTEMCTL["active"] = True
+    rapid._collector_cache.update(at=0.0, error="")
+    write_device_logs()
+    return rapid.overlay_generators([db.get_generator(agc["id"])])[0]
+
+
+row = agc_row()
+assert (row["status"], row["communication"], row["telemetryStale"]) == ("online", "online", False), row
+assert row["battery"] == 24.3 and row["runHours"] == 87 and row["alarms"] == 2, row
+assert row["rpm"] == 0 and row["frequency"] == 0 and row["load"] == 0 and row["gen"]["l12"] == 0, row  # zero lido é zero
+for absent in ("gcb_closed", "mcb_closed", "controller_mode_raw", "engine_state_raw", "fuel_level",
+               "oil_pressure", "coolant_temperature", "mains_voltage_l1"):
+    assert absent not in row["metrics"] and absent not in row["definedMetrics"], absent  # painel mostra N/D
+assert all(row[k] is None for k in ("fuelLevel", "oilPressure", "coolantTemp", "maintenance", "mainsFrequency")), row
+assert row["gen"]["l1"] == 0 and all(v is None for v in row["mains"].values()), row
+assert not any(v for k, v in row["capabilities"].items() if k != "telemetry"), row["capabilities"]
+partial = agc_row(missing=("voltage_l1_l2", "alarm_count"))
+assert partial["gen"]["l12"] is None and partial["alarms"] is None, partial  # sem leitura é N/D, nunca zero
+print("6) DEIF AGC 150 online: zero lido é 0; sem registrador ou sem leitura é N/D; nenhum comando: OK")
 
 print("RC Geradores provisionamento com parada mínima (FAB-0097 R1): OK")

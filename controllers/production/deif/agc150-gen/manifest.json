@@ -1,0 +1,320 @@
+{
+  "schema": 4,
+  "manufacturer": "DEIF",
+  "family": "AGC 150",
+  "model": "AGC 150",
+  "aliases": [
+    "DEIF AGC 150",
+    "AGC150GEN"
+  ],
+  "status": "production",
+  "application": "genset",
+  "category": "documented_read_only_single_genset",
+  "firmware": {
+    "tested": [],
+    "minimum": null,
+    "maximum": null,
+    "notes": "Produção documental somente leitura. Campo: AGC150GEN 1.35.0 no visor. A tabela oficial usada declara o software 1.39.0; a equivalência na 1.35.0 não está comprovada por documento."
+  },
+  "protocols": [
+    "modbus"
+  ],
+  "transports": [
+    "modbus_tcp_direct"
+  ],
+  "defaults": {
+    "tcpPort": 502,
+    "modbusUnit": null
+  },
+  "capabilities": {
+    "telemetry": true,
+    "start": false,
+    "stop": false,
+    "off": false,
+    "auto": false,
+    "manual": false,
+    "test": false,
+    "mcb_open": false,
+    "mcb_close": false,
+    "gcb_open": false,
+    "gcb_close": false,
+    "paralleling": false
+  },
+  "validatedTelemetry": [],
+  "documentedTelemetry": [
+    "voltage_l1_l2",
+    "voltage_l2_l3",
+    "voltage_l3_l1",
+    "voltage_l1",
+    "voltage_l2",
+    "voltage_l3",
+    "frequency",
+    "current_l1",
+    "current_l2",
+    "current_l3",
+    "power_kw",
+    "run_hours",
+    "alarm_count",
+    "battery_voltage",
+    "rpm"
+  ],
+  "metricUnits": {
+    "voltage_l1_l2": "V",
+    "voltage_l2_l3": "V",
+    "voltage_l3_l1": "V",
+    "voltage_l1": "V",
+    "voltage_l2": "V",
+    "voltage_l3": "V",
+    "frequency": "Hz",
+    "current_l1": "A",
+    "current_l2": "A",
+    "current_l3": "A",
+    "power_kw": "kW",
+    "run_hours": "h",
+    "battery_voltage": "V",
+    "rpm": "rpm"
+  },
+  "mapping": {
+    "kind": "modbus_register_export",
+    "readOnly": true,
+    "sourceFile": "modbus/source-registers.txt",
+    "sourceSha256": "c84ec85924681cd2d02b26fb278686ac5e5f615d2da852e1c3cfc9dec6804808",
+    "addressFormula": "Modbus address da planilha, base zero",
+    "readFunctions": [
+      4
+    ],
+    "registers": {
+      "voltage_l1_l2": {
+        "address": 501,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "V"
+      },
+      "voltage_l2_l3": {
+        "address": 502,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "V"
+      },
+      "voltage_l3_l1": {
+        "address": 503,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "V"
+      },
+      "voltage_l1": {
+        "address": 504,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "V"
+      },
+      "voltage_l2": {
+        "address": 505,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "V"
+      },
+      "voltage_l3": {
+        "address": 506,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "V"
+      },
+      "frequency": {
+        "address": 507,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 0.01,
+        "unit": "Hz"
+      },
+      "current_l1": {
+        "address": 513,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "A"
+      },
+      "current_l2": {
+        "address": 514,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "A"
+      },
+      "current_l3": {
+        "address": 515,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "A"
+      },
+      "power_kw": {
+        "address": 519,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "kW"
+      },
+      "run_hours": {
+        "address": 554,
+        "count": 2,
+        "type": "int32",
+        "byteOrder": "ABCD",
+        "scale": 1,
+        "unit": "h"
+      },
+      "alarm_count": {
+        "address": 558,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1
+      },
+      "battery_voltage": {
+        "address": 567,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 0.1,
+        "unit": "V"
+      },
+      "rpm": {
+        "address": 576,
+        "count": 1,
+        "type": "int16",
+        "byteOrder": "AB",
+        "scale": 1,
+        "unit": "rpm"
+      }
+    }
+  },
+  "rapid": {
+    "driver": "DrvModbus",
+    "template": "controllers/production/deif/agc150-gen/DrvModbus_RC_AGC150GEN.xml",
+    "channels": [
+      {
+        "key": "voltage_l1_l2",
+        "tagCode": "voltage_l1_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l2_l3",
+        "tagCode": "voltage_l2_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l3_l1",
+        "tagCode": "voltage_l3_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l1",
+        "tagCode": "voltage_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l2",
+        "tagCode": "voltage_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l3",
+        "tagCode": "voltage_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "frequency",
+        "tagCode": "frequency",
+        "scale": 0.01,
+        "unit": "Hz"
+      },
+      {
+        "key": "current_l1",
+        "tagCode": "current_l1",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "current_l2",
+        "tagCode": "current_l2",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "current_l3",
+        "tagCode": "current_l3",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "power_kw",
+        "tagCode": "power_kw",
+        "scale": 1,
+        "unit": "kW"
+      },
+      {
+        "key": "run_hours",
+        "tagCode": "run_hours",
+        "scale": 1,
+        "unit": "h"
+      },
+      {
+        "key": "alarm_count",
+        "tagCode": "alarm_count",
+        "scale": 1
+      },
+      {
+        "key": "battery_voltage",
+        "tagCode": "battery_voltage",
+        "scale": 0.1,
+        "unit": "V"
+      },
+      {
+        "key": "rpm",
+        "tagCode": "rpm",
+        "scale": 1,
+        "unit": "rpm"
+      }
+    ]
+  },
+  "validation": {
+    "documentation": [
+      "DEIF 4189341212 UK revisão Z, Input register (04), coluna GEN: endereço, INT16s, escala e unidade dos 15 registradores conferidos em 14/12/2026",
+      "modbus/source-registers.txt registra apenas os fatos usados por este pack"
+    ],
+    "lab": false,
+    "field": false,
+    "pending": [
+      "Comparar os valores com o visor da controladora, com o motor parado e em carga",
+      "Testar perda e retorno de comunicação no equipamento",
+      "A tabela oficial declara o software 1.39.0; o equipamento usa 1.35.0"
+    ],
+    "promotionDecision": "Leitura autorizada pelo diretor em 14/12/2026 com a comparação no visor pendente. Não é homologação.",
+    "commandSafety": "Contrato de produção somente leitura, FC04. Nenhuma escrita FC05, FC06, FC15 ou FC16, nenhum comando de partida, parada, modo ou disjuntor."
+  },
+  "notes": "Somente o controlador GEN. Nos tipos MAINS, BTB e ATS os mesmos endereços têm outro significado: confirmar a variante no visor antes de provisionar. Modo, estado do motor e disjuntor só existem na tabela como FC02, ainda não lido neste equipamento, e ficam N/D. Combustível, óleo e temperatura não têm registrador fixo comprovado e ficam N/D. Não comprova valores em campo.",
+  "commands": {}
+}
