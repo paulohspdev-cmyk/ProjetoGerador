@@ -128,7 +128,7 @@ print(f"Overlay 1000 geradores <= {BUDGET_MS:.0f} ms, 0 SELECT por gerador, bind
 # 2. bindings: mudança e corrupção
 write_bindings([binding(i) for i in range(N - 1)])
 rows = {r["id"]: r for r in rapid.overlay_generators(generators)}
-assert rows[f"g{N - 1}"]["lastError"] == "Controladora homologada sem vínculo no motor de telemetria", rows[f"g{N - 1}"]["lastError"]
+assert rows[f"g{N - 1}"]["lastError"] == "Controladora com perfil de produção, sem vínculo no motor de telemetria", rows[f"g{N - 1}"]["lastError"]
 BINDINGS_FILE.write_text("{corrompido", encoding="utf-8")
 for _ in range(2):
     try:
