@@ -154,7 +154,11 @@ print("Lifecycle worker sem heartbeat: --confirm recusado, nada enfileirado: OK"
 
 # 4) --confirm.
 alive.set()
-time.sleep(0.2)
+# Espera o heartbeat existir: com um tempo fixo, em runner lento o CLI recusava (69) antes dele.
+deadline = time.monotonic() + 30
+while not cli._worker_alive()[0]:
+    assert time.monotonic() < deadline, "worker simulado não gravou heartbeat em 30 s"
+    time.sleep(0.05)
 code, out, err = run("generator", "remap", "--id", "G-114", "--port", "15032", "--unit", "11",
                      "--confirm", "--reason", "teste de campo 10 min", "--poll", "0.05")
 result = json.loads(out)
