@@ -3,7 +3,7 @@ import { AlertTriangle, Building2, CircleOff, MapPin, MapPinned } from "lucide-r
 
 import { StatusPill } from "@/features/generators/StatusPill";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
-import { generatorDisplayStatus } from "@/data/generators";
+import { generatorDisplayStatus, isGeneratorConnected } from "@/data/generators";
 import { metricNumber } from "@/features/generators/generator-metrics";
 import { rcApi, type OpsSite } from "@/lib/api";
 import { OperationalMap, type OperationalMapSite } from "./OperationalMap";
@@ -16,6 +16,12 @@ function siteStatus(row: { total: number; online: number; offline: number; alert
   if (row.alert) return "alert" as const;
   if (row.online !== row.total) return "unknown" as const;
   return "online" as const;
+}
+
+// FAB-0145: unidade online = todos os geradores comunicando, com ou sem alarme. O alarme continua
+// no estado da unidade (siteStatus "alert"), que define a cor e o rótulo.
+function isSiteOnline(row: { total: number; online: number; offline: number }) {
+  return row.total > 0 && row.offline === 0 && row.online === row.total;
 }
 
 export function MapScreen() {
@@ -61,9 +67,7 @@ export function MapScreen() {
         const measured = gens
           .map((generator) => metricNumber(generator, "power_kw", generator.load))
           .filter((value): value is number => value != null);
-        const online = gens.filter(
-          (generator) => generatorDisplayStatus(generator) === "online",
-        ).length;
+        const online = gens.filter((generator) => isGeneratorConnected(generator)).length;
         const alert = gens.filter(
           (generator) => generatorDisplayStatus(generator) === "alerta",
         ).length;
@@ -108,6 +112,7 @@ export function MapScreen() {
   const filtered = siteRows.filter((row) => {
     if (client && row.clientName !== client) return false;
     if (stateFilter && row.state !== stateFilter) return false;
+    if (statusFilter === "online") return isSiteOnline(row);
     if (statusFilter && siteStatus(row) !== statusFilter) return false;
     return true;
   });
@@ -116,7 +121,7 @@ export function MapScreen() {
     .filter((site): site is OpsSite => Boolean(site));
   const selected = siteRows.find((row) => row.id === selectedId) ?? filtered[0] ?? null;
   const unitsWithCoordinates = siteRows.filter((row) => row.lat != null && row.lng != null).length;
-  const onlineUnits = siteRows.filter((row) => siteStatus(row) === "online").length;
+  const onlineUnits = siteRows.filter((row) => isSiteOnline(row)).length;
   const alertUnits = siteRows.filter((row) => siteStatus(row) === "alert").length;
   const criticalUnits = siteRows.filter((row) => siteStatus(row) === "offline").length;
   const missingCoordinates = siteRows.length - unitsWithCoordinates;

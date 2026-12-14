@@ -4,7 +4,7 @@ import { BellRing, ClipboardList, FileText, Gauge, MapPin, RefreshCw, Wrench } f
 
 import { StatusPill } from "@/features/generators/StatusPill";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
-import { generatorDisplayStatus } from "@/data/generators";
+import { generatorDisplayStatus, isGeneratorConnected } from "@/data/generators";
 import { metricNumber } from "@/features/generators/generator-metrics";
 import { OperationalMap } from "./OperationalMap";
 import { useScadaOps } from "./ScadaOpsProvider";
@@ -38,9 +38,11 @@ export function OperationCenter() {
         if (clientFilter && generator.customer !== clientFilter) return false;
         if (
           statusFilter &&
-          (statusFilter === "offline"
-            ? !["offline", "stale"].includes(generatorDisplayStatus(generator))
-            : generatorDisplayStatus(generator) !== statusFilter)
+          (statusFilter === "online"
+            ? !isGeneratorConnected(generator)
+            : statusFilter === "offline"
+              ? !["offline", "stale"].includes(generatorDisplayStatus(generator))
+              : generatorDisplayStatus(generator) !== statusFilter)
         )
           return false;
         return true;
@@ -60,9 +62,8 @@ export function OperationCenter() {
   const alarmRows = allAlarmRows.filter((alarm) => visibleTags.has(alarm.gen));
   const pendingAlarms = alarmRows.filter((alarm) => !alarm.ack);
   const criticalAlarms = pendingAlarms.filter((alarm) => alarm.severity === "falha");
-  const online = visibleGenerators.filter(
-    (generator) => generatorDisplayStatus(generator) === "online",
-  ).length;
+  // FAB-0145: comunicando com alarme também é online; o alarme segue contado à parte.
+  const online = visibleGenerators.filter((generator) => isGeneratorConnected(generator)).length;
   const urgentWork = workOrders.filter((order) =>
     ["urgente", "urgent"].includes((order.status || "").trim().toLowerCase()),
   ).length;
@@ -91,8 +92,8 @@ export function OperationCenter() {
       };
       current.total += 1;
       const state = generatorDisplayStatus(generator);
-      if (state === "online") current.online += 1;
-      else if (state === "alerta") current.alert += 1;
+      if (isGeneratorConnected(generator)) current.online += 1;
+      if (state === "alerta") current.alert += 1;
       else if (state === "offline" || state === "stale") current.offline += 1;
       const powerKw = metricNumber(generator, "power_kw", generator.load);
       if (powerKw != null) {

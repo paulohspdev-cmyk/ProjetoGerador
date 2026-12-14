@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
 import { metricNumber } from "@/features/generators/generator-metrics";
 import { useTheme } from "@/layout/ThemeProvider";
-import { generatorDisplayStatus, type Generator } from "@/data/generators";
+import { generatorDisplayStatus, isGeneratorConnected, type Generator } from "@/data/generators";
 import { rcApi, type OpsSite } from "@/lib/api";
 
 import "leaflet/dist/leaflet.css";
@@ -42,12 +42,13 @@ function popupHtml(site: OperationalMapSite) {
   const gens = site.gens
     .slice(0, 8)
     .map((generator) => {
+      const state = generatorDisplayStatus(generator);
       const status =
-        generatorDisplayStatus(generator) === "online"
+        state === "online"
           ? { label: "ONLINE", css: "text-online" }
-          : generatorDisplayStatus(generator) === "alerta"
-            ? { label: "ALERTA", css: "text-alert" }
-            : ["offline", "stale"].includes(generatorDisplayStatus(generator))
+          : state === "alerta"
+            ? { label: "ONLINE COM ALARME", css: "text-alert" }
+            : ["offline", "stale"].includes(state)
               ? { label: "OFFLINE", css: "text-offline" }
               : { label: "N/D", css: "text-muted-foreground" };
       return `<li class="flex items-center justify-between gap-2">
@@ -62,7 +63,7 @@ function popupHtml(site: OperationalMapSite) {
     <p class="text-[11px] text-muted-foreground">${esc([site.city, site.state].filter(Boolean).join(" / ") || "Localização cadastrada")}</p>
     <p class="mt-2 text-[11px]">
       <span class="text-online">${site.online} online</span> ·
-      <span class="text-alert">${site.alerta} alerta</span> ·
+      <span class="text-alert">${site.alerta} com alarme</span> ·
       <span class="text-offline">${site.offline} off</span>
     </p>
     <p class="num mt-1 text-[11px] text-muted-foreground">${site.load == null ? "Potência N/D" : `${site.load.toFixed(0)} kW medidos`}</p>
@@ -138,8 +139,8 @@ export function OperationalMap({
           return {
             ...site,
             gens,
-            online: gens.filter((generator) => generatorDisplayStatus(generator) === "online")
-              .length,
+            // FAB-0145: online inclui quem comunica com alarme; "alerta" detalha esse subconjunto.
+            online: gens.filter((generator) => isGeneratorConnected(generator)).length,
             alerta: gens.filter((generator) => generatorDisplayStatus(generator) === "alerta")
               .length,
             offline: gens.filter((generator) =>

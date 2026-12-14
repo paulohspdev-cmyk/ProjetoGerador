@@ -90,7 +90,7 @@ console.log(
   }
   assert.deepEqual(offenders, [], offenders.join("\n"));
   const units = readFileSync(`${dir}/ManagementClientsUnitsScreens.tsx`, "utf8");
-  assert.match(units, /online: gens\.filter\(\(g\) => isGeneratorOnline\(g\)\)\.length/);
+  assert.match(units, /online: gens\.filter\(\(g\) => isGeneratorConnected\(g\)\)\.length/);
   const equip = readFileSync(`${dir}/equip-auto.tsx`, "utf8");
   assert.match(equip, /const live = rapidSource && isGeneratorConnected\(g\);/);
   console.log(

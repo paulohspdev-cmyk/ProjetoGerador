@@ -414,9 +414,14 @@ export function AvailabilityPanel({
   className?: string | undefined;
 }) {
   const slices = [
-    { name: "Online", value: generatorStatus.online, color: "var(--online)" },
+    // FAB-0145: online inclui os com alarme; as fatias ficam separadas para a soma dar o total.
+    {
+      name: "Online sem alarme",
+      value: generatorStatus.online - generatorStatus.alert,
+      color: "var(--online)",
+    },
+    { name: "Online com alarme", value: generatorStatus.alert, color: "var(--alert)" },
     { name: "Offline", value: generatorStatus.offline, color: "var(--offline)" },
-    { name: "Alerta", value: generatorStatus.alert, color: "var(--alert)" },
     {
       name: "Não configurado",
       value: generatorStatus.unconfigured,
@@ -511,7 +516,8 @@ export function SitePanel({
               <span className="truncate font-semibold">{site.site}</span>
               <span className="num shrink-0 text-muted-foreground">
                 {site.online}/{site.total} online
-                {site.alert + site.offline > 0 ? ` · ${site.alert + site.offline} fora` : ""}
+                {site.alert > 0 && <span className="text-alert"> · {site.alert} com alarme</span>}
+                {site.offline > 0 ? ` · ${site.offline} fora` : ""}
               </span>
             </li>
           ))}

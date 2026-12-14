@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Gauge, MapPin, RefreshCw, Server } from "lucide-react";
 
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
-import { generatorDisplayStatus } from "@/data/generators";
+import { generatorDisplayStatus, isGeneratorConnected } from "@/data/generators";
 import { metricNumber } from "@/features/generators/generator-metrics";
 import { rcApi, type OpsSite } from "@/lib/api";
 import { Panel, ScreenBody, Stats } from "./kit";
@@ -44,7 +44,8 @@ export function SitesScreen() {
           : null;
         return {
           ...site,
-          online: gens.filter((generator) => generatorDisplayStatus(generator) === "online").length,
+          // FAB-0145: online inclui quem comunica com alarme; "alerta" detalha esse subconjunto.
+          online: gens.filter((generator) => isGeneratorConnected(generator)).length,
           alerta: gens.filter((generator) => generatorDisplayStatus(generator) === "alerta").length,
           offline: gens.filter((generator) =>
             ["offline", "stale"].includes(generatorDisplayStatus(generator)),
@@ -127,7 +128,7 @@ export function SitesScreen() {
                 </div>
                 <div>
                   <p className="num text-xl font-bold text-alert">{site.alerta}</p>
-                  <p className="text-muted-foreground">Alerta</p>
+                  <p className="text-muted-foreground">Com alarme</p>
                 </div>
                 <div>
                   <p className="num text-xl font-bold text-offline">{site.offline}</p>

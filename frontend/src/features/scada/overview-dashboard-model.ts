@@ -3,7 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
 import { useActiveIndustrialAlarmsState } from "@/features/generators/use-active-alarms";
 import { readGeneratorTelemetry } from "@/features/generators/generator-health";
-import { generatorDisplayStatus, generatorStateCounts } from "@/data/generators";
+import {
+  generatorDisplayStatus,
+  generatorStateCounts,
+  isGeneratorConnected,
+} from "@/data/generators";
 import { industrialApi, type IndustrialAlarm, type MaintenancePlan } from "@/lib/industrial-api";
 import { rcApi, type SystemDiagnostics } from "@/lib/api";
 import { useScadaOps } from "./ScadaOpsProvider";
@@ -40,7 +44,9 @@ type ProductDiagnostics = SystemDiagnostics & {
 };
 
 export type GeneratorStatusSummary = {
+  /** FAB-0145: comunicando, com ou sem alarme. */
   online: number;
+  /** Subconjunto de online: comunicando com alarme. */
   alert: number;
   offline: number;
   unconfigured: number;
@@ -261,7 +267,7 @@ export function useOverviewDecisionModel() {
     // FAB-0126 (4/17): mesma contagem de todas as telas (generatorStateCounts).
     const counts = generatorStateCounts(fleet);
     return {
-      online: counts.online,
+      online: counts.online + counts.comunicando_alarme,
       alert: counts.comunicando_alarme,
       offline: counts.sem_comunicacao,
       unconfigured: counts.retirado,
@@ -379,7 +385,7 @@ export function useOverviewDecisionModel() {
       };
       current.total += 1;
       const state = generatorDisplayStatus(generator);
-      if (state === "online") current.online += 1;
+      if (isGeneratorConnected(generator)) current.online += 1;
       if (state === "alerta") current.alert += 1;
       if (state === "offline" || state === "stale") current.offline += 1;
       grouped.set(generator.site, current);
