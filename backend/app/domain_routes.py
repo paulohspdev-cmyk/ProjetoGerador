@@ -8,7 +8,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
-from . import db, domain_bundle, domain_store, network_discovery, platform_store
+from . import db, domain_bundle, domain_store, network_discovery, platform_store, tag_rename
 from .auth import require_admin, require_create, require_edit, require_remove, require_view
 from .binding_store import BindingStoreError
 from .env_values import env_float
@@ -141,6 +141,13 @@ class DeprovisionRequest(BaseModel):
 class RetireRequest(BaseModel):
     confirmation: str = Field(min_length=1, max_length=160)
     operationId: str | None = Field(default=None, min_length=8, max_length=120)
+
+
+class GeneratorRenameTagRequest(BaseModel):
+    currentTag: str = Field(min_length=1, max_length=64)
+    newTag: str = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=5, max_length=300)
+    confirmation: str = Field(min_length=1, max_length=160)
 
 
 class GeneratorReconfigureRequest(BaseModel):
@@ -733,6 +740,28 @@ def generator_retire(
     if payload.confirmation.strip().upper() != expected.upper():
         raise HTTPException(status_code=422, detail=f"Confirmação deve ser {expected}")
     return _queue_lifecycle_operation(generator_id, "retire", payload, user)
+
+
+@router.post("/api/generators/{generator_id}/rename-tag")
+def generator_rename_tag(
+    generator_id: str,
+    payload: GeneratorRenameTagRequest,
+    user: dict = Depends(require_admin),
+):
+    """FAB-0133: só o cadastro (gerador e asset). Não enfileira operação nem toca no Rapid."""
+    expected = tag_rename.confirmation_text(payload.currentTag, payload.newTag)
+    if payload.confirmation.strip().upper() != expected:
+        raise HTTPException(status_code=422, detail=f"Confirmação deve ser {expected}")
+    try:
+        renamed = tag_rename.rename(
+            generator_id, payload.currentTag, payload.newTag, actor=actor(user), reason=payload.reason
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "generatorId": renamed["id"], "tag": renamed["tag"],
+            "previousTag": payload.currentTag.strip().upper()}
 
 
 @router.get("/api/generators/{generator_id}/operations/{operation_id}")
