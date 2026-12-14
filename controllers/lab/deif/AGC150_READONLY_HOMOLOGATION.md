@@ -1,14 +1,17 @@
 # DEIF AGC 150 — inclusão segura (somente leitura)
 
-## Estado da integração
+## Estado da integração (14/12/2026, FAB-0139)
 
-- Catálogo: **DEIF / AGC 150** disponível para identificação/cadastro.
-- **Sem pack de produção ou Rapid SCADA autorizado**: o modelo AGC 150 abrange variantes
-  Generator, Stand-alone, PMS lite, Mains, BTB e aplicações diferentes.
-- Sem validação de firmware, variante, mapa real, Unit ID, TCP port ou feedback em campo.
+- **Controlador GEN:** leitura em produção documental, pelo pack
+  [production/deif/agc150-gen](../../production/deif/agc150-gen/MODEL_EVIDENCE.md), com os
+  registradores FC04 conferidos na planilha oficial DEIF 4189341212.
+- **Decisão do diretor, 14/12/2026:** publicar e instalar o AGC 150 só leitura pela planilha
+  oficial, com a comparação no visor pendente. Esta decisão dispensa a comparação antes da
+  promoção, mas não a substitui: **o modelo não está homologado em campo**.
+- **Pendente:** comparar todos os valores com o visor, com o motor parado e em carga, e testar
+  perda e retorno de comunicação. A planilha declara o software 1.39.0; o equipamento usa 1.35.0.
+- Variantes MAINS, BTB, ATS e demais aplicações continuam sem pack.
 - **Nenhuma capability de START/STOP, mudança de modo ou GCB/MCB deve ser habilitada.**
-- Medições ainda não poderão ser declaradas `online` sem resposta FC04 e comparação
-  com o display físico da controladora.
 - O script abaixo só envia FC04 e não modifica parâmetros.
 
 ## Preflight da VM (somente diagnóstico)
@@ -30,8 +33,9 @@ do próprio roteador não valida o percurso a partir da VM.
 Para a coluna **GEN** da tabela DEIF AGC 150, fontes de documentação de integração
 apontam FC04 em endereços PDU: 501/502/503 (tensões entre fases, INT16s, V),
 507 (frequência L1, INT16s, escala 0,01 Hz) e 519 (potência ativa total,
-INT16s, kW). **Esses pontos são provisórios e não devem ser declarados
-homologados** até confirmar a revisão do firmware e a planilha da variante instalada.
+INT16s, kW). Endereço, tipo e escala foram conferidos na planilha
+oficial em 14/12/2026 (revisão Z, software 1.39.0). **Não devem ser declarados homologados**
+até a comparação com o visor do equipamento instalado.
 A faixa FC04 0–499 é configurável, por isso o teste usa endereços acima de 500.
 
 ## Critérios para nova etapa (pack + Rapid + cards)
