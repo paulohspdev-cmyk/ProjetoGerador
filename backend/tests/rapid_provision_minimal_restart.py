@@ -317,6 +317,8 @@ agc = db.create_generator({
     "tag": "GDEIF", "site": "Teste", "controller_type": "DEIF", "controller_model": "AGC 150",
     "transport": "modbus_tcp_direct", "host": "192.0.2.12", "listen_port": 502, "modbus_unit": 1, "enabled": True,
 })
+unbound = rapid.overlay_generators([db.get_generator(agc["id"])])[0]
+assert "homologada" not in unbound["lastError"] and unbound["mode"] == "N/D", (unbound["lastError"], unbound["mode"])
 agc_binding = pg.provision(agc["id"])["binding"]
 agc_line = next(line for line in ET.parse(CFG).getroot().iter("Line")
                 if any(d.get("number") == str(agc_binding["rapid_device_num"]) for d in line.iter("Device")))
@@ -445,6 +447,7 @@ for absent in ("gcb_closed", "mcb_closed", "controller_mode_raw", "engine_state_
                "oil_pressure", "coolant_temperature", "mains_voltage_l1"):
     assert absent not in row["metrics"] and absent not in row["definedMetrics"], absent  # painel mostra N/D
 assert all(row[k] is None for k in ("fuelLevel", "oilPressure", "coolantTemp", "maintenance", "mainsFrequency")), row
+assert row["mode"] == "N/D", row["mode"]  # sem registrador de modo, nunca OFF inventado
 assert row["gen"]["l1"] == 0 and all(v is None for v in row["mains"].values()), row
 assert not any(v for k, v in row["capabilities"].items() if k != "telemetry"), row["capabilities"]
 partial = agc_row(missing=("voltage_l1_l2", "alarm_count"))

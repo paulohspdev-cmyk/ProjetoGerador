@@ -913,6 +913,9 @@ def _mode(generator, values):
     if "controller_mode_raw" not in values:
         if str(generator.get("controller_model") or "").strip().casefold() == "intelilite 4 amf 25":
             return "N/D"
+        # FAB-0139: o pack DEIF não tem registrador de modo; "OFF" seria estado inventado.
+        if str((_pack(generator) or {}).get("manufacturer") or "").strip().upper() == "DEIF":
+            return "N/D"
         return "OFF"
     raw = values.get("controller_mode_raw")
     model = str(generator.get("controller_model") or "").strip().casefold()
@@ -1596,7 +1599,7 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
             )
             if production_profile:
                 state = "connected" if health.get("transport") == "connected" else "offline"
-                detail = "Controladora homologada sem vínculo no motor de telemetria"
+                detail = "Controladora com perfil de produção, sem vínculo no motor de telemetria"
             else:
                 state = "not_configured"
                 detail = "Sem perfil de telemetria de produção homologado"
