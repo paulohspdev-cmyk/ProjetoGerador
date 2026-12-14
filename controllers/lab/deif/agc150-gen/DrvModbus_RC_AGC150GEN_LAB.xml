@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<DeviceTemplate>
+  <Options>
+    <ZeroAddr>true</ZeroAddr>
+    <DecAddr>true</DecAddr>
+    <DefByteOrder2 />
+    <DefByteOrder4 />
+    <DefByteOrder8 />
+  </Options>
+  <ElemGroups>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="501" name="DEIF voltage_l1_l2">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="voltage_l1_l2" name="voltage_l1_l2" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="502" name="DEIF voltage_l2_l3">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="voltage_l2_l3" name="voltage_l2_l3" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="503" name="DEIF voltage_l3_l1">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="voltage_l3_l1" name="voltage_l3_l1" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="507" name="DEIF frequency">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="frequency" name="frequency" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="513" name="DEIF current_l1">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="current_l1" name="current_l1" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="514" name="DEIF current_l2">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="current_l2" name="current_l2" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="515" name="DEIF current_l3">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="current_l3" name="current_l3" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="519" name="DEIF power_kw">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="power_kw" name="power_kw" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="567" name="DEIF battery_voltage">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="battery_voltage" name="battery_voltage" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="InputRegisters" address="576" name="DEIF rpm">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="rpm" name="rpm" />
+    </ElemGroup>
+  </ElemGroups>
+  <Cmds />
+</DeviceTemplate>
