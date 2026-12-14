@@ -198,3 +198,12 @@ _f10_gzip = _f10_subprocess.run(
 )
 assert _f10_gzip.returncode == 0, _f10_gzip.stdout
 print("Compressão GET da API (RCG-08 F10-01): OK")
+
+# RCG-09 CR-02: operação de ciclo de vida ativa por gerador (processo separado).
+_cr02_db = _f10_subprocess.run(
+    [_f10_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr02_active_operation.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_f10_subprocess.PIPE,
+    stderr=_f10_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr02_db.returncode == 0, _cr02_db.stdout
+print("Operação de ciclo de vida ativa por gerador (RCG-09 CR-02): OK")
