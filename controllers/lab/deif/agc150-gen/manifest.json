@@ -1,0 +1,227 @@
+{
+  "schema": 3,
+  "manufacturer": "DEIF",
+  "family": "AGC 150",
+  "model": "AGC 150",
+  "aliases": [
+    "DEIF AGC 150",
+    "AGC150GEN"
+  ],
+  "status": "documented",
+  "application": "genset",
+  "category": "single_genset",
+  "firmware": {
+    "tested": [],
+    "notes": "AGC150GEN 1.35.0 observado. Sem homologação de produção."
+  },
+  "protocols": [
+    "modbus"
+  ],
+  "transports": [
+    "modbus_tcp_direct"
+  ],
+  "defaults": {
+    "tcpPort": 502,
+    "modbusUnit": null
+  },
+  "capabilities": {
+    "telemetry": true,
+    "start": false,
+    "stop": false,
+    "off": false,
+    "auto": false,
+    "manual": false,
+    "test": false,
+    "mcb_open": false,
+    "mcb_close": false,
+    "gcb_open": false,
+    "gcb_close": false,
+    "paralleling": false
+  },
+  "commands": {},
+  "validatedTelemetry": [],
+  "documentedTelemetry": [
+    "voltage_l1_l2",
+    "voltage_l2_l3",
+    "voltage_l3_l1",
+    "frequency",
+    "current_l1",
+    "current_l2",
+    "current_l3",
+    "power_kw",
+    "battery_voltage",
+    "rpm"
+  ],
+  "metricUnits": {
+    "voltage_l1_l2": "V",
+    "voltage_l2_l3": "V",
+    "voltage_l3_l1": "V",
+    "frequency": "Hz",
+    "current_l1": "A",
+    "current_l2": "A",
+    "current_l3": "A",
+    "power_kw": "kW",
+    "battery_voltage": "V",
+    "rpm": "rpm"
+  },
+  "mapping": {
+    "readOnly": true,
+    "registers": {
+      "voltage_l1_l2": {
+        "address": 501,
+        "scale": 1,
+        "unit": "V",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "voltage_l2_l3": {
+        "address": 502,
+        "scale": 1,
+        "unit": "V",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "voltage_l3_l1": {
+        "address": 503,
+        "scale": 1,
+        "unit": "V",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "frequency": {
+        "address": 507,
+        "scale": 0.01,
+        "unit": "Hz",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "current_l1": {
+        "address": 513,
+        "scale": 1,
+        "unit": "A",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "current_l2": {
+        "address": 514,
+        "scale": 1,
+        "unit": "A",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "current_l3": {
+        "address": 515,
+        "scale": 1,
+        "unit": "A",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "power_kw": {
+        "address": 519,
+        "scale": 1,
+        "unit": "kW",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "battery_voltage": {
+        "address": 567,
+        "scale": 0.1,
+        "unit": "V",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      },
+      "rpm": {
+        "address": 576,
+        "scale": 1,
+        "unit": "rpm",
+        "fc": 4,
+        "type": "int16",
+        "byteOrder": "AB"
+      }
+    },
+    "sourceReference": "DEIF 4189341212, GEN, Input register (04), endereços PDU"
+  },
+  "rapid": {
+    "driver": "DrvModbus",
+    "template": "controllers/lab/deif/agc150-gen/DrvModbus_RC_AGC150GEN_LAB.xml",
+    "channels": [
+      {
+        "key": "voltage_l1_l2",
+        "tagCode": "voltage_l1_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l2_l3",
+        "tagCode": "voltage_l2_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l3_l1",
+        "tagCode": "voltage_l3_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "frequency",
+        "tagCode": "frequency",
+        "scale": 0.01,
+        "unit": "Hz"
+      },
+      {
+        "key": "current_l1",
+        "tagCode": "current_l1",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "current_l2",
+        "tagCode": "current_l2",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "current_l3",
+        "tagCode": "current_l3",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "power_kw",
+        "tagCode": "power_kw",
+        "scale": 1,
+        "unit": "kW"
+      },
+      {
+        "key": "battery_voltage",
+        "tagCode": "battery_voltage",
+        "scale": 0.1,
+        "unit": "V"
+      },
+      {
+        "key": "rpm",
+        "tagCode": "rpm",
+        "scale": 1,
+        "unit": "rpm"
+      }
+    ]
+  },
+  "validation": {
+    "documentation": [
+      "DEIF 4189341212, Input register (04), GEN"
+    ],
+    "field": false,
+    "lab": false
+  },
+  "notes": "Somente AGC150GEN, leitura FC04 em laboratório. Alimentação DC nos terminais 1 e 2. Sem modo, alarmes, disjuntores ou comandos. Não promover por identificação de modelo."
+}
