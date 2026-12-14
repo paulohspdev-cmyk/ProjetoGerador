@@ -14,7 +14,7 @@ Tensões, correntes, frequência, potência e RPM vieram zeradas. Os zeros não 
 
 Na raiz do projeto, com o ambiente Python do backend, executar
 
-    python controllers/tools/test_deif_agc150_lab.py
+    python controllers/lab/deif/agc150-gen/test_agc150_lab.py
     python -m unittest discover -s controllers/tools -p 'test_deif_agc150_probe_readonly.py'
     node scripts/validation/check-controller-profiles.mjs
 
