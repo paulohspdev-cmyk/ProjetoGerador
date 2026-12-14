@@ -29,7 +29,7 @@ export function VerticalPowerGauge({
   const fraction =
     hasPower && effectiveMax != null ? Math.min(1, Math.max(0, safePower / effectiveMax)) : 0;
   const angle = fraction * 180 - 90;
-  const valueLabel = hasPower ? Math.round(powerKw).toLocaleString("pt-BR") : "—";
+  const valueLabel = hasPower ? Math.round(powerKw).toLocaleString("pt-BR") : "N/D";
   const cx = 110;
   const cy = 98;
   const r = 72;

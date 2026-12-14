@@ -24,7 +24,7 @@ assert.equal(maintenanceText(-0.4), "Vencida");
 assert.equal(maintenanceText(-120), "Vencida");
 assert.equal(maintenanceText(0), "0 h");
 assert.equal(maintenanceText(173.4), "173 h");
-assert.equal(maintenanceText(null), "—");
+assert.equal(maintenanceText(null), "N/D");
 console.log("1) manutenção: negativo = 'Vencida', nunca '-0 h'; sem leitura = '—': OK");
 
 for (const english of [

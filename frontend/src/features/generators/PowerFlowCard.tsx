@@ -40,7 +40,7 @@ import { RpmGauge } from "./RpmGauge";
 import "./vertical-card/vertical-reference-card.css";
 
 function formatNumber(value: number | null | undefined, digits = 0) {
-  if (value == null || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value)) return "N/D";
   return value.toLocaleString("pt-BR", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -49,7 +49,7 @@ function formatNumber(value: number | null | undefined, digits = 0) {
 
 function formatUnit(value: number | null | undefined, unit: string, digits = 0) {
   const text = formatNumber(value, digits);
-  return text === "—" ? text : text + " " + unit;
+  return text === "N/D" ? text : text + " " + unit;
 }
 
 function controllerVendor(gen: Generator) {

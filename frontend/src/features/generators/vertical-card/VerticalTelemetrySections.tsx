@@ -13,13 +13,13 @@ import {
 
 // FAB-0126 (10): horas até a manutenção. Negativo ou zero nunca vira "-0 h".
 export function maintenanceText(value: number | null) {
-  if (value == null || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value)) return "N/D";
   if (value < 0) return "Vencida";
   return valueText(Math.round(value), "h", 0);
 }
 
 function valueText(value: number | null, unit: string, digits = 0) {
-  if (value == null || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value)) return "N/D";
   return (
     value.toLocaleString("pt-BR", {
       minimumFractionDigits: digits,

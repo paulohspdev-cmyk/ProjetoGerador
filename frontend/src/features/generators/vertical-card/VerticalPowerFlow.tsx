@@ -85,7 +85,14 @@ function FlowButton({
       }}
     >
       <rect x="-14" y="-11" width="28" height="22" rx="2" />
-      <text x="0" y="0.5" textAnchor="middle" dominantBaseline="middle">
+      <text
+        x="0"
+        y="0.5"
+        textAnchor="middle"
+        dominantBaseline="middle"
+        textLength={tone === "unknown" && !busy ? 25 : undefined}
+        lengthAdjust="spacingAndGlyphs"
+      >
         {busy ? "…" : label}
       </text>
     </g>
@@ -176,8 +183,8 @@ export function VerticalPowerFlow({
 
   const mcbTone = !mcbKnown ? "unknown" : mcb ? "closed" : "open";
   const gcbTone = !gcbKnown ? "unknown" : gcb ? "closed" : "open";
-  const mcbLabel = `MCB ${!mcbKnown ? "—" : mcb ? "I" : "O"}`;
-  const gcbLabel = `GCB ${!gcbKnown ? "—" : gcb ? "I" : "O"}`;
+  const mcbLabel = `MCB ${!mcbKnown ? "N/D" : mcb ? "I" : "O"}`;
+  const gcbLabel = `GCB ${!gcbKnown ? "N/D" : gcb ? "I" : "O"}`;
 
   const y = 58;
 
