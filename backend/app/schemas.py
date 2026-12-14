@@ -23,6 +23,20 @@ class UserUpdate(BaseModel):
     active: bool | None = None
 
 
+# RCG-09 CR-01: rapid_device_num é o número que o provisionamento aloca no Rapid e, no backend,
+# também a marca de "provisionado". Gravado pelo cadastro sem binding, travava provision,
+# reconfigure e retire com 409 (estado do G-169). O cadastro não informa o número: recusa explícita.
+RAPID_DEVICE_BY_PROVISIONING = (
+    "O identificador de telemetria (Rapid Device) é alocado pelo provisionamento; "
+    "não informe no cadastro"
+)
+
+
+def _reject_rapid_device_num(value: int | None) -> None:
+    if value is not None:
+        raise ValueError(RAPID_DEVICE_BY_PROVISIONING)
+
+
 class GeneratorCreate(BaseModel):
     tag: str = Field(min_length=1, max_length=32)
     name: str | None = Field(default=None, max_length=160)
@@ -40,6 +54,12 @@ class GeneratorCreate(BaseModel):
     fuelCapacityLiters: float | None = Field(default=None, gt=0, le=100000)
     powerTopology: Literal["auto", "mains_genset", "genset_only"] = "auto"
     enabled: bool = True
+
+    @field_validator("rapidDeviceNum")
+    @classmethod
+    def reject_rapid_device_on_create(cls, value: int | None) -> int | None:
+        _reject_rapid_device_num(value)
+        return value
 
     @field_validator("tag", "site", "controller")
     @classmethod
@@ -133,6 +153,12 @@ class GeneratorUpdate(BaseModel):
     fuelCapacityLiters: float | None = Field(default=None, gt=0, le=100000)
     powerTopology: Literal["auto", "mains_genset", "genset_only"] | None = None
     enabled: bool | None = None
+
+    @field_validator("rapidDeviceNum")
+    @classmethod
+    def reject_rapid_device_on_update(cls, value: int | None) -> int | None:
+        _reject_rapid_device_num(value)
+        return value
 
     @field_validator("tag", "name", "site")
     @classmethod
