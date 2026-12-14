@@ -291,6 +291,48 @@ def pack_refusal(generator: dict) -> str:
     return ""
 
 
+def connection_refusal(
+    candidate: dict,
+    exclude_id: str | None = None,
+    others: list[dict] | None = None,
+) -> tuple[int, str] | None:
+    """RCG-09 CR-03: recusa no cadastro o que o provisionador ou a bridge recusariam depois.
+
+    ``candidate`` é o gerador como ficaria gravado (chaves do banco). Devolve (status, motivo):
+    - 422: Controller Pack conhecido que não homologa o transporte (o provisionador recusaria);
+      modelo sem pack continua cadastrável para diagnóstico;
+    - 409: reverse_tcp ativo em porta onde outro gerador ativo usa framing diferente (a bridge
+      bloquearia a porta inteira), salvo porta com override explícito de framing.
+    ``others``: demais geradores já lidos; sem eles, lê do banco. Esta chamada antes da gravação
+    é só a resposta rápida: a garantia contra gravações concorrentes (e para qualquer caminho,
+    inclusive scripts que usam só app.db) é o invariante de framing do banco, na transação.
+    """
+    from .controller_library import pack_for_model
+
+    transport = str(candidate.get("transport") or "")
+    pack = pack_for_model(candidate.get("controller_model") or "")
+    transports = (pack or {}).get("transports") or []
+    if pack and transports and transport not in transports:
+        return (
+            422,
+            f"Transporte {transport} não homologado pelo Controller Pack "
+            f"{pack.get('model') or candidate.get('controller_model')}; "
+            f"homologados: {', '.join(transports)}",
+        )
+    return _framing_refusal(candidate, exclude_id, others)
+
+
+def _framing_refusal(
+    candidate: dict, exclude_id: str | None, others: list[dict] | None
+) -> tuple[int, str] | None:
+    """409 de framing misto: a mesma regra que o banco aplica na transação (db)."""
+    pool = db.list_generators() if others is None else others
+    if exclude_id:
+        pool = [item for item in pool if str(item.get("id") or "") != exclude_id]
+    reason = db.reverse_framing_conflict(candidate, pool)
+    return (409, reason) if reason else None
+
+
 def _assert_asset_not_legacy_mirror(asset_id: str) -> None:
     item = domain_store.get_asset(asset_id)
     if item and item.get("legacy_generator_id"):
@@ -759,6 +801,15 @@ def generator_reconfigure(
     expected = f"RECONFIGURAR {generator['tag']}"
     if payload.confirmation.strip().upper() != expected.upper():
         raise HTTPException(status_code=422, detail=f"Confirmação deve ser {expected}")
+    candidate = {
+        **generator,
+        "transport": payload.transport,
+        "listen_port": payload.listenPort,
+        "enabled": generator.get("enabled") if payload.enabled is None else payload.enabled,
+    }
+    refusal = connection_refusal(candidate, exclude_id=generator["id"])
+    if refusal:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
     return _queue_lifecycle_operation(generator_id, "reconfigure", payload, user)
 
 

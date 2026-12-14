@@ -440,3 +440,12 @@ _cr02 = _cr01_subprocess.run(
 )
 assert _cr02.returncode == 0, _cr02.stdout
 print("Provisão enfileirada pelo cadastro e idempotente (RCG-09 CR-02): OK")
+
+# RCG-09 CR-03: cadastro recusa transporte não homologado e framing misto (processo separado).
+_cr03 = _cr01_subprocess.run(
+    [_cr01_sys.executable, str(Path(__file__).resolve().parent / "rcg09_cr03_connection_refusal.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_cr01_subprocess.PIPE,
+    stderr=_cr01_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _cr03.returncode == 0, _cr03.stdout
+print("Cadastro recusa transporte não homologado e framing misto (RCG-09 CR-03): OK")

@@ -46,7 +46,7 @@ from .config import (
 from .command_outcome import command_dispatch_failure, finalize_command
 from .control import COMMAND_ACTIONS, send_homologated_command
 from .diagnostics import system_diagnostics
-from .domain_routes import queue_provision_on_create
+from .domain_routes import connection_refusal, queue_provision_on_create
 from .domain_routes import router as domain_router
 from .extra_routes import router as extra_router
 from .ops_schemas import (
@@ -255,6 +255,8 @@ def actor(user: dict) -> str:
 
 
 def _generator_integrity_detail(exc: sqlite3.IntegrityError) -> str:
+    if isinstance(exc, db.GeneratorFramingConflictError):  # RCG-09 CR-03: motivo já é para o usuário
+        return str(exc)
     detail = str(exc).lower()
     if (
         "idx_generators_reverse_identity_unique" in detail
@@ -494,6 +496,9 @@ def generator_get(generator_id: str, user: dict = Depends(require_view)):
 def generator_create(payload: GeneratorCreate, user: dict = Depends(require_create)):
     record = payload.to_db()
     actor_name = actor(user)
+    refusal = connection_refusal({**record, "enabled": record.get("enabled", 1)})
+    if refusal:  # RCG-09 CR-03: antes do INSERT; nada fica gravado
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
     approved_modem = None
     if record.get("transport") == "reverse_tcp":
         try:
@@ -604,6 +609,14 @@ def generator_update(generator_id: str, payload: GeneratorUpdate, user: dict = D
         )
     actor_name = actor(user)
     current = None
+    changes = payload.to_db()
+    if {"transport", "listen_port", "controller_model"} & changes.keys():
+        current = db.get_generator(generator_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="Gerador não encontrado")
+        refusal = connection_refusal({**current, **changes}, exclude_id=current["id"])
+        if refusal:  # RCG-09 CR-03: antes do UPDATE; nada fica gravado
+            raise HTTPException(status_code=refusal[0], detail=refusal[1])
     if payload.modemId:
         current = db.get_generator(generator_id)
         if not current:
