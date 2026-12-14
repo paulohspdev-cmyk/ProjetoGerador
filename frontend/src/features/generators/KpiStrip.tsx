@@ -8,6 +8,8 @@ export function KpiStrip() {
   // FAB-0126: uma fonte só para as contagens (as mesmas regras em todas as telas).
   const counts = generatorStateCounts(generators);
   const total = counts.total;
+  // FAB-0145: quem comunica com alarme está online; o cartão de alarme detalha esse subconjunto.
+  const online = counts.online + counts.comunicando_alarme;
   const pct = (n: number) =>
     `${total ? ((n / total) * 100).toFixed(1).replace(".", ",") : "0,0"}% do total`;
   const latencyRows = generators.filter((g) => g.latency != null && Number.isFinite(g.latency));
@@ -26,15 +28,15 @@ export function KpiStrip() {
     {
       icon: Activity,
       label: generatorStateLabel.online,
-      value: counts.online,
-      sub: pct(counts.online),
+      value: online,
+      sub: pct(online),
       tone: "text-online",
     },
     {
       icon: AlertTriangle,
       label: generatorStateLabel.comunicando_alarme,
       value: counts.comunicando_alarme,
-      sub: pct(counts.comunicando_alarme),
+      sub: "Incluídos em Online",
       tone: "text-alert",
     },
     {

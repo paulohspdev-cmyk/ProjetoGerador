@@ -16,11 +16,15 @@ console.log("1) pílula: 'ESTADO N/D' e 'SEM VÍNCULO' em estilo neutro: OK");
 const kpi = readFileSync("frontend/src/features/generators/KpiStrip.tsx", "utf8");
 assert.match(kpi, /value: counts\.retirado \+ counts\.nao_configurado \+ counts\.nd/);
 assert.ok(!/modem/i.test(kpi), "KPI sem causa especulativa");
-// cada estado aparece exatamente uma vez nos cartões -> a soma dos cartões = total
-const used = ["online", "comunicando_alarme", "sem_comunicacao"].map(
+// FAB-0145: Online inclui quem comunica com alarme; o cartão de alarme detalha esse subconjunto.
+// Logo: online + sem comunicação + neutro = total.
+assert.match(kpi, /const online = counts\.online \+ counts\.comunicando_alarme;/);
+assert.match(kpi, /value: online,\s+sub: pct\(online\),/);
+const used = ["comunicando_alarme", "sem_comunicacao"].map(
   (k) => (kpi.match(new RegExp(`value: counts\\.${k}\\b`, "g")) ?? []).length,
 );
-assert.deepEqual(used, [1, 1, 1]);
+assert.deepEqual(used, [1, 1]);
+assert.match(kpi, /sub: "Incluídos em Online"/);
 console.log(
   "2) KPIs: desconhecido/sem vínculo num cartão neutro discriminado; soma = total; sem 'modem': OK",
 );
