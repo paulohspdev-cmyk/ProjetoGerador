@@ -1,5 +1,22 @@
 # Estado oficial do projeto
 
+## Nota para Claude — G-043, recuperação RTU (14/12/2026)
+
+Branch `fix/rtu-recovery-read-function`. Domínio bridge RTU. Base GitHub ce562602, VM f940cd4f. Antes da mudança, o SHA-256 de `backend/app/bridge_runtime.py` era idêntico nos dois. Esta nota registra a proposta no Git. Não comprova implantação.
+
+### Evidência de campo (horário de Brasília)
+
+- G-043, ComAp InteliCompact NT, Unit 17, linha 115, dispositivo 220. Modem 14 RUT240, VPN 10.50.1.14. Conversor DR132 10.60.14.235, 57600 8N1, cliente TCP para 10.10.10.130 porta 15033. Não trocar com G-113/G-114.
+- Última leitura consolidada às 14h33min56s. No ciclo seguinte, o Rapid recebeu estados, mas a consulta de modo expirou. A bridge descartou 7 bytes tardios. Isso não identifica a causa do atraso inicial.
+- Em cinco ciclos completos anteriores, a primeira e a última expiração FC04 ficaram separadas por 4848 s. A sonda seguinte obteve resposta em 33–34 s. Em 14/12, FC04 chegou a 125 às 16h11min02s. A VM enviou FC03 às 16h11min36s, sem resposta. O modem ficou inacessível e a sessão caiu às 16h12min36s.
+- Investigar a rede em separado. O RUT240 registrou reconexões móveis Claro perto de 05h47 e 17h47. Reinício periódico e por ping desativados. Amostra RSRP −112 dBm, RSRQ −12 dB, SINR 4,3 dB. Comparar eventos de rádio, energia e sessão PPTP no MikroTik antes de atribuir causa. Não há evidência suficiente para responsabilizar a operadora.
+
+### Correção e verificação
+
+- Em `backend/app/bridge_runtime.py`, manter a primeira sonda de função distinta. Se ambas as funções têm respostas pendentes, priorizar tamanhos pequenos, começando pela função solicitada pelo Rapid. Pular pares função/tamanho já pendentes. Não aceitar exceção ambígua nem publicar dados de sondas. Reabrir a sessão ao confirmar resposta distinguível. Vale para a bridge RTU compartilhada. Nenhuma mudança de escrita, backoff, cadastro ou firmware.
+- Regressão em `backend/tests/rtu_session.py` falhou antes e passou depois. Também passaram rtu_privileged_barrier, bridge_etimedout_keepalive, bridge_metrics_contract, bridge_stale_session_takeover e bridge_readonly_check. Reproduzir a partir de backend com `PYTHONPATH=. python tests/rtu_session.py`.
+- Após revisão, conferir o SHA vigente e o impacto do reinício da bridge compartilhada. Validar com o modem acessível. Comparar line115.log, logs da bridge na porta 15033 e avanço da data da telemetria por vários ciclos. Após a próxima falha natural, verificar retorno antecipado à FC03 e leituras novas na nova sessão. Conferir também um equipamento FC04. Não provocar queda em produção. Se houver regressão, reverter o commit da bridge e reimplantar a versão anterior pelo processo normal.
+
 ## DEIF AGC 150 GEN, produção documental somente leitura (14/12/2026, FAB-0139)
 
 - Pack em [controllers/production/deif/agc150-gen](../../controllers/production/deif/agc150-gen/MODEL_EVIDENCE.md): 15 registradores FC04 da planilha oficial DEIF 4189341212, coluna GEN. Nenhum comando.

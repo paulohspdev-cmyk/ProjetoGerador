@@ -197,6 +197,28 @@ async def a01_r4_old_exception_does_not_conclude_probe():
     print("A01 Q01 R4.2: exceção antiga 0x83 não conclui a sonda: OK")
 
 
+async def recovery_after_silent_alternate_function():
+    """G-043: a segunda sonda deve voltar à função da leitura sem aceitar A tardia."""
+    port, _, modem = make_port()
+    await expire(port, modem)
+    await expire(port, modem, tid=91)
+    modem.script = [answer_probe(prefix=A + OLD_EXC)]
+    assert await port.transact(92, 3, READ_2) == bridge.exception_pdu(3, 11)
+    assert [request_of(f) for f in modem.sent] == [(3, 3, 2), (3, 4, 1), (3, 3, 1)]
+    assert port.rtu_session_reopens == 1 and port.remote_writer is None
+    fresh = new_session(port)
+    fresh.script = [(0.05, B)]
+    assert await port.transact(93, 3, READ_2) == B[1:-2]
+    # Também para FC04 e leitura de um registro: não repetir classe expirada.
+    for fc in (3, 4):
+        other = 7 - fc
+        port._rtu_stale[3] = {(fc, 2), (other, 2)}
+        pdu = bytes([fc, 0, 7, 0, 1])
+        assert port._liveness_probe_class(3, pdu) == (fc, 2, False)
+        port._rtu_stale[3].add((fc, 4))
+        assert port._liveness_probe_class(3, pdu) == (other, 2, False)
+
+
 async def a01_ambiguous_class_fails_closed():
     """Ambas as FCs contaminadas: exceção da FC da sonda é ambígua e não conclui."""
     port, _reader, modem = make_port()
@@ -206,7 +228,7 @@ async def a01_ambiguous_class_fails_closed():
     modem.script = [answer_probe(exception=True)]
     response = await port.transact(9, 3, READ_2)
     assert response == bridge.exception_pdu(3, 11)
-    assert [request_of(f)[1:] for f in modem.sent] == [(4, 2)], modem.sent
+    assert [request_of(f)[1:] for f in modem.sent] == [(3, 1)], modem.sent
     assert port.rtu_session_reopens == 0 and port.remote_writer is modem
     # Sem classe distinguível: nada enviado, nada entregue.
     port._unit_backoff_until.pop(3, None)
@@ -353,6 +375,7 @@ async def main():
     await a01_r3_old_a_alone_in_window_not_delivered()
     await a01_r4_late_a_after_probe_never_delivered()
     await a01_r4_old_exception_does_not_conclude_probe()
+    await recovery_after_silent_alternate_function()
     await a01_ambiguous_class_fails_closed()
     await a01_mute_unit_no_reopen_then_single_reopen()
     await a01_session_change_during_probe_does_not_close_new_modem()
