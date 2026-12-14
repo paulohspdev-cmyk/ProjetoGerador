@@ -1,5 +1,10 @@
 # Estado oficial do projeto
 
+## DEIF AGC150GEN 1.35.0 em laboratório (14/12/2026)
+
+- Perfil de leitura em [controllers/lab/deif/agc150-gen](../../controllers/lab/deif/agc150-gen/README.md). Dez pontos FC04 documentados. Produção, telemetria homologada e comandos permanecem bloqueados para esse perfil.
+- Versão observada na VM 5ba8f370, base Git 7e8e0324. Divergência registrada, sem deploy. O driver abriu o XML em isolamento. Pendente comparar sinais em carga, testar falhas e validar o painel em bancada.
+
 ## Frontend: controles administrativos de geradores (13/11/2026; PR encadeado)
 
 - A caixa "Cadastro ativo" da tela Editar gerador agora é interativa apenas para administradores. O perfil "cadastro", que pode editar nome, unidade e dados cadastrais, vê o estado como leitura e não solicita reconfiguração industrial.
