@@ -52,7 +52,6 @@ async function createGenerator(
         transport: "reverse_tcp",
         listenPort: body.listenPort,
         modbusUnit: body.modbusUnit,
-        rapidDeviceNum: body.rapidDeviceNum,
       }),
     });
     // 409 = asset da tentativa anterior (retry do CI no mesmo banco): o teste reaproveita e
@@ -251,7 +250,6 @@ test("vertical sem rede remove a concessionária do fluxo em ComAp e DSE", async
           transport: "reverse_tcp",
           listenPort: body.listenPort,
           modbusUnit: body.modbusUnit,
-          rapidDeviceNum: body.rapidDeviceNum,
           powerTopology: "genset_only",
         }),
       });

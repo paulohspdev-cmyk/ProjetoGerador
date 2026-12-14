@@ -42,7 +42,6 @@ async function createGenerator(
           transport: "reverse_tcp",
           listenPort: body.port,
           modbusUnit: body.unit,
-          rapidDeviceNum: body.device,
         }),
       });
       return response.status;
