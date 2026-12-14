@@ -1689,10 +1689,10 @@ class HardenedRtuBridgePort(HardenedBridgePort):
             if function not in stale_functions:
                 # FC sem nada antigo: qualquer resposta dela (normal ou exceção) é nova.
                 return function, 1, True
-        quantity = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else 1
-        order = list(range(1, quantity + 1)) + list(range(quantity + 1, RTU_MAX_READ_REGISTERS + 1))
-        for function in (other, original):
-            for candidate in order:
+        # Após falha nas duas FCs, intercalar por tamanho. Assim um dispositivo
+        # que ignora a FC alternativa não espera 125 timeouts para repetir a sua.
+        for candidate in range(1, RTU_MAX_READ_REGISTERS + 1):
+            for function in (original, other):
                 if (function, candidate * 2) not in stale:
                     # Ambas as FCs contaminadas: só resposta NORMAL com tamanho livre conclui.
                     return function, candidate, False
