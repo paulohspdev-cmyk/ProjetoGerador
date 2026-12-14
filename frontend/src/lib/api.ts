@@ -9,6 +9,15 @@ const download = httpDownload;
 
 export type GeneratorTransport =
   "reverse_tcp" | "modbus_tcp_direct" | "rtu_over_tcp" | "modbus_rtu_serial";
+/**
+ * RCG-09 CR-02: o cadastro devolve a operação de provisão que o backend já enfileirou (quando
+ * o Controller Pack permite) ou o motivo de não provisionar. Backend antigo: campos ausentes.
+ */
+export type CreatedGenerator = Generator & {
+  provisionOperation?: { operationId: string; status: string } | null | undefined;
+  provisionRefusal?: string | undefined;
+};
+
 export type CreateGeneratorPayload = {
   tag: string;
   name?: string | undefined;
@@ -486,7 +495,10 @@ export const rcApi = {
     list: () => request<Generator[]>("/api/generators"),
     get: (id: string) => request<Generator>(`/api/generators/${encodeURIComponent(id)}`),
     create: (payload: CreateGeneratorPayload) =>
-      request<Generator>("/api/generators", { method: "POST", body: JSON.stringify(payload) }),
+      request<CreatedGenerator>("/api/generators", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
     update: (
       id: string,
       payload: Partial<CreateGeneratorPayload> & {

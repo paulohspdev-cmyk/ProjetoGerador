@@ -85,6 +85,8 @@ export type GeneratorLifecycle = {
   binding?: unknown;
   industrialStateConsistent?: boolean;
   canDeleteSafely: boolean;
+  /** RCG-09 CR-02: "" = o Controller Pack permite provisionar; texto = motivo da recusa. */
+  provisionRefusal?: string | undefined;
 };
 
 export type LifecycleTransport =
@@ -127,6 +129,19 @@ async function runLifecycle<T extends Record<string, unknown>>(
     operation = await start();
   }
 
+  return followOperation<T>(generatorId, operation);
+}
+
+/**
+ * RCG-09 CR-02: acompanha uma operação de ciclo de vida já enfileirada (pelo cadastro no
+ * backend ou por outro cliente) até concluir. Não cria operação nova: repetir a consulta é seguro.
+ */
+async function followOperation<T extends Record<string, unknown>>(
+  generatorId: string,
+  initial: LifecycleOperation<T>,
+): Promise<T> {
+  let operation = initial;
+  const operationId = initial.operationId;
   const deadline = Date.now() + 15 * 60_000;
   while (operation.status === "queued" || operation.status === "running") {
     if (Date.now() >= deadline) {
@@ -252,6 +267,15 @@ export const industrialApi = {
   lifecycle: {
     get: (id: string) =>
       request<GeneratorLifecycle>(`/api/generators/${encodeURIComponent(id)}/lifecycle`),
+    follow: async (id: string, operationId: string) =>
+      followOperation<Record<string, unknown>>(
+        id,
+        await request<LifecycleOperation<Record<string, unknown>>>(
+          `/api/generators/${encodeURIComponent(id)}/operations/${encodeURIComponent(operationId)}`,
+          {},
+          20_000,
+        ),
+      ),
     provision: (id: string) =>
       runLifecycle<Record<string, unknown>>(
         id,
