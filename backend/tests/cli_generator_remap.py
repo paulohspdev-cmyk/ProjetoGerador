@@ -284,6 +284,17 @@ for forbidden in ("import bridge", "from .bridge", "from . import bridge", "cont
 print("Não root: 77; env lido sem shell; módulo sem bridge/control (nenhum comando a gerador): OK")
 print("RC Geradores CLI generator remap (FAB-0110): OK")
 
+# FAB-0133: "generator rename-tag" e a rota da API (processo separado).
+import subprocess as _fab0133_subprocess  # noqa: E402
+
+_fab0133 = _fab0133_subprocess.run(
+    [sys.executable, str(Path(__file__).resolve().parent / "fab0133_api_rename_tag.py")],
+    cwd=Path(__file__).resolve().parents[1], stdout=_fab0133_subprocess.PIPE,
+    stderr=_fab0133_subprocess.STDOUT, text=True, timeout=300, check=False,
+)
+assert _fab0133.returncode == 0, _fab0133.stdout
+print("Renomear tag API e CLI (FAB-0133): OK")
+
 # FAB-0115 (4): "generator provision" pela mesma fila do worker (processo separado).
 import subprocess as _fab0115_subprocess  # noqa: E402
 

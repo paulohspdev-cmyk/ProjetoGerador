@@ -4,6 +4,8 @@
                                       [--dry-run (padrão) | --confirm] [--timeout 300]
     python -m app.cli generator remap --revert <id_da_auditoria> --reason <texto> [--confirm]
     python -m app.cli generator provision --id <gerador|tag> --reason <texto> [--dry-run | --confirm]
+    python -m app.cli generator rename-tag --id <id do gerador> --from <tag atual> --to <tag nova>
+                                          --reason <texto> [--dry-run (padrão) | --confirm]
     python -m app.cli operation show <operationId>
 
 O remapeamento NÃO tem caminho próprio: com ``--confirm`` ele enfileira a MESMA operação
@@ -17,6 +19,10 @@ e habilitação ficam como estão; só porta TCP reversa e Unit mudam.
 auditoria e provisionamento incremental do Rapid pelo serviço privilegiado (que restaura o
 backup em falha). Caso: G-113 com cadastro 15031/Unit 12, rapid_device_num NULL e sem
 Line/Device no Rapid depois do remap 1765.
+
+``generator rename-tag`` (FAB-0133) troca só a tag do gerador e do asset, na mesma transação da API
+(POST /api/generators/{id}/rename-tag). Não usa a fila nem o worker e não toca no Rapid: nada
+reinicia. O ``--dry-run`` executa a transação e a desfaz. Desfazer é trocar ``--from`` e ``--to``.
 
 Nenhum comando é enviado a geradores: este módulo não importa bridge nem control.
 
@@ -396,6 +402,30 @@ def provision(args, requester: str, out) -> int:
     return EXIT_PENDING
 
 
+def rename_tag(args, requester: str, out) -> int:
+    from . import tag_rename
+
+    reason = str(args.reason or "").strip()
+    if args.confirm and len(reason) < 5:
+        raise CliError(EXIT_USAGE, "--confirm exige --reason com ao menos 5 caracteres")
+    try:
+        renamed = tag_rename.rename(
+            args.id, args.current_tag, args.new_tag, actor=f"cli:{requester}",
+            reason=reason or "dry-run", dry_run=not args.confirm,
+        )
+    except (LookupError, ValueError) as exc:
+        raise CliError(EXIT_INVALID, f"{exc}; nada gravado") from exc
+    _print(out, {
+        "generator": renamed["id"], "from": args.current_tag.strip().upper(), "to": renamed["tag"],
+        "identity": _fmt(_identity(renamed)), "rapidDevice": renamed.get("rapid_device_num"),
+        "rapid": "não tocado; nenhum serviço reinicia",
+        "mode": "confirm" if args.confirm else "dry-run",
+        "result": "tag trocada no gerador e no asset" if args.confirm
+                  else "validações OK; nada gravado (use --confirm --reason ...)",
+    })
+    return 0
+
+
 def show_operation(args, out) -> int:
     from . import platform_store
 
@@ -430,6 +460,14 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--reason", default="")
     pv.add_argument("--timeout", type=float, default=600.0, help="espera pela operação (s)")
     pv.add_argument("--poll", type=float, default=1.0, help=argparse.SUPPRESS)
+    rt = gen.add_parser("rename-tag", help="troca a tag no cadastro, sem tocar no Rapid (dry-run por padrão)")
+    rt.add_argument("--id", required=True, help="id do gerador (gen-...), nunca a tag")
+    rt.add_argument("--from", dest="current_tag", required=True, help="tag atual")
+    rt.add_argument("--to", dest="new_tag", required=True, help="tag nova")
+    rt_mode = rt.add_mutually_exclusive_group()
+    rt_mode.add_argument("--dry-run", action="store_true", default=True, help="padrão: só valida e mostra")
+    rt_mode.add_argument("--confirm", action="store_true", help="grava a troca")
+    rt.add_argument("--reason", default="")
     op = sub.add_parser("operation").add_subparsers(dest="command", required=True)
     show = op.add_parser("show")
     show.add_argument("operation_id")
@@ -448,6 +486,8 @@ def run(argv: list[str] | None = None, *, requester: str = "root", out=None) -> 
             return remap(args, requester, out)
         if args.group == "generator" and args.command == "provision":
             return provision(args, requester, out)
+        if args.group == "generator" and args.command == "rename-tag":
+            return rename_tag(args, requester, out)
         return show_operation(args, out)
     except CliError as exc:
         print(f"ERRO: {exc}", file=sys.stderr)
