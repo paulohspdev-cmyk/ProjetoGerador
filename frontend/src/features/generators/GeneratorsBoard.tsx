@@ -22,7 +22,13 @@ import {
   DropdownMenuTrigger,
 } from "@/design-system/ui/dropdown-menu";
 import { useLayout } from "@/layout/LayoutContext";
-import { generatorDisplayStatus, statusLabel, type GenStatus } from "@/data/generators";
+import {
+  generatorDisplayStatus,
+  isGeneratorConnected,
+  statusLabel,
+  type Generator,
+  type GenStatus,
+} from "@/data/generators";
 import { cn } from "@/lib/utils";
 import { CompactCard } from "./CompactCard";
 import { GeneratorTable } from "./GeneratorTable";
@@ -59,6 +65,15 @@ const filters: Array<{ id: GenStatus | "todos"; label: string }> = [
   { id: "offline", label: statusLabel.offline },
   { id: "nao_configurado", label: statusLabel.nao_configurado },
 ];
+
+// FAB-0145: "Online" = comunicando, com ou sem alarme. Quem está em alarme aparece também em "Alerta".
+function matchesStatusFilter(generator: Generator, status: GenStatus | "todos") {
+  if (status === "todos") return true;
+  if (status === "online") return isGeneratorConnected(generator);
+  const display = generatorDisplayStatus(generator);
+  if (status === "offline") return display === "offline" || display === "stale";
+  return display === status;
+}
 
 export function GeneratorsBoard({ showKpis = true }: { showKpis?: boolean }) {
   const { generators, ready, error, refresh } = useGenerators();
@@ -124,10 +139,7 @@ export function GeneratorsBoard({ showKpis = true }: { showKpis?: boolean }) {
     () =>
       generators.filter(
         (generator) =>
-          (status === "todos" ||
-            (status === "offline"
-              ? ["offline", "stale"].includes(generatorDisplayStatus(generator))
-              : generatorDisplayStatus(generator) === status)) &&
+          matchesStatusFilter(generator, status) &&
           (generator.tag.toLowerCase().includes(query.toLowerCase()) ||
             (generator.name ?? "").toLowerCase().includes(query.toLowerCase()) ||
             (generator.customer ?? "").toLowerCase().includes(query.toLowerCase()) ||
