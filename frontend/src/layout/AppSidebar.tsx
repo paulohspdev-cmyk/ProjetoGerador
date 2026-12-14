@@ -88,21 +88,23 @@ function SidebarNav({ collapsed, onNavigate, onToggle, onClose, touchFriendly }:
       <div
         className={cn(
           "rc-sidebar-brand flex h-[72px] shrink-0 items-center border-b border-white/5 pt-[env(safe-area-inset-top)]",
-          collapsed ? "justify-center px-1" : "gap-3 px-4",
+          collapsed ? "justify-center px-1" : "gap-2 px-3",
         )}
       >
         <span
           className={cn(
             "rc-sidebar-logo-mark grid shrink-0 place-items-center rounded-md border font-black tracking-[-0.04em]",
-            collapsed ? "size-9 text-[11px]" : "size-10 text-[12px]",
+            collapsed ? "size-9 text-[11px]" : "size-9 text-[12px]",
           )}
           aria-hidden
         >
           RC
         </span>
+        {/* RCG-08 F08-03: a marca cabe também com as fontes de reserva do Linux (Liberation
+            Sans/DejaVu), não só com Segoe UI; teste layout-brand-font-fallback. */}
         {!collapsed && (
           <div className="min-w-0 flex-1">
-            <p className="rc-sidebar-brand-title truncate text-[15px] font-black tracking-normal text-white">
+            <p className="rc-sidebar-brand-title truncate text-[14px] font-black tracking-normal text-white">
               RC GERADORES
             </p>
             <p className="rc-sidebar-brand-sub mt-0.5 truncate text-[10px] font-bold uppercase tracking-[0.02em] text-slate-500">
