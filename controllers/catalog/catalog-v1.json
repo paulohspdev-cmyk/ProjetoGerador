@@ -2606,9 +2606,10 @@
       "category": "single_genset",
       "status": "inventory_only",
       "provisionable": false,
-      "notes": "Controladora AGC 150 reconhecida para cadastro. A variante exata (Generator/Stand-alone/PMS lite), firmware e mapa Modbus do equipamento precisam ser confirmados antes de telemetria em produção.",
-      "supportState": "registration_only",
-      "supportNotes": "Cadastro permitido; sem Controller Pack DEIF homologado, sem provisionamento Rapid e sem comandos industriais. Homologar comunicação Modbus TCP/FC04 e leituras reais antes de promoção."
+      "notes": "Leitura documentada somente para o controlador GEN (grupo gerador). Confirmar no visor que não é MAINS, BTB ou ATS antes de provisionar.",
+      "supportPack": "agc150-gen",
+      "supportState": "production_read_only",
+      "supportNotes": "Telemetria somente leitura pela planilha oficial DEIF 4189341212. Comparação com o visor pendente; nenhum comando disponível."
     }
   ]
 }
