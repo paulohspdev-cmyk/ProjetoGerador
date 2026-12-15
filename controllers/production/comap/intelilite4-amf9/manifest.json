@@ -1,0 +1,708 @@
+{
+  "schema": 4,
+  "manufacturer": "ComAp",
+  "family": "InteliLite 4",
+  "model": "InteliLite 4 AMF 9 (G-246)",
+  "aliases": [],
+  "status": "production",
+  "application": "genset",
+  "category": "single_genset",
+  "firmware": {
+    "tested": [
+      "1.8.0.34"
+    ]
+  },
+  "protocols": [
+    "modbus",
+    "modbus_tcp"
+  ],
+  "transports": [
+    "modbus_tcp_direct"
+  ],
+  "capabilities": {
+    "telemetry": true,
+    "start": false,
+    "stop": false,
+    "auto": false,
+    "manual": false,
+    "test": false,
+    "mcb_open": false,
+    "mcb_close": false,
+    "gcb_open": false,
+    "gcb_close": false,
+    "paralleling": false
+  },
+  "commands": {},
+  "validatedTelemetry": [
+    "battery_voltage",
+    "run_hours",
+    "number_starts",
+    "controller_mode_raw",
+    "engine_state_raw",
+    "breaker_state_raw"
+  ],
+  "documentedTelemetry": [
+    "gcb_closed",
+    "alarm_output",
+    "alarm_level1_active",
+    "alarm_level2_active",
+    "mains_failure",
+    "mains_frequency_alarm",
+    "mains_voltage_alarm",
+    "common_warning",
+    "default_password_warning",
+    "rpm",
+    "power_kw",
+    "frequency",
+    "voltage_l1",
+    "voltage_l2",
+    "voltage_l3",
+    "voltage_l1_l2",
+    "voltage_l2_l3",
+    "voltage_l3_l1",
+    "current_l1",
+    "current_l2",
+    "current_l3",
+    "battery_voltage",
+    "dplus_voltage",
+    "oil_pressure",
+    "coolant_temperature",
+    "fuel_level",
+    "run_hours",
+    "number_starts",
+    "controller_mode_raw",
+    "load_shedding_raw",
+    "engine_state_raw",
+    "breaker_state_raw"
+  ],
+  "metricUnits": {
+    "rpm": "rpm",
+    "power_kw": "kW",
+    "frequency": "Hz",
+    "voltage_l1": "V",
+    "voltage_l2": "V",
+    "voltage_l3": "V",
+    "voltage_l1_l2": "V",
+    "voltage_l2_l3": "V",
+    "voltage_l3_l1": "V",
+    "current_l1": "A",
+    "current_l2": "A",
+    "current_l3": "A",
+    "battery_voltage": "V",
+    "dplus_voltage": "V",
+    "oil_pressure": "KGF",
+    "coolant_temperature": "°C",
+    "fuel_level": "L",
+    "run_hours": "h"
+  },
+  "mapping": {
+    "kind": "modbus_register_export",
+    "readOnly": true,
+    "sourceFile": "mapa.txt",
+    "sourceSha256": "5c16d1b508ff4e4dd962e60ff3e568f54213d2f75784bdf06e2e875a2088abd5",
+    "readFunctions": [
+      2,
+      3
+    ],
+    "registers": {
+      "gcb_closed": {
+        "address": 0,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "alarm_output": {
+        "address": 26,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "alarm_level1_active": {
+        "address": 62,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "alarm_level2_active": {
+        "address": 63,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "mains_failure": {
+        "address": 66,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "mains_frequency_alarm": {
+        "address": 67,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "mains_voltage_alarm": {
+        "address": 68,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "common_warning": {
+        "address": 69,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "default_password_warning": {
+        "address": 281,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "rpm": {
+        "address": 1000,
+        "count": 1,
+        "type": "int16",
+        "scale": 1,
+        "unit": "rpm",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 3000
+      },
+      "power_kw": {
+        "address": 1001,
+        "count": 1,
+        "type": "int16",
+        "scale": 1,
+        "unit": "kW",
+        "readFunctions": [
+          3
+        ],
+        "validMin": -32767,
+        "validMax": 32767
+      },
+      "frequency": {
+        "address": 1017,
+        "count": 1,
+        "type": "uint16",
+        "scale": 0.1,
+        "unit": "Hz",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0.0,
+        "validMax": 400.0
+      },
+      "voltage_l1": {
+        "address": 1018,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "voltage_l2": {
+        "address": 1019,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "voltage_l3": {
+        "address": 1020,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "voltage_l1_l2": {
+        "address": 1021,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "voltage_l2_l3": {
+        "address": 1022,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "voltage_l3_l1": {
+        "address": 1023,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "current_l1": {
+        "address": 1024,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "A",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 32767
+      },
+      "current_l2": {
+        "address": 1025,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "A",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 32767
+      },
+      "current_l3": {
+        "address": 1026,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "A",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 32767
+      },
+      "battery_voltage": {
+        "address": 1036,
+        "count": 1,
+        "type": "int16",
+        "scale": 0.1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0.0,
+        "validMax": 36.0
+      },
+      "dplus_voltage": {
+        "address": 1037,
+        "count": 1,
+        "type": "int16",
+        "scale": 0.1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0.0,
+        "validMax": 36.0
+      },
+      "oil_pressure": {
+        "address": 1038,
+        "count": 1,
+        "type": "int16",
+        "scale": 0.1,
+        "unit": "KGF",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0.0,
+        "validMax": 10.0
+      },
+      "coolant_temperature": {
+        "address": 1039,
+        "count": 1,
+        "type": "int16",
+        "scale": 0.1,
+        "unit": "°C",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 15.0,
+        "validMax": 120.0
+      },
+      "fuel_level": {
+        "address": 1040,
+        "count": 1,
+        "type": "int16",
+        "scale": 1,
+        "unit": "L",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 280
+      },
+      "run_hours": {
+        "address": 1265,
+        "count": 2,
+        "type": "int32",
+        "scale": 0.1,
+        "unit": "h",
+        "readFunctions": [
+          3
+        ],
+        "validMin": -3276800.0,
+        "validMax": 3276700.0
+      },
+      "number_starts": {
+        "address": 1267,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "controller_mode_raw": {
+        "address": 1284,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 3
+      },
+      "load_shedding_raw": {
+        "address": 1285,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 5
+      },
+      "engine_state_raw": {
+        "address": 1286,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 20
+      },
+      "breaker_state_raw": {
+        "address": 1287,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 12
+      }
+    }
+  },
+  "rapid": {
+    "template": "controllers/production/comap/intelilite4-amf9/DrvModbus_RC_IL4_AMF9.xml",
+    "driver": "DrvModbus",
+    "channels": [
+      {
+        "key": "gcb_closed",
+        "tagCode": "gcb_closed",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "alarm_output",
+        "tagCode": "alarm_output",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "alarm_level1_active",
+        "tagCode": "alarm_level1_active",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "alarm_level2_active",
+        "tagCode": "alarm_level2_active",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "mains_failure",
+        "tagCode": "mains_failure",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "mains_frequency_alarm",
+        "tagCode": "mains_frequency_alarm",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "mains_voltage_alarm",
+        "tagCode": "mains_voltage_alarm",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "common_warning",
+        "tagCode": "common_warning",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "default_password_warning",
+        "tagCode": "default_password_warning",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "rpm",
+        "tagCode": "rpm",
+        "scale": 1,
+        "unit": "rpm"
+      },
+      {
+        "key": "power_kw",
+        "tagCode": "power_kw",
+        "scale": 1,
+        "unit": "kW"
+      },
+      {
+        "key": "frequency",
+        "tagCode": "frequency_raw",
+        "scale": 0.1,
+        "unit": "Hz"
+      },
+      {
+        "key": "voltage_l1",
+        "tagCode": "voltage_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l2",
+        "tagCode": "voltage_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l3",
+        "tagCode": "voltage_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l1_l2",
+        "tagCode": "voltage_l1_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l2_l3",
+        "tagCode": "voltage_l2_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "voltage_l3_l1",
+        "tagCode": "voltage_l3_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "current_l1",
+        "tagCode": "current_l1",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "current_l2",
+        "tagCode": "current_l2",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "current_l3",
+        "tagCode": "current_l3",
+        "scale": 1,
+        "unit": "A"
+      },
+      {
+        "key": "battery_voltage",
+        "tagCode": "battery_voltage_raw",
+        "scale": 0.1,
+        "unit": "V"
+      },
+      {
+        "key": "dplus_voltage",
+        "tagCode": "dplus_voltage_raw",
+        "scale": 0.1,
+        "unit": "V"
+      },
+      {
+        "key": "oil_pressure",
+        "tagCode": "oil_pressure_raw",
+        "scale": 0.1,
+        "unit": "KGF"
+      },
+      {
+        "key": "coolant_temperature",
+        "tagCode": "coolant_temperature_raw",
+        "scale": 0.1,
+        "unit": "°C"
+      },
+      {
+        "key": "fuel_level",
+        "tagCode": "fuel_level",
+        "scale": 1,
+        "unit": "L"
+      },
+      {
+        "key": "run_hours",
+        "tagCode": "run_hours_raw",
+        "scale": 0.1,
+        "unit": "h"
+      },
+      {
+        "key": "number_starts",
+        "tagCode": "number_starts",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "controller_mode_raw",
+        "tagCode": "controller_mode_raw",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "load_shedding_raw",
+        "tagCode": "load_shedding_raw",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "engine_state_raw",
+        "tagCode": "engine_state_raw",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "breaker_state_raw",
+        "tagCode": "breaker_state_raw",
+        "scale": 1,
+        "unit": ""
+      }
+    ],
+    "lineOptions": {
+      "CycleDelay": "3000",
+      "ReqRetries": "1"
+    }
+  },
+  "validation": {
+    "documentation": [
+      "mapa.txt"
+    ],
+    "exportSha256": "0171599e40579bea23606898c93c5d185519a15539cbb8e9ebd5ef881439b595",
+    "cfgSha256": "c1d8164ebb04a4446e08c1da837cf048e22df6d0a26d869cee12bb6b274815ea",
+    "field": false,
+    "lab": false,
+    "fieldReference": "G-246, 15/12/2026, motor parado. Leitura direta FC02 e FC03. Medições com carga pendentes.",
+    "commandSafety": "Apenas leitura. Nenhum comando."
+  },
+  "notes": "Mapa específico da configuração G-246, sem concessionária. Diesel em litros. Alarmes individuais, sem contagem inferida."
+}

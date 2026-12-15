@@ -1,0 +1,65 @@
+<?xml version='1.0' encoding='utf-8'?>
+<DeviceTemplate>
+  <Options>
+    <ZeroAddr>true</ZeroAddr>
+    <DecAddr>true</DecAddr>
+    <DefByteOrder2 />
+    <DefByteOrder4 />
+    <DefByteOrder8 />
+  </Options>
+  <ElemGroups>
+    <ElemGroup active="true" dataBlock="DiscreteInputs" address="0" name="gcb_closed">
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="gcb_closed" name="gcb_closed" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="DiscreteInputs" address="26" name="alarm_output">
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="alarm_output" name="alarm_output" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="DiscreteInputs" address="62" name="alarm_level1_active">
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="alarm_level1_active" name="alarm_level1_active" />
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="alarm_level2_active" name="alarm_level2_active" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="DiscreteInputs" address="66" name="mains_failure">
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="mains_failure" name="mains_failure" />
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="mains_frequency_alarm" name="mains_frequency_alarm" />
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="mains_voltage_alarm" name="mains_voltage_alarm" />
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="common_warning" name="common_warning" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="DiscreteInputs" address="281" name="default_password_warning">
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="default_password_warning" name="default_password_warning" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="HoldingRegisters" address="1000" name="rpm">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="rpm" name="rpm" />
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="power_kw" name="power_kw" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="HoldingRegisters" address="1017" name="frequency">
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="frequency_raw" name="frequency" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="voltage_l1" name="voltage_l1" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="voltage_l2" name="voltage_l2" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="voltage_l3" name="voltage_l3" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="voltage_l1_l2" name="voltage_l1_l2" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="voltage_l2_l3" name="voltage_l2_l3" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="voltage_l3_l1" name="voltage_l3_l1" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="current_l1" name="current_l1" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="current_l2" name="current_l2" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="current_l3" name="current_l3" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="HoldingRegisters" address="1036" name="battery_voltage">
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="battery_voltage_raw" name="battery_voltage" />
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="dplus_voltage_raw" name="dplus_voltage" />
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="oil_pressure_raw" name="oil_pressure" />
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="coolant_temperature_raw" name="coolant_temperature" />
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="fuel_level" name="fuel_level" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="HoldingRegisters" address="1265" name="run_hours">
+      <Elem type="int" readOnly="true" isBitMask="false" tagCode="run_hours_raw" name="run_hours" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="number_starts" name="number_starts" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="HoldingRegisters" address="1284" name="controller_mode_raw">
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="controller_mode_raw" name="controller_mode_raw" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="load_shedding_raw" name="load_shedding_raw" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="engine_state_raw" name="engine_state_raw" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="breaker_state_raw" name="breaker_state_raw" />
+    </ElemGroup>
+  </ElemGroups>
+  <Cmds />
+</DeviceTemplate>
