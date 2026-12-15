@@ -112,8 +112,8 @@
   "mapping": {
     "kind": "modbus_register_export",
     "readOnly": true,
-    "sourceFile": "mapa.txt",
-    "sourceSha256": "5c16d1b508ff4e4dd962e60ff3e568f54213d2f75784bdf06e2e875a2088abd5",
+    "sourceFile": "mapa-com-rede.txt",
+    "sourceSha256": "fe09eeb6981e4729032e1c6635d8b3da4d2db80764b41ae393db2b2d6a5d6ea7",
     "readFunctions": [
       2,
       3

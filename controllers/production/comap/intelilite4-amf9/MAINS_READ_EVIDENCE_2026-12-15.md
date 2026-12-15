@@ -2,7 +2,7 @@
 
 O proprietário confirmou que esta unidade possui rede da rua. Cadastro `power_topology` corrigido somente para G-246 (`mains_genset`), com auditoria e quick_check ok; outros 22 equipamentos continuam `genset_only`.
 
-Fonte suplementar: `controllers/lab/comap/amf-09/modbus/source-export.txt`, formato 2.3, SHA-256 `07bb56594676bc41c072a62f7b453d99a244a82c6a39dfeadfdc72d5a39be4e8`. O arquivo original `mapa.txt` deste pack permanece intacto.
+Fonte suplementar: `controllers/lab/comap/amf-09/modbus/source-export.txt`, formato 2.3, SHA-256 `07bb56594676bc41c072a62f7b453d99a244a82c6a39dfeadfdc72d5a39be4e8`. O arquivo original `mapa.txt` deste pack permanece intacto. Para a checagem documental do pack, `mapa-com-rede.txt` consolida o mapa original e as sete linhas copiadas literalmente do export suplementar, sem mudar os endereços.
 
 Uma única leitura direta FC03 (Unit 1, 1029–1036) no próprio G-246, 17h43 de Brasília, com VM em e9f23559: retorno normal de 8 palavras. Sem escrita industrial, sem mudança de firmware ou comando. O endereço 1036, bateria, já faz parte do pack e serve como checagem adjacente.
 
