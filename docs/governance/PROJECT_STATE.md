@@ -1,5 +1,25 @@
 # Estado oficial do projeto
 
+## Acesso de clientes por locação (15/12/2026, em desenvolvimento)
+
+Base main 3b6b7ba. Sem implantação ou validação direta do SHA da VM.
+Mudanças separadas em commits de banco (db e migrations, schema 7), API
+(auth, schemas e main) e painel (cadastro de usuários, autenticação e Meus geradores).
+O gestor seleciona Cliente em Usuários e informa o último dia de cada gerador.
+O acesso começa ao salvar e termina após o dia informado no fuso da operação.
+Em devolução antecipada, desmarcar e salvar antes de realocar. Sem vínculo vigente,
+a consulta retorna lista vazia. O perfil Visualização continua com acesso à frota.
+
+Provas locais com dados isolados em backend/tests/customer_access.py e
+telemetry_snapshot_metric_at.py, smoke e production_hardening. Navegador com API
+simulada validou o envio do cadastro e a tela móvel. A suíte audit_regressions
+parou por bloqueio de socket Unix datagrama em bridge_sd_notify.py.
+Antes de publicar, repetir em ambiente compatível, conferir o SHA da VM, salvar
+backup consistente e aplicar ops/migrate_db.py antes da API e do painel.
+Validar com duas contas de teste. Para desfazer a migração, interromper escritas
+e restaurar juntos a versão anterior e o backup compatível, preservando antes
+os dados posteriores ao backup para reconciliação.
+
 ## Navegação do repositório (15/12/2026)
 
 O [índice](../README.md) reúne os guias de sistema, operação e desenvolvimento extraídos da página inicial. Conferir links e integridade dos três guias ao revisar o PR. Para voltar ao formato anterior, reverta o commit de documentação. Os caminhos de execução e a VM permanecem intactos.
