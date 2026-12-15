@@ -45,7 +45,8 @@ export function FuelScreen() {
     telemetry: readGeneratorTelemetry(generator),
   }));
   const measured = fuelRows.filter(
-    ({ telemetry }) => telemetry.fuel != null && Boolean(telemetry.fuelUnit),
+    ({ telemetry }) =>
+      telemetry.fuel != null && Boolean(telemetry.fuelUnit) && !telemetry.lastKnown.fuel,
   );
   const units = [...new Set(measured.map(({ telemetry }) => telemetry.fuelUnit).filter(Boolean))];
   const commonUnit = units.length === 1 ? (units[0] ?? "") : "";
@@ -97,6 +98,7 @@ export function FuelScreen() {
               label: "Estado",
               render: (r) => {
                 const telemetry = r.telemetry;
+                if (telemetry.lastKnown.fuel) return <Tone tone="muted">Última leitura</Tone>;
                 return hasMetric(r.generator, "fuel_level") ? (
                   telemetry.fuelOutOfRange ? (
                     <Tone tone="warn">Fora de escala · acima da capacidade</Tone>
