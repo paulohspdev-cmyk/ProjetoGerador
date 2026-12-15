@@ -1,5 +1,40 @@
 # Estado oficial do projeto
 
+## Portal /cliente (15/12/2026, branch feat/cliente-gerador)
+
+Sobre a revisão 64c427f, o gestor cria uma conta específica em Usuários → Cliente,
+informa nome, senha e geradores com vencimento e copia o endereço comum /cliente.
+O usuário digita a identificação completa de qualquer gerador vigente e a senha.
+A conta enxerga todas as suas locações vigentes. Apenas um cliente ativo por gerador.
+Na troca de locatário, desativar o anterior e criar uma conta nova com outra senha.
+O login interno permanece em /login. Não houve nova versão de schema após v7.
+
+Provas locais em banco temporário com backend/tests/customer_access.py, smoke,
+production_hardening e npm run check. Chromium móvel com API local e telemetria simulada
+validou cadastro sem e-mail, senha incorreta, entrada, leitura e saída. Base conferida na VM antes da implantação em 39e577d. O portal usa a unidade de combustível da controladora, inclusive litros no G-246. Conferir acesso direto a /cliente pelo proxy em homologação antes da publicação.
+Para desfazer só o portal, reverter em conjunto os commits de interface, API e banco
+desta etapa. Para desfazer o schema 7, seguir o procedimento abaixo.
+
+## Acesso de clientes por locação (15/12/2026, em desenvolvimento)
+
+Base main 3b6b7ba. Sem implantação ou validação direta do SHA da VM.
+Mudanças separadas em commits de banco (db e migrations, schema 7), API
+(auth, schemas e main) e painel (cadastro de usuários, autenticação e Meus geradores).
+O gestor seleciona Cliente em Usuários e informa o último dia de cada gerador.
+O acesso começa ao salvar e termina após o dia informado no fuso da operação.
+Em devolução antecipada, desmarcar e salvar antes de realocar. Sem vínculo vigente,
+a consulta retorna lista vazia. O perfil Visualização continua com acesso à frota.
+
+Provas locais com dados isolados em backend/tests/customer_access.py e
+telemetry_snapshot_metric_at.py, smoke e production_hardening. Navegador com API
+simulada validou o envio do cadastro e a tela móvel. A suíte audit_regressions
+parou por bloqueio de socket Unix datagrama em bridge_sd_notify.py.
+Antes de publicar, repetir em ambiente compatível, conferir o SHA da VM, salvar
+backup consistente e aplicar ops/migrate_db.py antes da API e do painel.
+Validar com duas contas de teste. Para desfazer a migração, interromper escritas
+e restaurar juntos a versão anterior e o backup compatível, preservando antes
+os dados posteriores ao backup para reconciliação.
+
 ## G-246 · InteliLite 4 AMF 9 (15/12/2026)
 
 Perfil de telemetria somente leitura em `controllers/production/comap/intelilite4-amf9`. G-246 usa Modbus TCP direto, unidade 1, firmware 1.8.0.34 e topologia genset_only. O modelo operacional é `InteliLite 4 AMF 9 (G-246)`. A referência genérica de laboratório permanece intacta. Conferir o mapa antes de reutilizar em outra instalação.
