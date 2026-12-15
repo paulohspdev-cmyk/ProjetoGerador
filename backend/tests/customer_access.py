@@ -53,6 +53,8 @@ for i in (1, 2):
 url = "/api/customer/generators"
 with patch.object(main, "live_generators", return_value=items):
     for i, (uid, client) in enumerate(clients, 1):
+        assert "rentals" not in client.get("/api/auth/me").json()
+        assert any(u.get("rentals") == {f"g{i}": today} for u in manager.get("/api/users").json())
         data = client.get(url).json()
         assert [x["tag"] for x in data] == [f"TEST{i}"]
         assert data[0]["metrics"]["rpm"] == 1200 and data[0]["metrics"]["power_kw"] is None

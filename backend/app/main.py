@@ -395,7 +395,7 @@ def auth_me(user: dict = Depends(current_user)):
 # ---------------------------------------------------------------------------
 @app.get("/api/users")
 def users_list(user: dict = Depends(require_manage_users)):
-    return [public_user(item) for item in db.list_users()]
+    return [public_user(item, include_rentals=True) for item in db.list_users()]
 
 
 @app.post("/api/users", status_code=status.HTTP_201_CREATED)
@@ -408,7 +408,7 @@ def users_create(payload: UserCreate, user: dict = Depends(require_manage_users)
         raise HTTPException(status_code=409, detail="Já existe um usuário com este e-mail") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return public_user(created)
+    return public_user(created, include_rentals=True)
 
 
 @app.patch("/api/users/{user_id}")
@@ -432,7 +432,7 @@ def users_update(user_id: str, payload: UserUpdate, user: dict = Depends(require
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return public_user(updated)
+    return public_user(updated, include_rentals=True)
 
 
 @app.delete("/api/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
