@@ -8,6 +8,7 @@ import uuid
 from contextlib import contextmanager
 
 from .config import DATA_DIR, DB_FILE
+from .local_time import format_local
 
 
 class LastAdminError(ValueError):
@@ -233,6 +234,29 @@ def rentals_for(user_id):
         ).fetchall())
 
 
+def customer_login_email(tag):
+    with connect() as conn:
+        rows = conn.execute("""
+            SELECT u.email FROM customer_rentals r
+            JOIN users u ON u.id=r.user_id JOIN generators g ON g.id=r.generator_id
+            WHERE u.active=1 AND u.role='cliente' AND g.tag=? COLLATE NOCASE
+              AND r.end_date>=?
+        """, (tag.strip(), format_local(time.time(), "%Y-%m-%d"))).fetchall()
+    return rows[0][0] if len(rows) == 1 else None
+
+
+def _check_rentals(conn, user_id):
+    conflict = conn.execute("""
+        SELECT g.tag FROM customer_rentals a
+        JOIN customer_rentals b ON a.generator_id=b.generator_id AND a.user_id<>b.user_id
+        JOIN generators g ON g.id=a.generator_id JOIN users u ON u.id=b.user_id
+        WHERE a.user_id=? AND u.active=1 AND u.role='cliente'
+          AND min(a.end_date,b.end_date)>=? LIMIT 1
+    """, (user_id, format_local(time.time(), "%Y-%m-%d"))).fetchone()
+    if conflict:
+        raise ValueError(f"{conflict[0]} já tem um cliente ativo. Encerre a locação anterior.")
+
+
 def _replace_rentals(conn, user_id, rentals):
     from datetime import date
 
@@ -272,6 +296,8 @@ def create_user(data, actor="system"):
         )
         if role == "cliente":
             _replace_rentals(conn, user_id, data.get("rentals") or {})
+            if record["active"]:
+                _check_rentals(conn, user_id)
         conn.execute(
             "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
             (now, actor, "create", "user", user_id, f"{record['email']} role={role}"),
@@ -334,6 +360,8 @@ def update_user(user_id, patch, actor="system"):
             detail.append(f"locações={patch['rentals']}")
         elif current["role"] == "cliente" and prospective_role != "cliente":
             _replace_rentals(conn, user_id, {})
+        if prospective_role == "cliente" and prospective_active:
+            _check_rentals(conn, user_id)
         if not fields and not detail:
             return _user_public(row)
 
