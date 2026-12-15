@@ -20,6 +20,7 @@ from .auth import (
     hash_password,
     public_user,
     VALID_ROLES,
+    require,
     require_admin,
     require_audit,
     require_create,
@@ -74,7 +75,7 @@ from .rapid import (
 )
 from .production_guard import validate_production_runtime
 from .reporting import generate_report, safe_report_artifact_path
-from .schemas import CommandRequest, GeneratorCreate, GeneratorUpdate, LoginRequest, UserCreate, UserUpdate
+from .schemas import CustomerLogin, CommandRequest, GeneratorCreate, GeneratorUpdate, LoginRequest, UserCreate, UserUpdate
 from .security_service import begin_login, finish_login, totp_required, verify_user_totp
 
 
@@ -350,15 +351,24 @@ def system_health(user: dict = Depends(require_view)):
 
 @app.post("/api/auth/login")
 def auth_login(payload: LoginRequest, request: Request, response: Response):
-    login, allowed, retry = begin_login(payload.email, request, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
+    return _login(payload, request, response, payload.email, False)
+
+
+@app.post("/api/auth/login/customer")
+def customer_login(payload: CustomerLogin, request: Request, response: Response):
+    return _login(payload, request, response, db.customer_login_email(payload.tag), True)
+
+
+def _login(payload, request, response, identifier, customer):
+    login, allowed, retry = begin_login(identifier or "cliente:" + payload.tag.strip().lower(), request, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
     if not allowed:
         raise HTTPException(status_code=429, detail="Muitas tentativas. Tente novamente mais tarde.", headers={"Retry-After": str(retry)})
 
-    user = authenticate(payload.email, payload.password)
-    if not user:
+    user = authenticate(identifier, payload.password) if identifier else None
+    if not user or (user["role"] == "cliente") != customer:
         finish_login(login, ok=False)
-        db.add_audit(payload.email.strip().lower(), "login_failed", "session", "-", "credenciais inválidas")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="E-mail ou senha inválidos")
+        db.add_audit((identifier or "cliente").strip().lower(), "login_failed", "session", "-", "credenciais inválidas")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Gerador ou senha inválidos" if customer else "E-mail ou senha inválidos")
 
     if totp_required(user) and not verify_user_totp(user, payload.otp):
         finish_login(login, ok=False)
@@ -394,20 +404,27 @@ def auth_me(user: dict = Depends(current_user)):
 # ---------------------------------------------------------------------------
 @app.get("/api/users")
 def users_list(user: dict = Depends(require_manage_users)):
-    return [public_user(item) for item in db.list_users()]
+    return [public_user(item, include_rentals=True) for item in db.list_users()]
 
 
 @app.post("/api/users", status_code=status.HTTP_201_CREATED)
 def users_create(payload: UserCreate, user: dict = Depends(require_manage_users)):
     if payload.role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail="Perfil inválido")
+    email = payload.email.strip()
+    if payload.role == "cliente":
+        if not payload.rentals:
+            raise HTTPException(status_code=422, detail="Selecione ao menos um gerador")
+        email = f"cliente-{uuid.uuid4().hex}@portal.invalid"
+    elif len(email) < 3:
+        raise HTTPException(status_code=422, detail="Informe o e-mail")
     try:
-        created = db.create_user({"name": payload.name, "email": payload.email, "password_hash": hash_password(payload.password), "role": payload.role, "active": True}, actor=actor(user))
+        created = db.create_user({"name": payload.name, "email": email, "password_hash": hash_password(payload.password), "role": payload.role, "rentals": payload.rentals, "active": True}, actor=actor(user))
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="Já existe um usuário com este e-mail") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return public_user(created)
+    return public_user(created, include_rentals=True)
 
 
 @app.patch("/api/users/{user_id}")
@@ -418,6 +435,8 @@ def users_update(user_id: str, payload: UserUpdate, user: dict = Depends(require
     patch = payload.model_dump(exclude_unset=True)
     new_role = patch.get("role", target["role"])
     new_active = patch.get("active", target["active"])
+    if (target["role"] == "cliente") != (new_role == "cliente"):
+        raise HTTPException(status_code=422, detail="Crie uma conta separada para o acesso de cliente")
     if new_role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail="Perfil inválido")
     if target["role"] == "administrador" and db.count_active_admins() <= 1 and (new_role != "administrador" or new_active is False):
@@ -431,7 +450,7 @@ def users_update(user_id: str, payload: UserUpdate, user: dict = Depends(require
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return public_user(updated)
+    return public_user(updated, include_rentals=True)
 
 
 @app.delete("/api/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -478,6 +497,37 @@ def _approved_modem_for_reverse_port(remote_port: int) -> dict | None:
             "corrija o inventário antes de cadastrar o gerador"
         )
     return matches[0] if matches else None
+
+@app.get("/api/customer/generators")
+def customer_generators(response: Response, user: dict = Depends(require("view_rentals"))):
+    import time
+
+    response.headers["Cache-Control"] = "private, no-store"
+    today = format_local(time.time(), "%Y-%m-%d")
+    rentals = db.rentals_for(user["id"])
+    allowed = {gid for gid, end in rentals.items() if today and end >= today}
+    if not allowed:
+        return []
+    # Nunca enviar inventário, rede, dados de outros clientes ou histórico anterior.
+    result = []
+    for item in live_generators():
+        if item["id"] not in allowed:
+            continue
+        stale = set(item.get("staleMetrics") or [])
+        metrics = item.get("metrics") or {}
+        keys = ("fuel_level", "run_hours", "frequency", "power_kw", "rpm",
+                "voltage_l1", "voltage_l2", "voltage_l3", "current_l1", "current_l2", "current_l3")
+        fresh = item.get("communicating") and not item.get("telemetryStale")
+        result.append({
+            "tag": item["tag"],
+            "endDate": rentals[item["id"]],
+            "fuelUnit": (item.get("metricUnits") or {}).get("fuel_level"),
+            "communication": item.get("communication"),
+            "alarms": item.get("alarms") if fresh and not stale.intersection({"alarm_count", "alarm_active"}) else None,
+            "metrics": {k: metrics.get(k) if fresh and k not in stale else None for k in keys},
+        })
+    return result
+
 
 @app.get("/api/generators")
 def generators_list(user: dict = Depends(require_view)):

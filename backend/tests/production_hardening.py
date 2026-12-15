@@ -216,6 +216,12 @@ _fab97 = _fab97_subprocess.run(
 assert _fab97.returncode == 0, _fab97.stdout
 print("Snapshot com carimbo por métrica / migração v6 (FAB-0097 R2): OK")
 
+# Portal do cliente em processo e banco próprios, sem credenciais da VM.
+_fab97_subprocess.run(
+    [_fab97_sys.executable, str(Path(__file__).resolve().parent / "customer_access.py")],
+    cwd=Path(__file__).resolve().parents[1], env=_fab97_env, timeout=120, check=True,
+)
+
 # Reset de senha one-time deve ser atômico mesmo sob duas confirmações concorrentes.
 reset_user = db.create_user(
     {
