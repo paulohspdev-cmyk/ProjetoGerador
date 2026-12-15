@@ -71,6 +71,19 @@ with patch.object(main, "live_generators", return_value=items):
         assert not {"ip", "host", "site", "lastError", "customer", "listenPort"} & card.keys()
         items[i-1]["telemetryStale"] = True
         assert not client.get(url).json()[0]["card"]["metrics"]
+        # Só os três campos com proveniência last-known sobrevivem; nunca RPM,
+        # potência, alarmes, inventário ou campos privados.
+        items[i-1]["metricStates"] = {"fuel_level": {"lastKnown": True}}
+        items[i-1]["metrics"].update(maintenance_hours=-16, run_hours=1234.5)
+        items[i-1]["staleMetrics"] = ["power_kw", "maintenance_hours", "run_hours"]
+        saved = client.get(url).json()[0]["card"]
+        assert saved["metrics"] == {"fuel_level": 125, "maintenance_hours": -16, "run_hours": 1234.5}
+        assert saved["definedMetrics"] == []
+        assert set(saved["staleMetrics"]) == {"fuel_level", "maintenance_hours", "run_hours"}
+        items[i-1]["metricStates"] = {}
+        items[i-1]["metrics"].pop("maintenance_hours")
+        items[i-1]["metrics"].pop("run_hours")
+        items[i-1]["staleMetrics"] = ["power_kw"]
         items[i-1]["telemetryStale"] = False
         assert "privado" not in str(data) and "secret" not in str(data)
         for path in ("generators", "generators/g2", "users", "ops/bootstrap", "dashboard"):

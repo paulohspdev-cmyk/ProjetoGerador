@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## Portal: últimas leituras autorizadas (15/12/2026)
+
+Domínio API: permitir somente combustível, manutenção e horímetro marcados como last-known de geradores com locação vigente; não expor RPM antigo, histórico, inventário ou capacidades. Regressão customer_access passou localmente em banco isolado. Rollback por revert, sem schema. VM ainda sem esta revisão.
+
 ## Leituras persistentes durante perda de comunicação (15/12/2026)
 
 Base e9f23559 conferida na VM. Inventário com 21/23 snapshots; valores ausentes não serão inventados. Domínio Rapid: reter combustível, manutenção e horímetro no cold start e nas leituras parciais IB-COM, sempre com carimbo original e fora de definedMetrics. Regressões rapid_overlay_resilience e rapid_overlay_scale; nenhuma mudança em canais, schema, comandos ou transporte. Rollback por revert e deploy da versão anterior. Validar CI antes de publicar; VM ainda sem esta revisão.
