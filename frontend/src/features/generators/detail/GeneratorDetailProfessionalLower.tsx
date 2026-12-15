@@ -307,7 +307,11 @@ export function GeneratorDetailProfessionalLower({
           />
           <EngineRow
             icon={<Fuel className="size-3" />}
-            label="Nível de combustível"
+            label={
+              model.lastKnown.fuel
+                ? "Nível de combustível (última leitura)"
+                : "Nível de combustível"
+            }
             value={unitText(model.fuel, model.fuelUnit, 0)}
           />
           <EngineRow
@@ -322,12 +326,12 @@ export function GeneratorDetailProfessionalLower({
           />
           <EngineRow
             icon={<Clock3 className="size-3" />}
-            label="Horímetro"
+            label={model.lastKnown.runHours ? "Horímetro (última leitura)" : "Horímetro"}
             value={unitText(model.runHours, "h", 1)}
           />
           <EngineRow
             icon={<Wrench className="size-3" />}
-            label="Manutenção"
+            label={model.lastKnown.maintenance ? "Manutenção (última leitura)" : "Manutenção"}
             value={
               model.maintenance != null &&
               Number.isFinite(model.maintenance) &&
@@ -368,11 +372,11 @@ export function GeneratorDetailProfessionalLower({
 
       <div className="grid min-h-0 grid-cols-3 gap-1.5" aria-label="Tendências do motor 24h">
         <MiniTrendCard
-          title="Combustível"
+          title={model.lastKnown.fuel ? "Combustível (última leitura)" : "Combustível"}
           metric="fuel_level"
           unit={model.fuelUnit}
           value={model.fuel}
-          tone="var(--online)"
+          tone={model.lastKnown.fuel ? "var(--muted-foreground)" : "var(--online)"}
           trends={trends}
           configuredTrendMetrics={configuredTrendMetrics}
           loading={trendsLoading}
