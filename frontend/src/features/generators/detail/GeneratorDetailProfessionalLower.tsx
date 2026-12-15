@@ -372,11 +372,11 @@ export function GeneratorDetailProfessionalLower({
 
       <div className="grid min-h-0 grid-cols-3 gap-1.5" aria-label="Tendências do motor 24h">
         <MiniTrendCard
-          title="Combustível"
+          title={model.lastKnown.fuel ? "Combustível (última leitura)" : "Combustível"}
           metric="fuel_level"
           unit={model.fuelUnit}
           value={model.fuel}
-          tone="var(--online)"
+          tone={model.lastKnown.fuel ? "var(--muted-foreground)" : "var(--online)"}
           trends={trends}
           configuredTrendMetrics={configuredTrendMetrics}
           loading={trendsLoading}
