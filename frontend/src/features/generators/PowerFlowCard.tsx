@@ -580,6 +580,7 @@ function CardView({ gen, ops, endDate }: { gen: Generator; ops?: Operations; end
         runHours={runHours}
         autonomyHours={autonomyHours}
         fuelOutOfRange={fuelOutOfRange}
+        lastKnown={telemetry.lastKnown}
         runningKnown={runningKnown}
         running={running}
       />

@@ -50,6 +50,7 @@ export function VerticalEngine({
   runHours,
   autonomyHours,
   fuelOutOfRange,
+  lastKnown,
   runningKnown,
   running,
 }: {
@@ -65,13 +66,18 @@ export function VerticalEngine({
   runHours: number | null;
   autonomyHours: number | null;
   fuelOutOfRange: boolean;
+  lastKnown: { fuel: boolean; maintenance: boolean; runHours: boolean };
   runningKnown: boolean;
   running: boolean;
 }) {
   return (
     <section className="vref-section vref-engine">
       <div className="vref-engine-heading">
-        <h4>ESTADO DO MOTOR</h4>
+        <h4
+          title={Object.values(lastKnown).some(Boolean) ? "* Última leitura disponível" : undefined}
+        >
+          ESTADO DO MOTOR
+        </h4>
         <span className={cn(!runningKnown ? "is-unknown" : running ? "is-running" : "is-stopped")}>
           {!runningKnown ? "N/D" : running ? "EM FUNCIONAMENTO" : "PARADO"}
         </span>
@@ -89,7 +95,10 @@ export function VerticalEngine({
       <div className="vref-engine-row" data-quality={fuelOutOfRange ? "out-of-range" : "normal"}>
         <Fuel />
         <span>Nível de combustível</span>
-        <b>{valueText(fuel, fuelUnit, 0)}</b>
+        <b title={lastKnown.fuel ? "Última leitura disponível" : undefined}>
+          {valueText(fuel, fuelUnit, 0)}
+          {lastKnown.fuel ? "*" : ""}
+        </b>
       </div>
       <div className="vref-engine-row">
         <Battery />
@@ -106,12 +115,18 @@ export function VerticalEngine({
       <div className="vref-engine-row">
         <Clock3 />
         <span>Horímetro</span>
-        <b>{valueText(runHours, "h", 1)}</b>
+        <b title={lastKnown.runHours ? "Última leitura disponível" : undefined}>
+          {valueText(runHours, "h", 1)}
+          {lastKnown.runHours ? "*" : ""}
+        </b>
       </div>
       <div className="vref-engine-row">
         <Wrench />
         <span>Manutenção</span>
-        <b>{maintenanceText(maintenance)}</b>
+        <b title={lastKnown.maintenance ? "Última leitura disponível" : undefined}>
+          {maintenanceText(maintenance)}
+          {lastKnown.maintenance ? "*" : ""}
+        </b>
       </div>
       <div className="vref-engine-row">
         <Fuel />
