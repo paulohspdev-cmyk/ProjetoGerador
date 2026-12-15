@@ -1,5 +1,11 @@
 # Estado oficial do projeto
 
+## G-246 · InteliLite 4 AMF 9 (15/12/2026)
+
+Perfil de telemetria somente leitura em `controllers/production/comap/intelilite4-amf9`. G-246 usa Modbus TCP direto, unidade 1, firmware 1.8.0.34 e topologia genset_only. A referência genérica de laboratório permanece intacta. Conferir o mapa antes de reutilizar em outra instalação.
+
+O driver da VM carregou o XML. Leituras com motor parado confirmaram 12,3 V, 407,7 h e 248 partidas. Os registros 1038 e 1039 usam décimos. Diesel em litros, sem conversão para porcentagem. Sinais de rede e avisos permanecem disponíveis como canais individuais. Teste com `python3 backend/tests/g246_amf9.py`. Sem comandos. Próximo passo de campo é comparar medições sob carga com o painel. Para reverter, desprovisionar apenas o G-246 pelo fluxo de ciclo de vida antes de remover o perfil. Manter cadastro e histórico.
+
 ## Navegação do repositório (15/12/2026)
 
 O [índice](../README.md) reúne os guias de sistema, operação e desenvolvimento extraídos da página inicial. Conferir links e integridade dos três guias ao revisar o PR. Para voltar ao formato anterior, reverta o commit de documentação. Os caminhos de execução e a VM permanecem intactos.
