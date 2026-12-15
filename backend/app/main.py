@@ -521,6 +521,7 @@ def customer_generators(response: Response, user: dict = Depends(require("view_r
         result.append({
             "tag": item["tag"],
             "endDate": rentals[item["id"]],
+            "fuelUnit": (item.get("metricUnits") or {}).get("fuel_level"),
             "communication": item.get("communication"),
             "alarms": item.get("alarms") if fresh and not stale.intersection({"alarm_count", "alarm_active"}) else None,
             "metrics": {k: metrics.get(k) if fresh and k not in stale else None for k in keys},

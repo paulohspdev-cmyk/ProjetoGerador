@@ -44,7 +44,7 @@ for i in (1, 2):
         controller_model="InteliGen 200", transport="modbus_tcp_direct", host=f"10.0.0.{i}",
         listen_port=502, modbus_unit=1))
     items.append(dict(id=gid, tag=f"TEST{i}", ip="privado", communicating=True,
-                      metrics={"rpm": 1200, "secret": 123, "power_kw": 10}, staleMetrics=["power_kw"]))
+                      metricUnits={"fuel_level": "L"}, metrics={"fuel_level": 125, "rpm": 1200, "secret": 123, "power_kw": 10}, staleMetrics=["power_kw"]))
     res = manager.post("/api/users", json=dict(name=f"Locador {i}",
         password="Exemplo!1234", role="cliente", rentals={gid: today}))
     assert res.status_code == 201, res.text
@@ -64,6 +64,7 @@ with patch.object(main, "live_generators", return_value=items):
         data = client.get(url).json()
         assert [x["tag"] for x in data] == [f"TEST{i}"]
         assert data[0]["metrics"]["rpm"] == 1200 and data[0]["metrics"]["power_kw"] is None
+        assert data[0]["fuelUnit"] == "L" and data[0]["metrics"]["fuel_level"] == 125
         assert "privado" not in str(data) and "secret" not in str(data)
         for path in ("generators", "generators/g2", "users", "ops/bootstrap", "dashboard"):
             assert client.get("/api/" + path).status_code == 403, path

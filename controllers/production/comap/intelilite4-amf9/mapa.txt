@@ -1,0 +1,32 @@
+00000 Value 8235 Entradas Binárias 1 Feedback do GCB I/O do Controlador
+00026 Value 9143 Saídas Binárias Log 1 11 Alarme Log Saídas Binárias
+00062 Value 9145 Saídas Binárias Log 3 15 Alarme Comum Nível 1 Ativo Log Saídas Binárias
+00063 Value 9145 Saídas Binárias Log 3 16 Alarme Comum Nível 2 Ativo Log Saídas Binárias
+00066 Value 9146 Saídas Binárias Log 4 3 AL Falha da Rede Log Saídas Binárias
+00067 Value 9146 Saídas Binárias Log 4 4 AL Frequência da Rede Log Saídas Binárias
+00068 Value 9146 Saídas Binárias Log 4 5 AL Tensão da Rede Log Saídas Binárias
+00069 Value 9146 Saídas Binárias Log 4 6 AL Wrn Comum Log Saídas Binárias
+00281 Value 20746 Estados de Proteções Fixas 3 20 Senha Padrão Estados Proteções Fixas
+01000 10123 RPM RPM Integer 2 0 0 3000 Motor
+01001 8202 P Carga kW Integer 2 0 -32767 32767 Carga
+01017 8210 Frequência do Gerador Hz Unsigned 2 1 0 4000 Gerador
+01018 8192 Tensão do Gerador L1-N V Unsigned 2 0 0 65534 Gerador
+01019 8193 Tensão do Gerador L2-N V Unsigned 2 0 0 65534 Gerador
+01020 8194 Tensão do Gerador L3-N V Unsigned 2 0 0 65534 Gerador
+01021 9628 Tensão do Gerador L1-L2 V Unsigned 2 0 0 65534 Gerador
+01022 9629 Tensão do Gerador L2-L3 V Unsigned 2 0 0 65534 Gerador
+01023 9630 Tensão do Gerador L3-L1 V Unsigned 2 0 0 65534 Gerador
+01024 8198 Corrente da Carga L1 A Unsigned 2 0 0 32767 Carga
+01025 8199 Corrente da Carga L2 A Unsigned 2 0 0 32767 Carga
+01026 8200 Corrente da Carga L3 A Unsigned 2 0 0 32767 Carga
+01036 8213 Tensão da Bateria V Integer 2 1 0 360 I/O do Controlador
+01037 10603 D+ V Integer 2 1 0 360 I/O do Controlador
+01038 9151 Press do Óleo KGF Integer 2 1 0 100 I/O do Controlador
+01039 9152 Temperatura ° C Integer 2 1 150 1200 I/O do Controlador
+01040 9153 Diesel L Integer 2 0 0 280 I/O do Controlador
+01265-01266(2) 8206 Horas em Funcionamento h Integer 4 1 -32768000 32767000 Estatísticas
+01267 8207 Número de Partidas Unsigned 2 0 0 65534 Estatísticas
+01284 9887 Modo do Controlador List#7 1 0 0 3 Info
+01285 9591 Status do Descarte de Carga List#8 1 0 0 5 Info
+01286 9244 Estado do Motor List#9 1 0 0 20 Info
+01287 9245 Estado do Disjuntor List#10 1 0 0 12 Info

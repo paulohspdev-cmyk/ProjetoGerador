@@ -5,6 +5,7 @@ import { httpRequest } from "@/lib/http-client";
 type Rental = {
   tag: string;
   endDate: string;
+  fuelUnit: string | null;
   communication: string | null;
   alarms: number | null;
   metrics: Record<string, number | null>;
@@ -16,7 +17,7 @@ const labels: Record<string, string> = {
   nao_configurado: "Não configurado",
 };
 const readings = [
-  ["fuel_level", "Combustível", "%"],
+  ["fuel_level", "Combustível", ""],
   ["run_hours", "Horímetro", "h"],
   ["frequency", "Frequência", "Hz"],
   ["power_kw", "Potência", "kW"],
@@ -102,11 +103,14 @@ export function CustomerGenerators() {
                 </div>
                 {readings.map(([key, label, unit]) => {
                   const value = item.metrics[key];
+                  const displayUnit = key === "fuel_level" ? item.fuelUnit : unit;
                   return (
                     <div key={key}>
                       <dt className="text-sm text-muted-foreground">{label}</dt>
                       <dd className="text-lg font-semibold tabular-nums">
-                        {value == null ? "N/D" : value.toLocaleString("pt-BR") + " " + unit}
+                        {value == null || !displayUnit
+                          ? "N/D"
+                          : value.toLocaleString("pt-BR") + " " + displayUnit}
                       </dd>
                     </div>
                   );

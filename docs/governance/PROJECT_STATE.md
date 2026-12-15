@@ -11,8 +11,7 @@ O login interno permanece em /login. Não houve nova versão de schema após v7.
 
 Provas locais em banco temporário com backend/tests/customer_access.py, smoke,
 production_hardening e npm run check. Chromium móvel com API local e telemetria simulada
-validou cadastro sem e-mail, senha incorreta, entrada, leitura e saída. Sem alteração
-na VM. Conferir acesso direto a /cliente pelo proxy em homologação antes da publicação.
+validou cadastro sem e-mail, senha incorreta, entrada, leitura e saída. Base conferida na VM antes da implantação em 39e577d. O portal usa a unidade de combustível da controladora, inclusive litros no G-246. Conferir acesso direto a /cliente pelo proxy em homologação antes da publicação.
 Para desfazer só o portal, reverter em conjunto os commits de interface, API e banco
 desta etapa. Para desfazer o schema 7, seguir o procedimento abaixo.
 
@@ -35,6 +34,12 @@ backup consistente e aplicar ops/migrate_db.py antes da API e do painel.
 Validar com duas contas de teste. Para desfazer a migração, interromper escritas
 e restaurar juntos a versão anterior e o backup compatível, preservando antes
 os dados posteriores ao backup para reconciliação.
+
+## G-246 · InteliLite 4 AMF 9 (15/12/2026)
+
+Perfil de telemetria somente leitura em `controllers/production/comap/intelilite4-amf9`. G-246 usa Modbus TCP direto, unidade 1, firmware 1.8.0.34 e topologia genset_only. O modelo operacional é `InteliLite 4 AMF 9 (G-246)`. A referência genérica de laboratório permanece intacta. Conferir o mapa antes de reutilizar em outra instalação.
+
+O driver da VM carregou o XML. Leituras com motor parado confirmaram 12,3 V, 407,7 h e 248 partidas. Os registros 1038 e 1039 usam décimos. Diesel em litros, sem conversão para porcentagem. Sinais de rede e avisos permanecem disponíveis como canais individuais. Teste com `python3 backend/tests/g246_amf9.py`. Sem comandos. Próximo passo de campo é comparar medições sob carga com o painel. Para reverter, desprovisionar apenas o G-246 pelo fluxo de ciclo de vida antes de remover o perfil. Manter cadastro e histórico.
 
 ## Navegação do repositório (15/12/2026)
 
