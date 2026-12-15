@@ -1,7 +1,7 @@
 import { type FormEvent, useMemo, useState } from "react";
 import { Copy, ShieldCheck, UserCog, Users } from "lucide-react";
 
-import { RentalSelector } from "./RentalSelector";
+import { RentalSelector, CustomerLink } from "./RentalSelector";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { rcApi } from "@/lib/api";
 import { ROLE_LABEL, ROLE_META, type AppUser, type UserRole } from "@/lib/auth";
@@ -177,7 +177,7 @@ export function UsersV3Screen() {
       }
       const result = await createUser({
         name: name.trim(),
-        email: email.trim(),
+        email: role === "cliente" ? "" : email.trim(),
         password,
         role,
         ...(role === "cliente" ? { rentals } : {}),
@@ -395,19 +395,21 @@ export function UsersV3Screen() {
                 className="mt-1.5 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm"
               />
             </label>
-            <label className="text-sm font-semibold">
-              Identificador de acesso
-              <input
-                required={!editing}
-                type="email"
-                autoComplete="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                disabled={Boolean(editing)}
-                placeholder="usuario@empresa.com"
-                className="mt-1.5 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm disabled:bg-secondary"
-              />
-            </label>
+            {role !== "cliente" && (
+              <label className="text-sm font-semibold">
+                Identificador de acesso
+                <input
+                  required={!editing}
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  disabled={Boolean(editing)}
+                  placeholder="usuario@empresa.com"
+                  className="mt-1.5 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm disabled:bg-secondary"
+                />
+              </label>
+            )}{" "}
             <label className="text-sm font-semibold">
               {editing ? "Nova senha" : "Senha"}
               <input
@@ -429,7 +431,11 @@ export function UsersV3Screen() {
                 className="mt-1.5 h-11 w-full rounded-lg border border-input bg-background px-3 text-sm"
               >
                 {roles.map((item) => (
-                  <option key={item} value={item}>
+                  <option
+                    key={item}
+                    value={item}
+                    disabled={!!editing && (editing.role === "cliente") !== (item === "cliente")}
+                  >
                     {ROLE_LABEL[item]}
                   </option>
                 ))}
@@ -476,7 +482,13 @@ export function UsersV3Screen() {
               render: (row) => (
                 <span>
                   <b>{row.name}</b>
-                  <span className="block text-xs text-muted-foreground">{row.email}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {row.role === "cliente" ? (
+                      <CustomerLink rentals={row.rentals ?? {}} />
+                    ) : (
+                      row.email
+                    )}
+                  </span>
                 </span>
               ),
             },

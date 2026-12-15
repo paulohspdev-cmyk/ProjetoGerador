@@ -168,6 +168,10 @@ function AppShell() {
     );
   }
 
+  if (pathname.replace(/\/$/, "") === "/cliente") {
+    if (!user) return <Outlet />;
+    if (user.role !== "cliente") return <Navigate to="/" />;
+  }
   if (!user) return <Navigate to="/login" />;
   if (user.role === "cliente") return <CustomerGenerators key={user.id} />;
 

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useGenerators } from "@/features/generators/GeneratorsProvider";
 
 export function RentalSelector({
@@ -17,6 +18,7 @@ export function RentalSelector({
         Marque cada gerador e informe o último dia de acesso, inclusive (horário de Brasília).
         Desmarque para retirar o acesso ao salvar.
       </p>
+      <CustomerLink rentals={rentals} />
       <div className="max-h-64 overflow-y-auto rounded-lg border divide-y">
         {!generators.length && <p className="p-3 text-sm">Nenhum gerador disponível.</p>}
         {generators.map((g) => (
@@ -48,5 +50,43 @@ export function RentalSelector({
         ))}
       </div>
     </fieldset>
+  );
+}
+
+export function CustomerLink({ rentals }: { rentals: Record<string, string> }) {
+  const { generators } = useGenerators();
+  const [fallback, setFallback] = useState("");
+  const [copied, setCopied] = useState(false);
+  const tags = generators.filter((g) => Object.hasOwn(rentals, g.id)).map((g) => g.tag);
+  async function copy() {
+    const url = new URL("/cliente", window.location.origin).href;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2500);
+    } catch {
+      setFallback(url);
+    }
+  }
+  return (
+    <span className="flex flex-wrap gap-2 items-center text-xs">
+      <span>Usuário: {tags.join(", ") || "selecione um gerador"}</span>
+      <button
+        type="button"
+        className="rounded border px-3 py-2 font-semibold text-foreground"
+        onClick={() => void copy()}
+      >
+        {copied ? "Link copiado" : "Copiar link do cliente"}
+      </button>
+      {fallback && (
+        <input
+          aria-label="Link do cliente"
+          readOnly
+          value={fallback}
+          onFocus={(e) => e.target.select()}
+          className="w-full rounded border bg-background p-2"
+        />
+      )}
+    </span>
   );
 }
