@@ -2,7 +2,7 @@
   "schema": 4,
   "manufacturer": "ComAp",
   "family": "InteliLite 4",
-  "model": "InteliLite 4 AMF 9",
+  "model": "InteliLite 4 AMF 9 (G-246)",
   "aliases": [],
   "status": "production",
   "application": "genset",
@@ -67,7 +67,7 @@
     "dplus_voltage",
     "oil_pressure",
     "coolant_temperature",
-    "fuel_level_l",
+    "fuel_level",
     "run_hours",
     "number_starts",
     "controller_mode_raw",
@@ -92,7 +92,7 @@
     "dplus_voltage": "V",
     "oil_pressure": "KGF",
     "coolant_temperature": "°C",
-    "fuel_level_l": "L",
+    "fuel_level": "L",
     "run_hours": "h"
   },
   "mapping": {
@@ -405,7 +405,7 @@
         "validMin": 15.0,
         "validMax": 120.0
       },
-      "fuel_level_l": {
+      "fuel_level": {
         "address": 1040,
         "count": 1,
         "type": "int16",
@@ -646,8 +646,8 @@
         "unit": "°C"
       },
       {
-        "key": "fuel_level_l",
-        "tagCode": "fuel_level_l",
+        "key": "fuel_level",
+        "tagCode": "fuel_level",
         "scale": 1,
         "unit": "L"
       },

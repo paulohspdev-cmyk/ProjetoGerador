@@ -38,7 +38,7 @@ def test_amf9():
         ("battery_voltage", 1036, 123, 12.3),
         ("oil_pressure", 1038, 1, 0.1),
         ("coolant_temperature", 1039, 377, 37.7),
-        ("fuel_level_l", 1040, 259, 259),
+        ("fuel_level", 1040, 259, 259),
         ("run_hours", 1265, 4077, 407.7),
         ("number_starts", 1267, 248, 248),
     ]:

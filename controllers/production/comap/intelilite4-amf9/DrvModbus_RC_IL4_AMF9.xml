@@ -48,7 +48,7 @@
       <Elem type="short" readOnly="true" isBitMask="false" tagCode="dplus_voltage_raw" name="dplus_voltage" />
       <Elem type="short" readOnly="true" isBitMask="false" tagCode="oil_pressure_raw" name="oil_pressure" />
       <Elem type="short" readOnly="true" isBitMask="false" tagCode="coolant_temperature_raw" name="coolant_temperature" />
-      <Elem type="short" readOnly="true" isBitMask="false" tagCode="fuel_level_l" name="fuel_level_l" />
+      <Elem type="short" readOnly="true" isBitMask="false" tagCode="fuel_level" name="fuel_level" />
     </ElemGroup>
     <ElemGroup active="true" dataBlock="HoldingRegisters" address="1265" name="run_hours">
       <Elem type="int" readOnly="true" isBitMask="false" tagCode="run_hours_raw" name="run_hours" />
