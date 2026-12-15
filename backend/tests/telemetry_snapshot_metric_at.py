@@ -108,6 +108,7 @@ assert set(db.list_telemetry_snapshots()) == {"lg1", "lg2"}
 conn = sqlite3.connect(legacy_file)
 conn.executescript(
     """
+    CREATE TABLE users(id TEXT PRIMARY KEY, role TEXT CHECK(role IN ('visualizacao')));
     CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL,
                                    description TEXT NOT NULL);
     INSERT INTO schema_migrations VALUES (1,0,'v1'),(2,0,'v2'),(3,0,'v3'),(4,0,'v4'),(5,0,'v5');
@@ -128,11 +129,11 @@ with db.connect() as conn:
     applied = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
     conn.execute("DROP TRIGGER falha_v6")
 assert "metric_at_json" not in cols and applied == [1, 2, 3, 4, 5], (cols, applied)
-assert migrations.run_migrations() == 6  # nova tentativa aplica tudo
+assert migrations.run_migrations() == 7  # nova tentativa aplica tudo
 with db.connect() as conn:
     cols = [row[1] for row in conn.execute("PRAGMA table_info(generator_telemetry_snapshots)")]
     applied = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-assert cols.count("metric_at_json") == 1 and applied == [1, 2, 3, 4, 5, 6], (cols, applied)
+assert cols.count("metric_at_json") == 1 and applied == [1, 2, 3, 4, 5, 6, 7], (cols, applied)
 print("Migração v6 transacional: falha ao registrar desfaz o ALTER; nova tentativa aplica: OK")
 
 with db.connect() as conn:
@@ -166,7 +167,7 @@ db.save_telemetry_snapshot("lg1", {"rpm": 1500, "oil_pressure": 4}, ["oil_pressu
 assert db.get_telemetry_snapshot("lg1")["metric_at"] == {"rpm": 0, "oil_pressure": now + 1}
 print("Snapshot v5 sem metric_at: proveniência desconhecida (stale), não rejuvenesce ao regravar: OK")
 db.DB_FILE = Path(os.environ["RC_DB_FILE"])
-assert migrations.LATEST_SCHEMA_VERSION == 6 and 6 in migrations._MIGRATIONS
+assert migrations.LATEST_SCHEMA_VERSION >= 6 and 6 in migrations._MIGRATIONS
 print("Banco v5 sem coluna lê/grava; migração v6 idempotente: OK")
 
 # 4. lote: 1000 geradores numa transação, leitura em uma consulta
