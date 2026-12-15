@@ -73,7 +73,15 @@
     "controller_mode_raw",
     "load_shedding_raw",
     "engine_state_raw",
-    "breaker_state_raw"
+    "breaker_state_raw",
+    "mcb_closed",
+    "mains_frequency",
+    "mains_voltage_l1",
+    "mains_voltage_l2",
+    "mains_voltage_l3",
+    "mains_voltage_l1_l2",
+    "mains_voltage_l2_l3",
+    "mains_voltage_l3_l1"
   ],
   "metricUnits": {
     "rpm": "rpm",
@@ -93,13 +101,20 @@
     "oil_pressure": "KGF",
     "coolant_temperature": "°C",
     "fuel_level": "L",
-    "run_hours": "h"
+    "run_hours": "h",
+    "mains_frequency": "Hz",
+    "mains_voltage_l1": "V",
+    "mains_voltage_l2": "V",
+    "mains_voltage_l3": "V",
+    "mains_voltage_l1_l2": "V",
+    "mains_voltage_l2_l3": "V",
+    "mains_voltage_l3_l1": "V"
   },
   "mapping": {
     "kind": "modbus_register_export",
     "readOnly": true,
     "sourceFile": "mapa.txt",
-    "sourceSha256": "5c16d1b508ff4e4dd962e60ff3e568f54213d2f75784bdf06e2e875a2088abd5",
+    "sourceSha256": "8b8fe91b44c90dc40e51e5624468d9294430749794b6b75f9e15e41279657173",
     "readFunctions": [
       2,
       3
@@ -488,6 +503,102 @@
         ],
         "validMin": 0,
         "validMax": 12
+      },
+      "mcb_closed": {
+        "address": 1,
+        "count": 1,
+        "type": "bool",
+        "scale": 1,
+        "unit": "",
+        "readFunctions": [
+          2
+        ],
+        "validMin": 0,
+        "validMax": 1
+      },
+      "mains_frequency": {
+        "address": 1029,
+        "count": 1,
+        "type": "uint16",
+        "scale": 0.1,
+        "unit": "Hz",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 400
+      },
+      "mains_voltage_l1": {
+        "address": 1030,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l2": {
+        "address": 1031,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l3": {
+        "address": 1032,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l1_l2": {
+        "address": 1033,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l2_l3": {
+        "address": 1034,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l3_l1": {
+        "address": 1035,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
       }
     }
   },
@@ -498,6 +609,12 @@
       {
         "key": "gcb_closed",
         "tagCode": "gcb_closed",
+        "scale": 1,
+        "unit": ""
+      },
+      {
+        "key": "mcb_closed",
+        "tagCode": "mcb_closed",
         "scale": 1,
         "unit": ""
       },
@@ -600,6 +717,48 @@
       {
         "key": "voltage_l3_l1",
         "tagCode": "voltage_l3_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_frequency",
+        "tagCode": "mains_frequency_raw",
+        "scale": 0.1,
+        "unit": "Hz"
+      },
+      {
+        "key": "mains_voltage_l1",
+        "tagCode": "mains_voltage_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l2",
+        "tagCode": "mains_voltage_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l3",
+        "tagCode": "mains_voltage_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l1_l2",
+        "tagCode": "mains_voltage_l1_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l2_l3",
+        "tagCode": "mains_voltage_l2_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l3_l1",
+        "tagCode": "mains_voltage_l3_l1",
         "scale": 1,
         "unit": "V"
       },

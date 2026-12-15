@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## G-246 · rede da concessionária no perfil AMF 9 (15/12/2026, branch fix/g246-mains-telemetry)
+
+Domínio: Controller Pack do G-246 (`controllers/production/comap/intelilite4-amf9`). Adicionados MCB (entrada 1, FC02), frequência da rede (1029, FC03, escala 0,1) e tensões L1-N, L2-N, L3-N, L1-L2, L2-L3 e L3-L1 (1030 a 1035, FC03). Endereços conferidos contra `modbus Amf 09-.txt`. Mapa de origem e hash atualizados. Rede OK (bit 44) **não incluída**: não há chave canônica aprovada no projeto. Topologia `genset_only` **não alterada** (domínio de cadastro, PR separado). Testes `backend/tests/g246_amf9.py` passaram localmente. VM 10.10.10.130 inacessível a partir da estação de trabalho (timeout na porta 22): sem leitura, sem implantação e sem conferência de SHA. Rollback: reverter o PR. Desprovisionar o G-246 pelo fluxo de ciclo de vida antes de remover os canais, mantendo cadastro e histórico.
+
 ## Semântica de leituras persistentes nos cards (15/12/2026)
 
 Domínio semântica: helper dedicado exclusivamente a combustível, manutenção e horímetro, exige valor numérico com evidência de última leitura; mantém cores neutras e autonomia indisponível quando combustível antigo. Guardas de métricas atuais e comando intactos. Teste fe-offline-nd-regression aprovado e check funcional local aprovado. Rollback por revert; sem mudança de layout ou schema.
