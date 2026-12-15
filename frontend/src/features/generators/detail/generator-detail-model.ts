@@ -168,8 +168,8 @@ export function buildGeneratorDetailModel(gen: Generator) {
   const engineLoad = metricNumber(gen, "engine_load", undefined);
   const batt = metricNumber(gen, "battery_voltage", gen.battery);
   const alt = metricNumber(gen, "alternator_voltage", gen.alternatorVoltage);
-  const maintenance = metricNumber(gen, "maintenance_hours", gen.maintenance);
-  const runHours = metricNumber(gen, "run_hours", gen.runHours);
+  const maintenance = telemetry.maintenance;
+  const runHours = telemetry.runHours;
   const alarms = metricNumber(gen, "alarm_count", gen.alarms);
   const controllerStatusFlagsRaw = metricNumber(gen, "controller_status_flags_raw", undefined);
 
@@ -527,6 +527,7 @@ export function buildGeneratorDetailModel(gen: Generator) {
     alt,
     maintenance,
     runHours,
+    lastKnown: telemetry.lastKnown,
     alarms,
     controllerStatusFlagsRaw,
     runningKnown,

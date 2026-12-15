@@ -307,7 +307,11 @@ export function GeneratorDetailProfessionalLower({
           />
           <EngineRow
             icon={<Fuel className="size-3" />}
-            label="Nível de combustível"
+            label={
+              model.lastKnown.fuel
+                ? "Nível de combustível (última leitura)"
+                : "Nível de combustível"
+            }
             value={unitText(model.fuel, model.fuelUnit, 0)}
           />
           <EngineRow
@@ -322,12 +326,12 @@ export function GeneratorDetailProfessionalLower({
           />
           <EngineRow
             icon={<Clock3 className="size-3" />}
-            label="Horímetro"
+            label={model.lastKnown.runHours ? "Horímetro (última leitura)" : "Horímetro"}
             value={unitText(model.runHours, "h", 1)}
           />
           <EngineRow
             icon={<Wrench className="size-3" />}
-            label="Manutenção"
+            label={model.lastKnown.maintenance ? "Manutenção (última leitura)" : "Manutenção"}
             value={
               model.maintenance != null &&
               Number.isFinite(model.maintenance) &&
