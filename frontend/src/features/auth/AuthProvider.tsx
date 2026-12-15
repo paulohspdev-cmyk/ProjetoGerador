@@ -11,7 +11,9 @@ import {
 import { ApiError, rcApi } from "@/lib/api";
 import { canRole, type AppUser, type Permission, type UserRole } from "@/lib/auth";
 
-type UserPatch = Partial<Pick<AppUser, "name" | "role" | "active">> & { password?: string };
+type UserPatch = Partial<Pick<AppUser, "name" | "role" | "active" | "rentals">> & {
+  password?: string;
+};
 
 type AuthContextValue = {
   ready: boolean;
@@ -29,6 +31,7 @@ type AuthContextValue = {
     email: string;
     password: string;
     role: UserRole;
+    rentals?: Record<string, string>;
   }) => Promise<string | null>;
   updateUser: (id: string, patch: UserPatch) => Promise<string | null>;
   removeUser: (id: string) => Promise<string | null>;
@@ -165,7 +168,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const can = useCallback((perm: Permission) => (user ? canRole(user.role, perm) : false), [user]);
 
   const createUser = useCallback(
-    async (input: { name: string; email: string; password: string; role: UserRole }) => {
+    async (input: {
+      name: string;
+      email: string;
+      password: string;
+      role: UserRole;
+      rentals?: Record<string, string>;
+    }) => {
       if (!user || !canRole(user.role, "manageUsers"))
         return "Sem permissão para cadastrar usuários.";
       try {
