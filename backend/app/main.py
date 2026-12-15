@@ -509,17 +509,29 @@ _CARD_METRICS = frozenset("""
 """.split())
 
 
+_RENTAL_LAST_KNOWN = frozenset({"fuel_level", "maintenance_hours", "run_hours"})
+
+
 def _rental_card(item, fresh, stale):
-    # Apenas a leitura atual do equipamento autorizado. O número substitui o ID interno.
+    # Leitura atual e apenas as três últimas medições persistentes do equipamento
+    # autorizado. O número substitui o ID interno; nunca expõe séries históricas.
     values = item.get("metrics") or {}
     defined = set(item.get("definedMetrics", values)) - stale
     metrics = {k: v for k, v in values.items()
                if fresh and k in _CARD_METRICS and k in defined and v is not None}
+    states = item.get("metricStates") or {}
+    last_known = {
+        k: values[k] for k in _RENTAL_LAST_KNOWN
+        if k in values and values[k] is not None
+        and (states.get(k, {}).get("lastKnown") is True or k in stale)
+        and k not in metrics
+    }
     fields = ("tag", "controller", "controllerType", "enabled", "status", "communication",
               "communicating", "telemetryStale", "powerTopology", "powerTopologySource",
               "nominalPower", "nominalPowerSource", "fuelCapacityLiters", "fuelCapacitySource")
     card = {key: item[key] for key in fields if key in item}
-    card.update(id=item["tag"], metrics=metrics, definedMetrics=list(metrics),
+    card.update(id=item["tag"], metrics={**metrics, **last_known}, definedMetrics=list(metrics),
+                staleMetrics=sorted(last_known),
                 alarmState=item.get("alarmState") if fresh else None)
     for name in ("metricUnits", "metricLimits"):
         card[name] = {k: v for k, v in (item.get(name) or {}).items() if k in _CARD_METRICS}
