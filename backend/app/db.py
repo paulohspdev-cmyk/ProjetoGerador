@@ -65,11 +65,18 @@ def init_db():
                 name TEXT NOT NULL,
                 email TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_hash TEXT NOT NULL,
-                role TEXT NOT NULL CHECK(role IN ('administrador','operador','cadastro','visualizacao')),
+                role TEXT NOT NULL CHECK(role IN ('administrador','operador','cadastro','visualizacao','cliente')),
                 active INTEGER NOT NULL DEFAULT 1,
                 last_access INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS customer_rentals (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                generator_id TEXT NOT NULL REFERENCES generators(id) ON DELETE CASCADE,
+                end_date TEXT NOT NULL,
+                PRIMARY KEY(user_id, generator_id)
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -219,11 +226,30 @@ def get_user_auth(email):
     return _row(row)
 
 
+def rentals_for(user_id):
+    with connect() as conn:
+        return dict(conn.execute(
+            "SELECT generator_id,end_date FROM customer_rentals WHERE user_id=?", (user_id,)
+        ).fetchall())
+
+
+def _replace_rentals(conn, user_id, rentals):
+    from datetime import date
+
+    conn.execute("DELETE FROM customer_rentals WHERE user_id=?", (user_id,))
+    for generator_id, end in rentals.items():
+        if date.fromisoformat(end).isoformat() != end:
+            raise ValueError("Data de término inválida")
+        if not conn.execute("SELECT 1 FROM generators WHERE id=?", (generator_id,)).fetchone():
+            raise ValueError("Gerador não encontrado")
+        conn.execute("INSERT INTO customer_rentals VALUES (?,?,?)", (user_id, generator_id, end))
+
+
 def create_user(data, actor="system"):
     now = int(time.time())
     user_id = data.get("id") or f"usr-{uuid.uuid4().hex[:12]}"
     role = str(data.get("role") or "visualizacao")
-    if role not in {"administrador", "operador", "cadastro", "visualizacao"}:
+    if role not in {"administrador", "operador", "cadastro", "visualizacao", "cliente"}:
         raise ValueError("Perfil inválido")
     record = {
         "id": user_id,
@@ -244,6 +270,8 @@ def create_user(data, actor="system"):
             """,
             record,
         )
+        if role == "cliente":
+            _replace_rentals(conn, user_id, data.get("rentals") or {})
         conn.execute(
             "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) VALUES (?,?,?,?,?,?)",
             (now, actor, "create", "user", user_id, f"{record['email']} role={role}"),
@@ -253,7 +281,7 @@ def create_user(data, actor="system"):
 
 def update_user(user_id, patch, actor="system"):
     now = int(time.time())
-    allowed_roles = {"administrador", "operador", "cadastro", "visualizacao"}
+    allowed_roles = {"administrador", "operador", "cadastro", "visualizacao", "cliente"}
 
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -301,14 +329,19 @@ def update_user(user_id, patch, actor="system"):
                     "Não é possível desativar ou rebaixar o último administrador"
                 )
 
-        if not fields:
+        if prospective_role == "cliente" and "rentals" in patch:
+            _replace_rentals(conn, user_id, patch["rentals"] or {})
+            detail.append(f"locações={patch['rentals']}")
+        elif current["role"] == "cliente" and prospective_role != "cliente":
+            _replace_rentals(conn, user_id, {})
+        if not fields and not detail:
             return _user_public(row)
 
         fields.append("updated_at=?")
         values.append(now)
         values.append(user_id)
         conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id=?", values)
-        if patch.get("active") is False or "password_hash" in patch:
+        if prospective_role != current["role"] or patch.get("active") is False or "password_hash" in patch:
             conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
         conn.execute(
             "INSERT INTO audit_log(created_at,actor,action,entity_type,entity_id,detail) "

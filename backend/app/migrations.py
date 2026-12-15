@@ -10,7 +10,7 @@ import time
 
 from . import db
 
-LATEST_SCHEMA_VERSION = 6
+LATEST_SCHEMA_VERSION = 7
 
 _REQUIRED_BASELINE_TABLES = {
     "generators",
@@ -147,6 +147,34 @@ def _telemetry_snapshot_metric_at_v6(conn) -> None:
     )
 
 
+def _customer_rentals_v7(conn) -> None:
+    # O registro da versão participa da mesma transação que a troca do CHECK.
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='users'").fetchone()[0]
+    if "'cliente'" not in schema:
+        if "'visualizacao'" not in schema:
+            raise RuntimeError("Schema de usuários desconhecido")
+        definition = schema[schema.index("("):].replace("'visualizacao'", "'visualizacao','cliente'")
+        objects = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='users' AND type IN ('index','trigger') AND sql IS NOT NULL"
+        ).fetchall()
+        conn.execute("CREATE TABLE users_v7 " + definition)
+        conn.execute("INSERT INTO users_v7 SELECT * FROM users")
+        conn.execute("DROP TABLE users")
+        conn.execute("ALTER TABLE users_v7 RENAME TO users")
+        for obj in objects:
+            conn.execute(obj[0])
+    conn.execute("""CREATE TABLE IF NOT EXISTS customer_rentals (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                generator_id TEXT NOT NULL REFERENCES generators(id) ON DELETE CASCADE,
+                end_date TEXT NOT NULL,
+                PRIMARY KEY(user_id, generator_id)
+            )""")
+    if conn.execute("PRAGMA foreign_key_check").fetchone():
+        raise RuntimeError("Referências inválidas na migração de locações")
+
+
 _MIGRATIONS = {
     1: _baseline_v1,
     2: _operator_role_v2,
@@ -154,6 +182,7 @@ _MIGRATIONS = {
     4: _generator_fuel_capacity_v4,
     5: _generator_power_topology_v5,
     6: _telemetry_snapshot_metric_at_v6,
+    7: _customer_rentals_v7,
 }
 
 
@@ -188,6 +217,7 @@ def run_migrations() -> int:
                     (version, int(time.time()), f"RC Geradores schema v{version}"),
                 )
                 conn.commit()
+                conn.execute("PRAGMA foreign_keys=ON")
             except Exception:
                 if conn.in_transaction:
                     conn.rollback()
