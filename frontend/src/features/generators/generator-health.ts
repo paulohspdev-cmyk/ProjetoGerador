@@ -1,6 +1,6 @@
 import type { Generator, MetricLimit } from "@/data/generators";
 
-import { metricNumber, nominalPowerNumber } from "./generator-metrics";
+import { metricNumber, nominalPowerNumber, retainedMetric } from "./generator-metrics";
 
 export type MeterTone = "good" | "warning" | "critical" | "neutral";
 
@@ -75,12 +75,15 @@ export function readGeneratorTelemetry(gen: Generator) {
   const rpm = metricNumber(gen, "rpm", gen.rpm);
   const oil = metricNumber(gen, "oil_pressure", gen.oilPressure);
   const coolant = metricNumber(gen, "coolant_temperature", gen.coolantTemp);
-  const rawFuel = metricNumber(gen, "fuel_level", gen.fuelLevel);
+  const fuelReading = retainedMetric(gen, "fuel_level");
+  const rawFuel = fuelReading.value;
   const fuelRate = metricNumber(gen, "fuel_rate", undefined);
   const battery = metricNumber(gen, "battery_voltage", gen.battery);
   const alternator = metricNumber(gen, "alternator_voltage", gen.alternatorVoltage);
-  const maintenance = metricNumber(gen, "maintenance_hours", gen.maintenance);
-  const runHours = metricNumber(gen, "run_hours", gen.runHours);
+  const maintenanceReading = retainedMetric(gen, "maintenance_hours");
+  const runHoursReading = retainedMetric(gen, "run_hours");
+  const maintenance = maintenanceReading.value;
+  const runHours = runHoursReading.value;
   const frequency = metricNumber(gen, "frequency", gen.frequency);
   const mainsFrequency = metricNumber(gen, "mains_frequency", gen.mainsFrequency);
   const powerKw = metricNumber(gen, "power_kw", gen.load);
@@ -127,7 +130,11 @@ export function readGeneratorTelemetry(gen: Generator) {
   const fuelWarning = metricNumber(gen, "fuel_warning_l", undefined);
   const fuelShutdown = metricNumber(gen, "fuel_shutdown_l", undefined);
   const autonomyHours =
-    fuelLiters != null && fuelLiters >= 0 && fuelRate != null && fuelRate > 0
+    !fuelReading.lastKnown &&
+    fuelLiters != null &&
+    fuelLiters >= 0 &&
+    fuelRate != null &&
+    fuelRate > 0
       ? fuelLiters / fuelRate
       : null;
   const fuelWithinCapacity =
@@ -197,10 +204,16 @@ export function readGeneratorTelemetry(gen: Generator) {
   const tones = {
     oil: oilMeter.tone,
     coolant: coolantMeter.tone,
-    fuel: fuelOutOfRange ? ("warning" as const) : fuelMeter.tone,
+    fuel: fuelReading.lastKnown
+      ? ("neutral" as const)
+      : fuelOutOfRange
+        ? ("warning" as const)
+        : fuelMeter.tone,
     alternator: alternatorMeter.tone,
-    maintenance: maintenanceMeter.tone,
-    runHours: toneFromLimit(runHours, limits["run_hours"]),
+    maintenance: maintenanceReading.lastKnown ? ("neutral" as const) : maintenanceMeter.tone,
+    runHours: runHoursReading.lastKnown
+      ? ("neutral" as const)
+      : toneFromLimit(runHours, limits["run_hours"]),
   };
 
   return {
@@ -212,6 +225,11 @@ export function readGeneratorTelemetry(gen: Generator) {
     fuel,
     fuelRate,
     fuelUnit,
+    lastKnown: {
+      fuel: fuelReading.lastKnown,
+      maintenance: maintenanceReading.lastKnown,
+      runHours: runHoursReading.lastKnown,
+    },
     fuelRaw: rawFuel,
     fuelRawUnit: rawFuelUnit,
     fuelCapacity,

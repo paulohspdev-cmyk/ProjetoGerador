@@ -58,6 +58,29 @@ export function metricNumber(gen: Generator, key: string, value: number | null |
     : null;
 }
 
+/** Somente medições persistentes podem ser exibidas como última leitura, jamais
+ * como evidência de comunicação, alarme, comando ou condição instantânea. */
+export type RetainedMetric = "fuel_level" | "maintenance_hours" | "run_hours";
+
+export function retainedMetric(gen: Generator, key: RetainedMetric) {
+  const fallback =
+    key === "fuel_level"
+      ? gen.fuelLevel
+      : key === "maintenance_hours"
+        ? gen.maintenance
+        : gen.runHours;
+  const state = gen.metricStates?.[key];
+  const stale = state?.lastKnown === true || (gen.staleMetrics ?? []).includes(key);
+  const fresh = stale ? null : metricNumber(gen, key, fallback);
+  if (fresh != null) return { value: fresh, lastKnown: false };
+  const value = gen.metrics?.[key];
+  const lastKnown =
+    stale || (isTelemetryUnavailable(gen) && (gen.definedMetrics ?? []).includes(key));
+  return lastKnown && typeof value === "number" && Number.isFinite(value)
+    ? { value, lastKnown: true }
+    : { value: null, lastKnown: false };
+}
+
 export function nominalPowerNumber(gen: Generator) {
   const live =
     metricNumber(gen, "nominal_power_kw", undefined) ??
