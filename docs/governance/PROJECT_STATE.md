@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## Card vertical no portal do cliente (15/12/2026)
+
+Base da VM conferida em 39aa8f3. O portal exibia uma lista simplificada. A API fornece medições atuais filtradas pelo vínculo e o portal reutiliza o card Vertical sem os controles, a navegação interna ou consultas à frota. O prazo ocupa a linha de comandos. Validar com backend/tests/customer_access.py, tests/fe-panel-vertical-regression.mjs e tests/e2e/customer-card.spec.ts. A tela móvel foi conferida com telemetria de teste. Após publicar a série, conferir /cliente, login e saúde da API. Reversão pelo deploy da revisão anterior, sem alteração de schema.
+
 ## Portal /cliente (15/12/2026, branch feat/cliente-gerador)
 
 Sobre a revisão 64c427f, o gestor cria uma conta específica em Usuários → Cliente,
