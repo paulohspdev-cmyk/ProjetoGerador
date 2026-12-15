@@ -1,5 +1,21 @@
 # Estado oficial do projeto
 
+## Portal /cliente (15/12/2026, branch feat/cliente-gerador)
+
+Sobre a revisão 64c427f, o gestor cria uma conta específica em Usuários → Cliente,
+informa nome, senha e geradores com vencimento e copia o endereço comum /cliente.
+O usuário digita a identificação completa de qualquer gerador vigente e a senha.
+A conta enxerga todas as suas locações vigentes. Apenas um cliente ativo por gerador.
+Na troca de locatário, desativar o anterior e criar uma conta nova com outra senha.
+O login interno permanece em /login. Não houve nova versão de schema após v7.
+
+Provas locais em banco temporário com backend/tests/customer_access.py, smoke,
+production_hardening e npm run check. Chromium móvel com API local e telemetria simulada
+validou cadastro sem e-mail, senha incorreta, entrada, leitura e saída. Sem alteração
+na VM. Conferir acesso direto a /cliente pelo proxy em homologação antes da publicação.
+Para desfazer só o portal, reverter em conjunto os commits de interface, API e banco
+desta etapa. Para desfazer o schema 7, seguir o procedimento abaixo.
+
 ## Acesso de clientes por locação (15/12/2026, em desenvolvimento)
 
 Base main 3b6b7ba. Sem implantação ou validação direta do SHA da VM.
