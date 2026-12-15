@@ -498,6 +498,39 @@ def _approved_modem_for_reverse_port(remote_port: int) -> dict | None:
         )
     return matches[0] if matches else None
 
+_CARD_METRICS = frozenset("""
+    rpm oil_pressure coolant_temperature fuel_level fuel_rate battery_voltage alternator_voltage
+    maintenance_hours run_hours frequency mains_frequency power_kw mains_power_kw power_factor
+    engine_load current_l1 current_l2 current_l3 voltage_l1 voltage_l2 voltage_l3 voltage_l1_l2
+    mains_voltage_l1 mains_voltage_l2 mains_voltage_l3 mains_voltage_l1_l2
+    power_factor_l1 power_factor_l2 power_factor_l3 mcb_closed gcb_closed controller_mode_raw
+    controller_status_flags_raw nominal_power_kw nominal_power fuel_capacity_l fuel_capacity
+    oil_warning_bar oil_shutdown_bar coolant_warning_c fuel_warning_l fuel_shutdown_l
+""".split())
+
+
+def _rental_card(item, fresh, stale):
+    # Apenas a leitura atual do equipamento autorizado. O número substitui o ID interno.
+    values = item.get("metrics") or {}
+    defined = set(item.get("definedMetrics", values)) - stale
+    metrics = {k: v for k, v in values.items()
+               if fresh and k in _CARD_METRICS and k in defined and v is not None}
+    fields = ("tag", "controller", "controllerType", "enabled", "status", "communication",
+              "communicating", "telemetryStale", "powerTopology", "powerTopologySource",
+              "nominalPower", "nominalPowerSource", "fuelCapacityLiters", "fuelCapacitySource")
+    card = {key: item[key] for key in fields if key in item}
+    card.update(id=item["tag"], metrics=metrics, definedMetrics=list(metrics),
+                alarmState=item.get("alarmState") if fresh else None)
+    for name in ("metricUnits", "metricLimits"):
+        card[name] = {k: v for k, v in (item.get(name) or {}).items() if k in _CARD_METRICS}
+    for name, key in (("mode", "controller_mode_raw"), ("gcb", "gcb_closed"), ("mcb", "mcb_closed")):
+        if key in metrics:
+            card[name] = item.get(name)
+    for name, prefix in (("gen", "voltage_"), ("mains", "mains_voltage_")):
+        card[name] = {phase: metrics.get(prefix + phase) for phase in ("l1", "l2", "l3")}
+    return card
+
+
 @app.get("/api/customer/generators")
 def customer_generators(response: Response, user: dict = Depends(require("view_rentals"))):
     import time
@@ -521,6 +554,7 @@ def customer_generators(response: Response, user: dict = Depends(require("view_r
         result.append({
             "tag": item["tag"],
             "endDate": rentals[item["id"]],
+            "card": _rental_card(item, fresh, stale),
             "fuelUnit": (item.get("metricUnits") or {}).get("fuel_level"),
             "communication": item.get("communication"),
             "alarms": item.get("alarms") if fresh and not stale.intersection({"alarm_count", "alarm_active"}) else None,
