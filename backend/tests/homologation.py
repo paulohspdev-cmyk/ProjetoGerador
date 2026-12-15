@@ -207,3 +207,11 @@ _cr02_db = _f10_subprocess.run(
 )
 assert _cr02_db.returncode == 0, _cr02_db.stdout
 print("Operação de ciclo de vida ativa por gerador (RCG-09 CR-02): OK")
+
+# AMF 9 tem mapa próprio e nenhum executor de comandos.
+amf9 = pack_for_model("InteliLite 4 AMF 9")
+assert amf9["lifecycle"] == "production" and amf9["commands"] == {}
+_f10_subprocess.run(
+    [_f10_sys.executable, str(Path(__file__).with_name("g246_amf9.py"))],
+    check=True, timeout=60,
+)
