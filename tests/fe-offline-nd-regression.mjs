@@ -55,3 +55,49 @@ assert.equal(metricNumber(onlineGen, "power_kw", 0), 0);
 assert.equal(formatGeneratorMetric(onlineGen, "power_kw", 0, "kW"), "0,0 kW");
 
 console.log("FAB-0071 offline N/D semantics behavioral regression: OK");
+
+// Somente as três métricas persistentes aparecem como últimas leituras.
+const { retainedMetric } = mod.namespace;
+const retained = {
+  ...offlineGen,
+  telemetryStale: true,
+  definedMetrics: [],
+  metrics: { fuel_level: 0, maintenance_hours: -16, run_hours: 1234.5, rpm: 1800 },
+  metricStates: {
+    fuel_level: { lastKnown: true },
+    maintenance_hours: { lastKnown: true },
+    run_hours: { lastKnown: true },
+  },
+};
+for (const [key, value] of Object.entries({
+  fuel_level: 0,
+  maintenance_hours: -16,
+  run_hours: 1234.5,
+})) {
+  assert.equal(retainedMetric(retained, key).value, value);
+  assert.equal(retainedMetric(retained, key).lastKnown, true);
+  assert.equal(hasFreshMetric(retained, key), false);
+  assert.equal(metricNumber(retained, key, value), null);
+}
+assert.equal(metricNumber(retained, "rpm", 1800), null);
+assert.equal(retainedMetric({ ...retained, metrics: {} }, "fuel_level").value, null);
+assert.equal(
+  retainedMetric({ ...retained, metrics: { fuel_level: NaN } }, "fuel_level").value,
+  null,
+);
+const partial = {
+  ...retained,
+  status: "online",
+  telemetryStale: false,
+  definedMetrics: ["rpm"],
+  staleMetrics: ["fuel_level"],
+};
+assert.equal(retainedMetric(partial, "fuel_level").lastKnown, true);
+assert.equal(
+  retainedMetric(
+    { ...partial, definedMetrics: ["fuel_level"], staleMetrics: [], metricStates: {} },
+    "fuel_level",
+  ).lastKnown,
+  false,
+);
+console.log("Últimos valores persistentes: zero, manutenção vencida, horímetro, N/D e frescor: OK");

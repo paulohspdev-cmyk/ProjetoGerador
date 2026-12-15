@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## Semântica de leituras persistentes nos cards (15/12/2026)
+
+Domínio semântica: helper dedicado exclusivamente a combustível, manutenção e horímetro, exige valor numérico com evidência de última leitura; mantém cores neutras e autonomia indisponível quando combustível antigo. Guardas de métricas atuais e comando intactos. Teste fe-offline-nd-regression aprovado e check funcional local aprovado. Rollback por revert; sem mudança de layout ou schema.
+
 ## Portal: últimas leituras autorizadas (15/12/2026)
 
 Domínio API: permitir somente combustível, manutenção e horímetro marcados como last-known de geradores com locação vigente; não expor RPM antigo, histórico, inventário ou capacidades. Regressão customer_access passou localmente em banco isolado. Rollback por revert, sem schema. VM ainda sem esta revisão.
