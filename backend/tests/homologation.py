@@ -215,3 +215,9 @@ _f10_subprocess.run(
     [_f10_sys.executable, str(Path(__file__).with_name("g246_amf9.py"))],
     check=True, timeout=60,
 )
+
+# IG4 200: extensão documental, sem promover canais a validados em campo.
+_f10_subprocess.run(
+    [_f10_sys.executable, str(Path(__file__).with_name("ig4_extended_telemetry.py"))],
+    check=True, timeout=60,
+)
