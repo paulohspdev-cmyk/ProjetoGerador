@@ -12,6 +12,7 @@ import {
 import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
+import { CustomerGenerators } from "@/features/generators/CustomerGenerators";
 import { AppSidebar } from "@/layout/AppSidebar";
 import { LayoutProvider } from "@/layout/LayoutContext";
 import { ThemeProvider, themeInitScript } from "@/layout/ThemeProvider";
@@ -167,7 +168,12 @@ function AppShell() {
     );
   }
 
+  if (pathname.replace(/\/$/, "") === "/cliente") {
+    if (!user) return <Outlet />;
+    if (user.role !== "cliente") return <Navigate to="/" />;
+  }
   if (!user) return <Navigate to="/login" />;
+  if (user.role === "cliente") return <CustomerGenerators key={user.id} />;
 
   return (
     <GeneratorsProvider>
