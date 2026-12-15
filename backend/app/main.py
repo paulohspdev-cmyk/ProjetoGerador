@@ -20,6 +20,7 @@ from .auth import (
     hash_password,
     public_user,
     VALID_ROLES,
+    require,
     require_admin,
     require_audit,
     require_create,
@@ -402,7 +403,7 @@ def users_create(payload: UserCreate, user: dict = Depends(require_manage_users)
     if payload.role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail="Perfil inválido")
     try:
-        created = db.create_user({"name": payload.name, "email": payload.email, "password_hash": hash_password(payload.password), "role": payload.role, "active": True}, actor=actor(user))
+        created = db.create_user({"name": payload.name, "email": payload.email, "password_hash": hash_password(payload.password), "role": payload.role, "rentals": payload.rentals, "active": True}, actor=actor(user))
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="Já existe um usuário com este e-mail") from exc
     except ValueError as exc:
@@ -478,6 +479,36 @@ def _approved_modem_for_reverse_port(remote_port: int) -> dict | None:
             "corrija o inventário antes de cadastrar o gerador"
         )
     return matches[0] if matches else None
+
+@app.get("/api/customer/generators")
+def customer_generators(response: Response, user: dict = Depends(require("view_rentals"))):
+    import time
+
+    response.headers["Cache-Control"] = "private, no-store"
+    today = format_local(time.time(), "%Y-%m-%d")
+    rentals = db.rentals_for(user["id"])
+    allowed = {gid for gid, end in rentals.items() if today and end >= today}
+    if not allowed:
+        return []
+    # Nunca enviar inventário, rede, dados de outros clientes ou histórico anterior.
+    result = []
+    for item in live_generators():
+        if item["id"] not in allowed:
+            continue
+        stale = set(item.get("staleMetrics") or [])
+        metrics = item.get("metrics") or {}
+        keys = ("fuel_level", "run_hours", "frequency", "power_kw", "rpm",
+                "voltage_l1", "voltage_l2", "voltage_l3", "current_l1", "current_l2", "current_l3")
+        fresh = item.get("communicating") and not item.get("telemetryStale")
+        result.append({
+            "tag": item["tag"],
+            "endDate": rentals[item["id"]],
+            "communication": item.get("communication"),
+            "alarms": item.get("alarms") if fresh and not stale.intersection({"alarm_count", "alarm_active"}) else None,
+            "metrics": {k: metrics.get(k) if fresh and k not in stale else None for k in keys},
+        })
+    return result
+
 
 @app.get("/api/generators")
 def generators_list(user: dict = Depends(require_view)):
