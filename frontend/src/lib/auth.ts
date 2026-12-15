@@ -1,4 +1,4 @@
-export type UserRole = "administrador" | "operador" | "cadastro" | "visualizacao";
+export type UserRole = "administrador" | "operador" | "cadastro" | "visualizacao" | "cliente";
 
 export type Permission = "view" | "operate" | "create" | "edit" | "remove" | "manageUsers";
 
@@ -7,6 +7,7 @@ export type AppUser = {
   name: string;
   email: string;
   role: UserRole;
+  rentals?: Record<string, string>;
   active: boolean;
   lastAccess: string | null;
   twoFactorEnabled: boolean;
@@ -17,6 +18,7 @@ export const ROLE_LABEL: Record<UserRole, string> = {
   operador: "Operador",
   cadastro: "Cadastro",
   visualizacao: "Visualização",
+  cliente: "Cliente",
 };
 
 export const ROLE_META: Array<{ id: UserRole; name: string; perms: string }> = [
@@ -37,6 +39,12 @@ export const ROLE_META: Array<{ id: UserRole; name: string; perms: string }> = [
     name: "Cadastro",
     perms:
       "Visualizar e cadastrar/editar equipamentos. Sem comandos industriais e sem gestão de usuários.",
+  },
+  {
+    id: "cliente",
+    name: "Cliente",
+    perms:
+      "Somente leitura dos geradores selecionados até o fim de cada locação. Sem seleção, nenhum gerador fica visível.",
   },
   {
     id: "visualizacao",
@@ -67,6 +75,14 @@ export const ROLE_PERMS: Record<UserRole, Record<Permission, boolean>> = {
     operate: false,
     create: true,
     edit: true,
+    remove: false,
+    manageUsers: false,
+  },
+  cliente: {
+    view: false,
+    operate: false,
+    create: false,
+    edit: false,
     remove: false,
     manageUsers: false,
   },

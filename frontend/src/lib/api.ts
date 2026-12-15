@@ -34,8 +34,15 @@ export type CreateGeneratorPayload = {
   fuelCapacityLiters?: number | undefined;
   powerTopology?: "auto" | "mains_genset" | "genset_only" | undefined;
 };
-export type UserCreatePayload = { name: string; email: string; password: string; role: UserRole };
+export type UserCreatePayload = {
+  rentals?: Record<string, string>;
+  name: string;
+  email: string;
+  password: string;
+  role: UserRole;
+};
 export type UserUpdatePayload = {
+  rentals?: Record<string, string>;
   name?: string | undefined;
   password?: string | undefined;
   role?: UserRole | undefined;
