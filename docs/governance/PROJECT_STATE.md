@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## InteliGen 200 — PF por fase e manutenção 2/3 (15/12/2026)
+
+Base e9f23559 conferida na VM. Branch `fix/ig200-documented-telemetry`, domínio pack IG200. Mapa do próprio archive: PF 1032–1034 e manutenção 1242–1243; os dois últimos já eram consultados no XML mas não vinculados. Cinco canais documentais novos, template próprio com os grupos anteriores inalterados, contratos de comando intactos. Requer integração prévia de `fix/rapid-dplus-card-history` (validação PF e limites modbusMapping) e CI. Teste `ig200_extended_telemetry.py`, schema e alcance CI aprovados. Nenhum campo novo marcado como validado em campo. Conferir export por equipamento, firmware e visor; reconciliar um por vez com journal/backup e preservar CnlNum e histórico. Rollback via restore do reconcile e revert; sem deploy, alteração de topologia ou comandos industriais.
+
 ## G-246 — D+ no card e no histórico (15/12/2026)
 
 Base e9f23559 conferida na VM. Branch `fix/rapid-dplus-card-history`, domínio Rapid. O binding/pack existente publica `dplus_voltage`, mas o card pede `alternator_voltage`. Alias restrito ao modelo específico, reutilizando CnlNum e unidade/carimbo/estado originais sem substituir canal canônico existente, nem declarar N/D como zero. A consulta de tendência aplica também limites físicos documentados e PF adimensional por fase; considera `modbusMapping` quando `mapping` não existe. Testes `rapid_dplus_alias.py` e `rapid_overlay_resilience.py` aprovados localmente; sem mudança no cadastro, canal, template, comando ou produção. Rollback por revert. Próximo passo: CI e deploy revisado; após isso comparar o valor D+ com o visor do G-246 e confirmar histórico. Não altera a topologia sem rede.

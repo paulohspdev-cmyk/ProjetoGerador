@@ -25,6 +25,7 @@ Toda correção deve acrescentar ou reforçar uma linha desta matriz.
 | CMD-007 | Timeout | executor usa timeout/feedback do Controller Pack | teste pack x executor |
 | DSE-001 | DSE | página 16/key disponível não prova ação física | backend |
 | DSE-002 | DSE | Panel Lock/Protected Start/permissivos geram falha clara sem falso sucesso | fixture + backend |
+| IG2-002 | Controller Pack IG200 | PF por fase e manutenção 2/3 do export sem alteração de comandos ou canais anteriores | `backend/tests/ig200_extended_telemetry.py` + campo antes de reconcile |
 | IG2-001 | IG200 | START/STOP exigem feedback homologado | backend + campo quando aplicável |
 | IG4-001 | IG4 | START exige retorno + Running/RPM dentro do timeout do pack | backend |
 | RAP-001 | Rapid | canal inexistente = N/D, nunca valor fabricado | backend/frontend |
