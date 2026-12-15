@@ -83,7 +83,9 @@ function MobileRow({ items }: { items: Generator[] }) {
           ],
           [
             "Combustível",
-            telemetry.fuel == null ? "N/D" : `${fmt(telemetry.fuel, 0)} ${telemetry.fuelUnit}`,
+            telemetry.fuel == null
+              ? "N/D"
+              : `${fmt(telemetry.fuel, 0)} ${telemetry.fuelUnit}${telemetry.lastKnown.fuel ? "*" : ""}`,
             toneTextClass(telemetry.tones.fuel),
           ],
           [
@@ -93,10 +95,18 @@ function MobileRow({ items }: { items: Generator[] }) {
           ],
           [
             "Manutenção",
-            telemetry.maintenance == null ? "N/D" : `${fmt(telemetry.maintenance, 0)} h`,
+            telemetry.maintenance == null
+              ? "N/D"
+              : `${fmt(telemetry.maintenance, 0)} h${telemetry.lastKnown.maintenance ? "*" : ""}`,
             toneTextClass(telemetry.tones.maintenance),
           ],
-          ["Horímetro", telemetry.runHours == null ? "N/D" : `${fmt(telemetry.runHours)} h`, ""],
+          [
+            "Horímetro",
+            telemetry.runHours == null
+              ? "N/D"
+              : `${fmt(telemetry.runHours)} h${telemetry.lastKnown.runHours ? "*" : ""}`,
+            "",
+          ],
         ] as const;
 
         return (
@@ -117,7 +127,10 @@ function MobileRow({ items }: { items: Generator[] }) {
               />
             </div>
 
-            <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
+            <dl
+              title="* Última leitura disponível"
+              className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]"
+            >
               {details.map(([label, value, tone]) => (
                 <div key={label}>
                   <dt className="text-muted-foreground">{label}</dt>
@@ -205,7 +218,10 @@ export function GeneratorTable({ items }: { items: Generator[] }) {
     <>
       <MobileRow items={items} />
       <div className="hidden overflow-x-auto rounded-lg border border-border bg-card xl:block">
-        <table className="w-full min-w-[2080px] border-collapse text-[11px]">
+        <table
+          title="* Última leitura disponível"
+          className="w-full min-w-[2080px] border-collapse text-[11px]"
+        >
           <thead className="sticky top-0 z-10 bg-card">
             <tr className="border-b border-border bg-secondary/60 text-[9px] uppercase tracking-wide text-muted-foreground">
               {headers.map((header) => (
@@ -273,16 +289,20 @@ export function GeneratorTable({ items }: { items: Generator[] }) {
                   <td className={cn("num px-2 py-2", toneTextClass(telemetry.tones.fuel))}>
                     {telemetry.fuel == null
                       ? "N/D"
-                      : `${fmt(telemetry.fuel, 0)} ${telemetry.fuelUnit}`}
+                      : `${fmt(telemetry.fuel, 0)} ${telemetry.fuelUnit}${telemetry.lastKnown.fuel ? "*" : ""}`}
                   </td>
                   <td className={cn("num px-2 py-2", toneTextClass(telemetry.tones.alternator))}>
                     {telemetry.alternator == null ? "N/D" : `${fmt(telemetry.alternator)} V`}
                   </td>
                   <td className={cn("num px-2 py-2", toneTextClass(telemetry.tones.maintenance))}>
-                    {telemetry.maintenance == null ? "N/D" : `${fmt(telemetry.maintenance, 0)} h`}
+                    {telemetry.maintenance == null
+                      ? "N/D"
+                      : `${fmt(telemetry.maintenance, 0)} h${telemetry.lastKnown.maintenance ? "*" : ""}`}
                   </td>
                   <td className="num px-2 py-2">
-                    {telemetry.runHours == null ? "N/D" : `${fmt(telemetry.runHours)} h`}
+                    {telemetry.runHours == null
+                      ? "N/D"
+                      : `${fmt(telemetry.runHours)} h${telemetry.lastKnown.runHours ? "*" : ""}`}
                   </td>
                   <td className="px-2 py-2">
                     <BreakerValue known={mcbKnown} closed={gen.mcb} />
