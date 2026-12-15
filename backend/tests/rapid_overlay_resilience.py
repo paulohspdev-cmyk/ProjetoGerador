@@ -319,3 +319,12 @@ _fab0123 = _subprocess.run(
 )
 assert _fab0123.returncode == 0, _fab0123.stdout
 print("DSE comunicando com alarme explicado (FAB-0123): OK")
+
+# G-246: reuse D+ source for the canonical alternator card and history.
+_f10_alias = _subprocess.run(
+    [_sys.executable, str(Path(__file__).with_name("rapid_dplus_alias.py"))],
+    cwd=Path(__file__).resolve().parents[1], env=_env, stdout=_subprocess.PIPE,
+    stderr=_subprocess.STDOUT, text=True, timeout=60, check=False,
+)
+assert _f10_alias.returncode == 0, _f10_alias.stdout
+print(_f10_alias.stdout.strip())

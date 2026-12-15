@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## G-246 — D+ no card e no histórico (15/12/2026)
+
+Base e9f23559 conferida na VM. Branch `fix/rapid-dplus-card-history`, domínio Rapid. O binding/pack existente publica `dplus_voltage`, mas o card pede `alternator_voltage`. Alias restrito ao modelo específico, reutilizando CnlNum e unidade/carimbo/estado originais sem substituir canal canônico existente, nem declarar N/D como zero. A consulta de tendência aplica também limites físicos documentados e PF adimensional por fase; considera `modbusMapping` quando `mapping` não existe. Testes `rapid_dplus_alias.py` e `rapid_overlay_resilience.py` aprovados localmente; sem mudança no cadastro, canal, template, comando ou produção. Rollback por revert. Próximo passo: CI e deploy revisado; após isso comparar o valor D+ com o visor do G-246 e confirmar histórico. Não altera a topologia sem rede.
+
 ## G-246 — correção para rede da rua (15/12/2026)
 
 Base e9f23559 conferida na VM. Por confirmação do proprietário, somente G-246 alterado no cadastro de `genset_only` para `mains_genset` com transação auditada; quick_check ok; outros 22 preservados. Leitura única FC03 1029–1036 no G-246 confirmou frequência 60 Hz, 126/125/126 V LN, 217/218/217 V LL, bateria 14,2 V. Branch `fix/g246-mains-readonly`, domínio pack G-246: 32 → 39 canais, template próprio preservando grupos anteriores e sem comandos. Evidência em `controllers/production/comap/intelilite4-amf9/MAINS_READ_EVIDENCE_2026-12-15.md`. Teste `backend/tests/g246_amf9.py` com escala, schema e XML aprovado. Próximo passo após revisão/checks: instalação e reconcile direcionado ao G-246 com backup/journal, conferir aquisição contínua e visor; rollback do perfil sem desfazer cadastro verdadeiro da rede. Não alterar comandos, demais devices ou histórico. Até então, topologia está em produção, mas canais adicionais não estão provisionados.
