@@ -38,11 +38,13 @@ function Metric({
   label,
   value,
   tone,
+  lastKnown,
 }: {
   icon: ReactNode;
   label: string;
   value: string;
   tone?: string;
+  lastKnown?: boolean;
 }) {
   return (
     <div className="compact-card__metric flex min-w-0 items-center gap-0.5 text-[9px] leading-none">
@@ -50,7 +52,13 @@ function Metric({
         {icon}
       </span>
       <span className="min-w-0 flex-1 truncate text-muted-foreground">{label}</span>
-      <span className={cn("num shrink-0 font-semibold", tone ?? "text-foreground")}>{value}</span>
+      <span
+        className={cn("num shrink-0 font-semibold", tone ?? "text-foreground")}
+        title={lastKnown ? "Última leitura disponível" : undefined}
+      >
+        {value}
+        {lastKnown ? "*" : ""}
+      </span>
     </div>
   );
 }
@@ -367,6 +375,7 @@ export function CompactCard({ gen }: { gen: Generator }) {
               icon={<Fuel className="size-2.5" />}
               label="Fuel Level"
               value={formatUnit(fuel, fuelUnit || "%", 0)}
+              lastKnown={telemetry.lastKnown.fuel}
             />
             <Metric
               icon={<Battery className="size-2.5" />}
@@ -382,11 +391,13 @@ export function CompactCard({ gen }: { gen: Generator }) {
               icon={<Clock3 className="size-2.5" />}
               label="Run Hours"
               value={formatUnit(runHours, "h", 1)}
+              lastKnown={telemetry.lastKnown.runHours}
             />
             <Metric
               icon={<Wrench className="size-2.5" />}
               label="Maintenance"
               value={formatUnit(maintenance, "h", 0)}
+              lastKnown={telemetry.lastKnown.maintenance}
             />
             <Metric
               icon={<Fuel className="size-2.5" />}
