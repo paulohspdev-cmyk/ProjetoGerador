@@ -1,12 +1,13 @@
 import { type FormEvent, useMemo, useState } from "react";
 import { Copy, ShieldCheck, UserCog, Users } from "lucide-react";
 
+import { RentalSelector } from "./RentalSelector";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { rcApi } from "@/lib/api";
 import { ROLE_LABEL, ROLE_META, type AppUser, type UserRole } from "@/lib/auth";
 import { ActionBtn, Panel, Pill, ScadaTable, ScreenBody, Stats } from "./kit";
 
-const roles: UserRole[] = ["administrador", "operador", "cadastro", "visualizacao"];
+const roles: UserRole[] = ["administrador", "operador", "cadastro", "visualizacao", "cliente"];
 
 export function UsersV3Screen() {
   const {
@@ -20,6 +21,7 @@ export function UsersV3Screen() {
     updateUser,
     removeUser,
   } = useAuth();
+  const [rentals, setRentals] = useState<Record<string, string>>({});
   const [editing, setEditing] = useState<AppUser | null>(null);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -125,6 +127,7 @@ export function UsersV3Screen() {
   const selectedRole = ROLE_META.find((item) => item.id === role);
 
   const reset = () => {
+    setRentals({});
     setEditing(null);
     setName("");
     setEmail("");
@@ -134,6 +137,7 @@ export function UsersV3Screen() {
   };
 
   const beginEdit = (item: AppUser) => {
+    setRentals(item.rentals ?? {});
     setEditing(item);
     setName(item.name);
     setEmail(item.email);
@@ -151,7 +155,13 @@ export function UsersV3Screen() {
     setMessage("");
     try {
       if (editing) {
-        const patch: { name: string; role: UserRole; password?: string } = {
+        const patch: {
+          name: string;
+          role: UserRole;
+          password?: string;
+          rentals?: Record<string, string>;
+        } = {
+          ...(role === "cliente" ? { rentals } : {}),
           name: name.trim(),
           role,
         };
@@ -165,7 +175,13 @@ export function UsersV3Screen() {
         reset();
         return;
       }
-      const result = await createUser({ name: name.trim(), email: email.trim(), password, role });
+      const result = await createUser({
+        name: name.trim(),
+        email: email.trim(),
+        password,
+        role,
+        ...(role === "cliente" ? { rentals } : {}),
+      });
       if (result) {
         setError(result);
         return;
@@ -420,6 +436,8 @@ export function UsersV3Screen() {
               </select>
             </label>
           </div>
+
+          {role === "cliente" && <RentalSelector rentals={rentals} setRentals={setRentals} />}
 
           {selectedRole && (
             <p className="rounded-lg border border-border bg-background/35 px-3 py-2 text-xs text-muted-foreground">
