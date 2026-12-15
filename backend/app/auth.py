@@ -23,6 +23,7 @@ ROLE_PERMISSIONS = {
     "operador": {"view", "operate"},
     "cadastro": {"view", "create", "edit"},
     "visualizacao": {"view"},
+    "cliente": {"view_rentals"},
 }
 
 VALID_ROLES = frozenset(ROLE_PERMISSIONS)
@@ -111,13 +112,14 @@ def two_factor_enabled(user: dict) -> bool:
     return bool(item and item.get("enabled"))
 
 
-def public_user(user: dict) -> dict:
+def public_user(user: dict, *, include_rentals=False) -> dict:
     last_access = user.get("last_access")
     return {
         "id": user["id"],
         "name": user["name"],
-        "email": user["email"],
+        "email": "" if user["role"] == "cliente" else user["email"],
         "role": user["role"],
+        **({"rentals": db.rentals_for(user["id"])} if include_rentals and user["role"] == "cliente" else {}),
         "active": bool(user.get("active")),
         # FAB-0126 (13): fuso da operação, não o do servidor (UTC).
         "lastAccess": format_local(last_access) if last_access else None,
