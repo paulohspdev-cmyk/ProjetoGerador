@@ -808,6 +808,22 @@ def _downsample_points(points: list[dict], max_points: int = 2000) -> list[dict]
     return [points[index] for index in indexes]
 
 
+def _display_metric_alias(generator, configured):
+    """The G-246 export names the D+ input differently from the other ComAp packs.
+
+    Expose the same reading under the card contract without allocating another
+    Rapid channel or overwriting a genuinely configured alternator reading.
+    """
+    if (
+        str(generator.get("controller_model") or "").strip().casefold()
+        == "intelilite 4 amf 9 (g-246)"
+        and "dplus_voltage" in configured
+        and "alternator_voltage" not in configured
+    ):
+        return {"alternator_voltage": "dplus_voltage"}
+    return {}
+
+
 def trend_for_generator(generator, metric, hours=24, archive_bit=1):
     hours = max(1, min(int(hours), 24 * 31))
     archive_bit = int(archive_bit)
@@ -817,7 +833,9 @@ def trend_for_generator(generator, metric, hours=24, archive_bit=1):
     binding = binding_for(generator, load_bindings())
     if not binding:
         raise ValueError("Gerador sem vínculo no motor de telemetria")
-    channel_cfg = (binding.get("channels") or {}).get(metric)
+    channels = binding.get("channels") or {}
+    source_metric = _display_metric_alias(generator, channels).get(metric, metric)
+    channel_cfg = channels.get(source_metric)
     if not channel_cfg or "cnl" not in channel_cfg:
         available = ", ".join(sorted((binding.get("channels") or {}).keys()))
         raise ValueError(f"Métrica não disponível neste Controller Pack. Disponíveis: {available}")
@@ -861,13 +879,13 @@ def trend_for_generator(generator, metric, hours=24, archive_bit=1):
         if not item.get("defined"):
             continue
         raw_value = item.get("val", 0)
-        if _is_undefined_raw(generator, metric, raw_value):
+        if _is_undefined_raw(generator, source_metric, raw_value):
             continue
         try:
             value = float(raw_value) * scale
         except (TypeError, ValueError, OverflowError):
             continue
-        if not math.isfinite(value):
+        if not math.isfinite(value) or not _metric_value_in_documented_range(generator, source_metric, value):
             continue
         points.append(
             {
@@ -898,13 +916,16 @@ def available_metrics(generator):
     binding = binding_for(generator, load_bindings())
     if not binding:
         return []
+    channels = dict(binding.get("channels") or {})
+    for alias, source in _display_metric_alias(generator, channels).items():
+        channels[alias] = channels[source]
     return [
         {
             "key": key,
             "cnl": int(cfg["cnl"]),
             "scale": float(cfg.get("scale", 1.0)),
         }
-        for key, cfg in (binding.get("channels") or {}).items()
+        for key, cfg in channels.items()
         if "cnl" in cfg
     ]
 
@@ -981,8 +1002,10 @@ def _metric_value_in_documented_range(generator, key: str, value: float) -> bool
     These are validity bounds for the mapped register, not tank capacity or
     protection setpoints.
     """
+    if key in {"power_factor", "power_factor_l1", "power_factor_l2", "power_factor_l3", "mains_power_factor", "bus_power_factor"} and not -1.001 <= value <= 1.001:
+        return False
     pack = _pack(generator)
-    registers = ((pack or {}).get("mapping") or {}).get("registers") or {}
+    registers = ((pack or {}).get("mapping") or (pack or {}).get("modbusMapping") or {}).get("registers") or {}
     spec = registers.get(key) if isinstance(registers, dict) else None
     if not isinstance(spec, dict):
         return True
@@ -1323,6 +1346,25 @@ def _frontend_generator(
     configured_metrics = sorted(set(configured_metrics or []))
     stale_metrics = sorted(set(stale_metrics or []))
     units = _metric_units(generator, configured_metrics)
+    aliases = _display_metric_alias(generator, configured_metrics)
+    if aliases:
+        values = dict(values)
+        metric_at = dict(metric_at or {})
+        for alias, source in aliases.items():
+            configured_metrics.append(alias)
+            if source in units:
+                units[alias] = units[source]
+            if source in values:
+                values[alias] = values[source]
+                if source in metric_at:
+                    metric_at[alias] = metric_at[source]
+                if source in defined_metrics:
+                    defined_metrics.append(alias)
+                if source in stale_metrics:
+                    stale_metrics.append(alias)
+        configured_metrics.sort()
+        defined_metrics.sort()
+        stale_metrics.sort()
     live_nominal_power = (
         _positive_finite_number(values.get("nominal_power_kw"))
         if not telemetry_stale and "nominal_power_kw" in defined_metrics

@@ -30,6 +30,7 @@ Toda correção deve acrescentar ou reforçar uma linha desta matriz.
 | RAP-001 | Rapid | canal inexistente = N/D, nunca valor fabricado | backend/frontend |
 | RAP-002 | Rapid | binding runtime deve corresponder ao cadastro | backend |
 | RAP-003 | Rapid | conjunto de canais do binding corresponde ao pack | checker read-only + smoke |
+| RAP-005 | Rapid | D+ de G-246 aparece na métrica canônica preservando CnlNum, carimbo, frescor e validade; PF por fase limitado | `backend/tests/rapid_dplus_alias.py` |
 | AMF9-002 | Pack G-246 | sete canais de rede FC03 do export corroborados pela leitura de campo; 32 anteriores preservados, nenhuma escrita | `backend/tests/g246_amf9.py` + conferência após reconcile |
 | RAP-004 | Rapid | reconcile possui dry-run antes de mutação | teste de provisionamento |
 | DEP-001 | Deploy | alteração só de UI não derruba sessão reverse TCP | teste de deploy |
