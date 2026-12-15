@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## G-246 — correção para rede da rua (15/12/2026)
+
+Base e9f23559 conferida na VM. Por confirmação do proprietário, somente G-246 alterado no cadastro de `genset_only` para `mains_genset` com transação auditada; quick_check ok; outros 22 preservados. Leitura única FC03 1029–1036 no G-246 confirmou frequência 60 Hz, 126/125/126 V LN, 217/218/217 V LL, bateria 14,2 V. Branch `fix/g246-mains-readonly`, domínio pack G-246: 32 → 39 canais, template próprio preservando grupos anteriores e sem comandos. Evidência em `controllers/production/comap/intelilite4-amf9/MAINS_READ_EVIDENCE_2026-12-15.md`. Teste `backend/tests/g246_amf9.py` com escala, schema e XML aprovado. Próximo passo após revisão/checks: instalação e reconcile direcionado ao G-246 com backup/journal, conferir aquisição contínua e visor; rollback do perfil sem desfazer cadastro verdadeiro da rede. Não alterar comandos, demais devices ou histórico. Até então, topologia está em produção, mas canais adicionais não estão provisionados.
+
 ## Semântica de leituras persistentes nos cards (15/12/2026)
 
 Domínio semântica: helper dedicado exclusivamente a combustível, manutenção e horímetro, exige valor numérico com evidência de última leitura; mantém cores neutras e autonomia indisponível quando combustível antigo. Guardas de métricas atuais e comando intactos. Teste fe-offline-nd-regression aprovado e check funcional local aprovado. Rollback por revert; sem mudança de layout ou schema.
