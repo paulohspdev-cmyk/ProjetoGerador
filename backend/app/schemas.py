@@ -9,10 +9,16 @@ class LoginRequest(BaseModel):
     otp: str | None = Field(default=None, min_length=6, max_length=8)
 
 
+class CustomerLogin(BaseModel):
+    tag: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=256)
+    otp: str | None = Field(default=None, min_length=6, max_length=8)
+
+
 class UserCreate(BaseModel):
     rentals: dict[str, str] = Field(default_factory=dict)
     name: str = Field(min_length=2, max_length=120)
-    email: str = Field(min_length=3, max_length=254)
+    email: str = Field(default="", max_length=254)
     password: str = Field(min_length=8, max_length=256)
     role: str = Field(default="visualizacao")
 

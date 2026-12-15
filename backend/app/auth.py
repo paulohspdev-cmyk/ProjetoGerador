@@ -117,7 +117,7 @@ def public_user(user: dict, *, include_rentals=False) -> dict:
     return {
         "id": user["id"],
         "name": user["name"],
-        "email": user["email"],
+        "email": "" if user["role"] == "cliente" else user["email"],
         "role": user["role"],
         **({"rentals": db.rentals_for(user["id"])} if include_rentals and user["role"] == "cliente" else {}),
         "active": bool(user.get("active")),

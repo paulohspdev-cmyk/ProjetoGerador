@@ -45,10 +45,16 @@ for i in (1, 2):
         listen_port=502, modbus_unit=1))
     items.append(dict(id=gid, tag=f"TEST{i}", ip="privado", communicating=True,
                       metrics={"rpm": 1200, "secret": 123, "power_kw": 10}, staleMetrics=["power_kw"]))
-    res = manager.post("/api/users", json=dict(name=f"Locador {i}", email=f"c{i}@test.com",
+    res = manager.post("/api/users", json=dict(name=f"Locador {i}",
         password="Exemplo!1234", role="cliente", rentals={gid: today}))
     assert res.status_code == 201, res.text
-    clients.append((res.json()["id"], session(res.json()["id"])))
+    client = TestClient(main.app, base_url="https://testserver")
+    credentials = dict(tag=f"test{i}", password="Exemplo!1234")
+    login = "/api/auth/login/customer"
+    assert client.post(login, json={**credentials, "password":"incorreta"}).status_code == 401
+    assert client.post(login, json=credentials).status_code == 200
+    assert client.get("/api/auth/me").json()["email"] == ""
+    clients.append((res.json()["id"], client))
 
 url = "/api/customer/generators"
 with patch.object(main, "live_generators", return_value=items):
@@ -63,11 +69,18 @@ with patch.object(main, "live_generators", return_value=items):
             assert client.get("/api/" + path).status_code == 403, path
         assert client.patch("/api/users/" + uid, json={"role": "administrador"}).status_code == 403
     path = "/api/users/" + uid
+    assert manager.patch(path, json={"rentals":{"g1":today}}).status_code == 422
+    first = "/api/users/" + clients[0][0]
+    assert manager.patch(first, json={"active":False}).status_code == 200
+    assert clients[0][1].get(url).status_code == 401
     for rentals, count in [({"g1": today, "g2": today}, 2), ({"g1": "2000-01-01"}, 0), ({}, 0)]:
         assert manager.patch(path, json={"rentals": rentals}).status_code == 200
         assert len(client.get(url).json()) == count
     assert manager.patch(path, json={"rentals": {"g1": today, "bad": today}}).status_code == 422
     assert not client.get(url).json()
-    assert manager.patch(path, json={"role": "visualizacao"}).status_code == 200
+    assert client.post(login, json=credentials).status_code == 401
+    assert manager.patch(path, json={"role": "visualizacao"}).status_code == 422
+    assert manager.patch(path, json={"rentals":{"g2":today}, "password":"Substituida123"}).status_code == 200
+    assert client.post(login, json=credentials).status_code == 401
     assert client.get("/api/generators").status_code == 401
-print("OK: migração, isolamento, escopo múltiplo, expiração, revogação e troca de perfil")
+print("OK: migração, isolamento, escopo múltiplo, expiração, revogação e troca de senha")

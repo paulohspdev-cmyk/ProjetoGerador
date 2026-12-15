@@ -75,7 +75,7 @@ from .rapid import (
 )
 from .production_guard import validate_production_runtime
 from .reporting import generate_report, safe_report_artifact_path
-from .schemas import CommandRequest, GeneratorCreate, GeneratorUpdate, LoginRequest, UserCreate, UserUpdate
+from .schemas import CustomerLogin, CommandRequest, GeneratorCreate, GeneratorUpdate, LoginRequest, UserCreate, UserUpdate
 from .security_service import begin_login, finish_login, totp_required, verify_user_totp
 
 
@@ -351,15 +351,24 @@ def system_health(user: dict = Depends(require_view)):
 
 @app.post("/api/auth/login")
 def auth_login(payload: LoginRequest, request: Request, response: Response):
-    login, allowed, retry = begin_login(payload.email, request, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
+    return _login(payload, request, response, payload.email, False)
+
+
+@app.post("/api/auth/login/customer")
+def customer_login(payload: CustomerLogin, request: Request, response: Response):
+    return _login(payload, request, response, db.customer_login_email(payload.tag), True)
+
+
+def _login(payload, request, response, identifier, customer):
+    login, allowed, retry = begin_login(identifier or "cliente:" + payload.tag.strip().lower(), request, LOGIN_MAX_FAILURES, LOGIN_LOCK_SECONDS)
     if not allowed:
         raise HTTPException(status_code=429, detail="Muitas tentativas. Tente novamente mais tarde.", headers={"Retry-After": str(retry)})
 
-    user = authenticate(payload.email, payload.password)
-    if not user:
+    user = authenticate(identifier, payload.password) if identifier else None
+    if not user or (user["role"] == "cliente") != customer:
         finish_login(login, ok=False)
-        db.add_audit(payload.email.strip().lower(), "login_failed", "session", "-", "credenciais inválidas")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="E-mail ou senha inválidos")
+        db.add_audit((identifier or "cliente").strip().lower(), "login_failed", "session", "-", "credenciais inválidas")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Gerador ou senha inválidos" if customer else "E-mail ou senha inválidos")
 
     if totp_required(user) and not verify_user_totp(user, payload.otp):
         finish_login(login, ok=False)
@@ -402,8 +411,15 @@ def users_list(user: dict = Depends(require_manage_users)):
 def users_create(payload: UserCreate, user: dict = Depends(require_manage_users)):
     if payload.role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail="Perfil inválido")
+    email = payload.email.strip()
+    if payload.role == "cliente":
+        if not payload.rentals:
+            raise HTTPException(status_code=422, detail="Selecione ao menos um gerador")
+        email = f"cliente-{uuid.uuid4().hex}@portal.invalid"
+    elif len(email) < 3:
+        raise HTTPException(status_code=422, detail="Informe o e-mail")
     try:
-        created = db.create_user({"name": payload.name, "email": payload.email, "password_hash": hash_password(payload.password), "role": payload.role, "rentals": payload.rentals, "active": True}, actor=actor(user))
+        created = db.create_user({"name": payload.name, "email": email, "password_hash": hash_password(payload.password), "role": payload.role, "rentals": payload.rentals, "active": True}, actor=actor(user))
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail="Já existe um usuário com este e-mail") from exc
     except ValueError as exc:
@@ -419,6 +435,8 @@ def users_update(user_id: str, payload: UserUpdate, user: dict = Depends(require
     patch = payload.model_dump(exclude_unset=True)
     new_role = patch.get("role", target["role"])
     new_active = patch.get("active", target["active"])
+    if (target["role"] == "cliente") != (new_role == "cliente"):
+        raise HTTPException(status_code=422, detail="Crie uma conta separada para o acesso de cliente")
     if new_role not in VALID_ROLES:
         raise HTTPException(status_code=422, detail="Perfil inválido")
     if target["role"] == "administrador" and db.count_active_admins() <= 1 and (new_role != "administrador" or new_active is False):
