@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## Navegação do repositório (15/12/2026)
+
+O [índice](../README.md) reúne os guias de sistema, operação e desenvolvimento extraídos da página inicial. Conferir links e integridade dos três guias ao revisar o PR. Para voltar ao formato anterior, reverta o commit de documentação. Os caminhos de execução e a VM permanecem intactos.
+
 ## Organização do Git (15/12/2026)
 
 Apenas main permanente. Consultar o [inventário e instruções de recuperação](BRANCH_INVENTORY_2026-12-15.md) antes de refazer trabalho. Foram verificadas 345 tags antes e depois da remoção das referências antigas. O workflow cleanup-merged.yml cuida dos próximos merges. Validar a limpeza após o primeiro PR e conferir se o SHA não mudou. Reversão por tag para branches antigas ou reversão do workflow para suspender a automação. Sem deploy ou mudança no funcionamento dos geradores.
