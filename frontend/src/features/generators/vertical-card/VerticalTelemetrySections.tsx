@@ -140,9 +140,11 @@ export type GeneratorAlarmRow = {
 };
 
 export function VerticalTables({
+  unavailable = false,
   electricalRows,
   alarms,
 }: {
+  unavailable?: boolean;
   electricalRows: ElectricalRow[];
   alarms: GeneratorAlarmRow[];
 }) {
@@ -175,12 +177,14 @@ export function VerticalTables({
       <div className="vref-alarms" aria-label="Alarmes do gerador">
         <div className="vref-alarms-heading">
           <h4>ALARMES</h4>
-          <span className={alarms.length ? "is-active" : "is-clear"}>
-            {alarms.length ? String(alarms.length) : "OK"}
+          <span className={alarms.length ? "is-active" : unavailable ? "" : "is-clear"}>
+            {alarms.length ? String(alarms.length) : unavailable ? "N/D" : "OK"}
           </span>
         </div>
         {visible.length === 0 ? (
-          <div className="vref-alarm-empty">Sem alarmes ativos</div>
+          <div className="vref-alarm-empty">
+            {unavailable ? "Alarmes indisponíveis" : "Sem alarmes ativos"}
+          </div>
         ) : (
           visible.map((alarm) => (
             <div

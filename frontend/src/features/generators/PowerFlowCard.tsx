@@ -39,18 +39,7 @@ import { VerticalPowerGauge } from "./vertical-card/VerticalPowerGauge";
 import { RpmGauge } from "./RpmGauge";
 import "./vertical-card/vertical-reference-card.css";
 
-function formatNumber(value: number | null | undefined, digits = 0) {
-  if (value == null || !Number.isFinite(value)) return "—";
-  return value.toLocaleString("pt-BR", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
-}
-
-function formatUnit(value: number | null | undefined, unit: string, digits = 0) {
-  const text = formatNumber(value, digits);
-  return text === "—" ? text : text + " " + unit;
-}
+import { formatNumber, formatUnit } from "./vertical-card/cardFormat";
 
 function controllerVendor(gen: Generator) {
   const text = (
@@ -161,6 +150,29 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
   const { refresh } = useGenerators();
   const confirmCmd = useCommandGuard();
   const { alarms: industrialAlarms, error: alarmsError } = useActiveIndustrialAlarmsState();
+  return <CardView gen={gen} ops={{ can, refresh, confirmCmd, industrialAlarms, alarmsError }} />;
+}
+
+type Operations = {
+  can: (permission: "operate") => boolean;
+  refresh: () => Promise<void>;
+  confirmCmd: (label: string) => boolean;
+  industrialAlarms: IndustrialAlarm[];
+  alarmsError: string | null;
+};
+
+export function RentalCard({ gen, endDate }: { gen: Generator; endDate: string }) {
+  return <CardView gen={gen} endDate={endDate} />;
+}
+
+function CardView({ gen, ops, endDate }: { gen: Generator; ops?: Operations; endDate?: string }) {
+  const { can, refresh, confirmCmd, industrialAlarms, alarmsError } = ops ?? {
+    can: () => false,
+    refresh: async () => {},
+    confirmCmd: () => false,
+    industrialAlarms: [],
+    alarmsError: null,
+  };
   const [commandBusy, setCommandBusy] = useState<IndustrialCommandAction | null>(null);
   const [commandMessage, setCommandMessage] = useState<CardCommandFeedback | null>(null);
   useEffect(() => {
@@ -333,7 +345,11 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
     [gen, industrialAlarms],
   );
 
-  const inProgressCooldown = useCommandCooldown(gen.id, runningKnown, running);
+  const inProgressCooldown = useCommandCooldown(
+    ops ? gen.id : "rental:" + gen.tag,
+    runningKnown,
+    running,
+  );
 
   const state = generatorState(gen);
   // R94-F3: comando só com comunicação comprovada (regra única commandAvailability). O mesmo
@@ -431,9 +447,13 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         <span className={cn("vref-generator-badge", statusClass)}>G</span>
         <div className="vref-header-title">
           {/* FAB-0126 (6): título = código do cadastro (TAG); nome só como subtítulo. */}
-          <Link to="/p/geradores/$id" params={{ id: gen.id }} title={gen.controller}>
-            {gen.tag}
-          </Link>
+          {!ops ? (
+            <strong>{gen.tag}</strong>
+          ) : (
+            <Link to="/p/geradores/$id" params={{ id: gen.id }} title={gen.controller}>
+              {gen.tag}
+            </Link>
+          )}
           {gen.name?.trim() && gen.name.trim() !== gen.tag ? (
             <small className="vref-header-name" title={gen.name}>
               {gen.name}
@@ -470,6 +490,7 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
       </div>
 
       <VerticalPowerFlow
+        readOnly={!ops}
         hasMainsSource={hasMainsSource}
         mainsPresent={mainsPresent}
         mainsKnown={mainsKnown}
@@ -492,51 +513,59 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
         onCommand={(action) => void runCommand(action)}
       />
 
-      <VerticalControls
-        gen={gen}
-        dse={dse}
-        modeKnown={modeKnown}
-        canOperate={canOperate}
-        canStart={canStart}
-        canStop={canStop}
-        blockReason={commandBlockReason}
-        busy={commandBusy}
-        onCommand={(action) => void runCommand(action)}
-      />
-      {(() => {
-        const visibleFeedback =
-          commandMessage ??
-          (inProgressCooldown
-            ? { tone: "warning" as const, text: inProgressCooldown.message }
-            : null);
-        if (!visibleFeedback) return null;
-        return (
-          <p
-            role={visibleFeedback.tone === "error" ? "alert" : "status"}
-            data-command-tone={visibleFeedback.tone}
-            className={cn(
-              "vref-command-message flex items-center justify-between gap-2",
-              visibleFeedback.tone === "error"
-                ? "text-offline"
-                : visibleFeedback.tone === "warning"
-                  ? "text-alert"
-                  : "text-online",
-            )}
-          >
-            <span>{visibleFeedback.text}</span>
-            {commandMessage && visibleFeedback.tone !== "success" && (
-              <button
-                type="button"
-                onClick={() => setCommandMessage(null)}
-                aria-label="Fechar aviso de comando"
-                className="shrink-0 rounded px-1 text-xs hover:bg-white/10"
-              >
-                ×
-              </button>
-            )}
-          </p>
-        );
-      })()}
+      {!ops ? (
+        <div className="flex items-center justify-between px-3 text-xs text-slate-200">
+          <span>Somente leitura</span>
+          <b>Acesso até {endDate}</b>
+        </div>
+      ) : (
+        <VerticalControls
+          gen={gen}
+          dse={dse}
+          modeKnown={modeKnown}
+          canOperate={canOperate}
+          canStart={canStart}
+          canStop={canStop}
+          blockReason={commandBlockReason}
+          busy={commandBusy}
+          onCommand={(action) => void runCommand(action)}
+        />
+      )}
+      {ops &&
+        (() => {
+          const visibleFeedback =
+            commandMessage ??
+            (inProgressCooldown
+              ? { tone: "warning" as const, text: inProgressCooldown.message }
+              : null);
+          if (!visibleFeedback) return null;
+          return (
+            <p
+              role={visibleFeedback.tone === "error" ? "alert" : "status"}
+              data-command-tone={visibleFeedback.tone}
+              className={cn(
+                "vref-command-message flex items-center justify-between gap-2",
+                visibleFeedback.tone === "error"
+                  ? "text-offline"
+                  : visibleFeedback.tone === "warning"
+                    ? "text-alert"
+                    : "text-online",
+              )}
+            >
+              <span>{visibleFeedback.text}</span>
+              {commandMessage && visibleFeedback.tone !== "success" && (
+                <button
+                  type="button"
+                  onClick={() => setCommandMessage(null)}
+                  aria-label="Fechar aviso de comando"
+                  className="shrink-0 rounded px-1 text-xs hover:bg-white/10"
+                >
+                  ×
+                </button>
+              )}
+            </p>
+          );
+        })()}
 
       <VerticalEngine
         oil={oil}
@@ -560,7 +589,11 @@ export function PowerFlowCard({ gen }: { gen: Generator }) {
           Falha ao consultar alarmes: {alarmsError}
         </p>
       )}
-      <VerticalTables electricalRows={electricalRows} alarms={alarmRows} />
+      <VerticalTables
+        unavailable={!ops && (!online || (gen.alarms == null && !gen.alarmState))}
+        electricalRows={electricalRows}
+        alarms={alarmRows}
+      />
     </article>
   );
 }

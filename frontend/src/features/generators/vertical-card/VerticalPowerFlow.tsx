@@ -50,6 +50,7 @@ function HorizontalContact({
 
 /** MCB / GCB — caixa quadrada */
 function FlowButton({
+  readOnly,
   x,
   y,
   label,
@@ -58,6 +59,7 @@ function FlowButton({
   busy,
   onClick,
 }: {
+  readOnly: boolean;
   x: number;
   y: number;
   label: string;
@@ -66,14 +68,14 @@ function FlowButton({
   busy: boolean;
   onClick: () => void;
 }) {
-  const interactive = !disabled && !busy;
+  const interactive = !readOnly && !disabled && !busy;
   return (
     <g
       className={cn("vref-flow-svg-btn", `is-${tone}`, interactive && "is-commandable")}
       transform={`translate(${x} ${y})`}
-      role="button"
+      role={readOnly ? "img" : "button"}
       tabIndex={interactive ? 0 : undefined}
-      aria-disabled={!interactive}
+      aria-disabled={readOnly ? undefined : !interactive}
       aria-label={label}
       onClick={() => interactive && onClick()}
       onKeyDown={(event) => {
@@ -114,6 +116,7 @@ const FlowEnergy = memo(function FlowEnergy({ d, active }: { d: string; active: 
 });
 
 export function VerticalPowerFlow({
+  readOnly = false,
   hasMainsSource,
   mainsPresent,
   mainsKnown,
@@ -135,6 +138,7 @@ export function VerticalPowerFlow({
   busy,
   onCommand,
 }: {
+  readOnly?: boolean;
   hasMainsSource: boolean;
   mainsPresent: boolean;
   mainsKnown: boolean;
@@ -223,6 +227,7 @@ export function VerticalPowerFlow({
 
               <HorizontalContact x1={56} x2={76} y={y} closed={mcb} known={mcbKnown} />
               <FlowButton
+                readOnly={readOnly}
                 x={66}
                 y={y + 32}
                 label={mcbLabel}
@@ -259,6 +264,7 @@ export function VerticalPowerFlow({
 
           <HorizontalContact x1={148} x2={168} y={y} closed={gcb} known={gcbKnown} hinge="right" />
           <FlowButton
+            readOnly={readOnly}
             x={158}
             y={y + 32}
             label={gcbLabel}
