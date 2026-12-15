@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## Organização do Git (15/12/2026)
+
+Apenas main permanente. Consultar o [inventário e instruções de recuperação](BRANCH_INVENTORY_2026-12-15.md) antes de refazer trabalho. Foram verificadas 345 tags antes e depois da remoção das referências antigas. O workflow cleanup-merged.yml cuida dos próximos merges. Validar a limpeza após o primeiro PR e conferir se o SHA não mudou. Reversão por tag para branches antigas ou reversão do workflow para suspender a automação. Sem deploy ou mudança no funcionamento dos geradores.
+
 ## Nota para Claude — G-043, recuperação RTU (14/12/2026)
 
 Branch `fix/rtu-recovery-read-function`. Domínio bridge RTU. Base GitHub ce562602, VM f940cd4f. Antes da mudança, o SHA-256 de `backend/app/bridge_runtime.py` era idêntico nos dois. Esta nota registra a proposta no Git. Não comprova implantação.
