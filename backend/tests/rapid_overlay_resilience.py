@@ -139,6 +139,15 @@ try:
     assert rows[0]["definedMetrics"] == []
     assert rows[0]["telemetrySource"] == "last_known"
 
+    # Durante a primeira consulta após restart, manter apenas os três últimos
+    # valores conhecidos como stale, sem simular uma amostra atual.
+    rapid.read_channels = lambda _nums: ({}, "")
+    rows = rapid.overlay_generators([generator])
+    assert rows[0]["telemetryPending"] is True
+    assert rows[0]["definedMetrics"] == []
+    assert set(rows[0]["metrics"]) == {"fuel_level", "maintenance_hours", "run_hours"}
+    assert set(rows[0]["staleMetrics"]) == set(rows[0]["metrics"])
+
     # Ausência de `val` nunca pode virar zero físico na normalização do reader.
     parsed = rapid._parse_reader_channels(
         {"channels": [{"cnl": 1001, "defined": True, "stat": 1}]}

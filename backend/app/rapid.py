@@ -1636,7 +1636,8 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
                 fresh = {
                     key: value
                     for key, value in (snapshot.get("values") or {}).items()
-                    if _known_at(snapshot["metric_at"].get(key)) is not None
+                    if key in snapshot["defined"]
+                    and _known_at(snapshot["metric_at"].get(key)) is not None
                     and 0 <= now_epoch - snapshot["metric_at"][key] <= stale_after
                 }
                 if fresh:
@@ -1682,15 +1683,23 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
                     else "partial",
                 }
             )
-            queue_telemetry_snapshot(
-                generator["id"],
-                values,
-                defined,
-                metric_at={key: web_metric_at.get(key, web_at) for key in values},
-                updated_at=web_at,
-                persist=not ibcom_echo,
-                min_seconds=None if ibcom_echo else IBCOM_SNAPSHOT_MIN_SECONDS,
-            )
+            previous_values, _previous_defined, _previous_at = last_known()
+            display_values = {**previous_values, **values}
+            stale_metrics = sorted(set(display_values) - set(defined))
+            metric_at = {
+                key: web_metric_at.get(key, web_at) if key in values else last_known_at.get(key, UNKNOWN_METRIC_AT)
+                for key in display_values
+            }
+            if values:
+                queue_telemetry_snapshot(
+                    generator["id"],
+                    display_values,
+                    defined,
+                    metric_at=metric_at,
+                    updated_at=web_at,
+                    persist=not ibcom_echo,
+                    min_seconds=None if ibcom_echo else IBCOM_SNAPSHOT_MIN_SECONDS,
+                )
             detail_parts = []
             if web_error:
                 detail_parts.append(web_error)
@@ -1703,7 +1712,7 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
             result.append(
                 _frontend_generator(
                     generator,
-                    values,
+                    display_values,
                     "online" if controller_ok and not web_error else "partial",
                     "; ".join(detail_parts),
                     defined=defined,
@@ -1712,6 +1721,8 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
                     health=health,
                     telemetry_at=web_at,
                     telemetry_source="ibcom_web",
+                    stale_metrics=stale_metrics,
+                    metric_at=metric_at,
                 )
             )
             continue
@@ -1769,10 +1780,10 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
             # dados: fica pendente, sem valores e sem renovar frescor (lastTelemetryAt = último
             # snapshot comprovado, se houver).
             health.update({"controller": "unknown", "telemetry": "pending"})
-            _stale_values, _stale_defined, stale_at = last_known()
+            stale_values, _stale_defined, stale_at = last_known()
             row = _frontend_generator(
                 generator,
-                {},
+                stale_values,
                 "connected" if health.get("transport") == "connected" else "unknown",
                 "Aguardando verificação do coletor Rapid"
                 if collector_pending
@@ -1782,6 +1793,8 @@ def _overlay_generators_body(generators, *, ibcom_only=False):
                 binding_present=True,
                 health=health,
                 telemetry_at=stale_at,
+                stale_metrics=list(stale_values),
+                metric_at=dict(last_known_at),
             )
             row["telemetryPending"] = True
             result.append(row)

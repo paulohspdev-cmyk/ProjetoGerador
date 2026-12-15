@@ -202,7 +202,9 @@ rapid._snapshot_latest[gen["id"]] = {
 }
 row = rapid.overlay_generators([gen])[0]
 assert row["telemetrySource"] == "ibcom_web" and row["rpm"] == 1500
-assert "fuel_level" not in row["definedMetrics"] and row["fuelLevel"] is None, row["metrics"]
+assert "fuel_level" not in row["definedMetrics"] and row["fuelLevel"] == 40, row["metrics"]
+assert row["metricStates"]["fuel_level"]["lastKnown"] is True
+assert row["metricStates"]["fuel_level"]["at"] == old
 rapid._snapshot_latest[gen["id"]]["metric_at"]["rpm"] = old
 row = rapid.overlay_generators([gen])[0]
 assert row["telemetrySource"] != "ibcom_web" or row["status"] != "online", row
