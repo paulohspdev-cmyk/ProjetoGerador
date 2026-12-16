@@ -34,7 +34,23 @@ def test_amf9():
             assert r["count"] == (2 if elem.attrib["type"] == "int" else 1)
             addr += r["count"]
     assert not channels
+    # Original group order and tag codes stay unchanged; the field-read group is appended.
+    original = ElementTree.parse(PACK / "DrvModbus_RC_IL4_AMF9.xml")
+    def group_specs(tree):
+        return [(g.attrib, [e.attrib for e in g]) for g in tree.findall(".//ElemGroup")]
+    assert group_specs(xml)[:-1] == group_specs(original)
+    assert len(registers) == 39
+    reference = ROOT / "controllers/lab/comap/amf-09/modbus/source-export.txt"
+    assert hashlib.sha256(reference.read_bytes()).hexdigest() == "07bb56594676bc41c072a62f7b453d99a244a82c6a39dfeadfdc72d5a39be4e8"
+    assert not pack["validation"]["field"]
     for key, address, raw, expected in [
+        ("mains_frequency", 1029, 600, 60.0),
+        ("mains_voltage_l1", 1030, 126, 126),
+        ("mains_voltage_l2", 1031, 125, 125),
+        ("mains_voltage_l3", 1032, 126, 126),
+        ("mains_voltage_l1_l2", 1033, 217, 217),
+        ("mains_voltage_l2_l3", 1034, 218, 218),
+        ("mains_voltage_l3_l1", 1035, 217, 217),
         ("battery_voltage", 1036, 123, 12.3),
         ("oil_pressure", 1038, 1, 0.1),
         ("coolant_temperature", 1039, 377, 37.7),

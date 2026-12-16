@@ -73,7 +73,14 @@
     "controller_mode_raw",
     "load_shedding_raw",
     "engine_state_raw",
-    "breaker_state_raw"
+    "breaker_state_raw",
+    "mains_frequency",
+    "mains_voltage_l1",
+    "mains_voltage_l2",
+    "mains_voltage_l3",
+    "mains_voltage_l1_l2",
+    "mains_voltage_l2_l3",
+    "mains_voltage_l3_l1"
   ],
   "metricUnits": {
     "rpm": "rpm",
@@ -93,13 +100,20 @@
     "oil_pressure": "KGF",
     "coolant_temperature": "°C",
     "fuel_level": "L",
-    "run_hours": "h"
+    "run_hours": "h",
+    "mains_frequency": "Hz",
+    "mains_voltage_l1": "V",
+    "mains_voltage_l2": "V",
+    "mains_voltage_l3": "V",
+    "mains_voltage_l1_l2": "V",
+    "mains_voltage_l2_l3": "V",
+    "mains_voltage_l3_l1": "V"
   },
   "mapping": {
     "kind": "modbus_register_export",
     "readOnly": true,
-    "sourceFile": "mapa.txt",
-    "sourceSha256": "5c16d1b508ff4e4dd962e60ff3e568f54213d2f75784bdf06e2e875a2088abd5",
+    "sourceFile": "mapa-com-rede.txt",
+    "sourceSha256": "fe09eeb6981e4729032e1c6635d8b3da4d2db80764b41ae393db2b2d6a5d6ea7",
     "readFunctions": [
       2,
       3
@@ -488,11 +502,95 @@
         ],
         "validMin": 0,
         "validMax": 12
+      },
+      "mains_frequency": {
+        "address": 1029,
+        "count": 1,
+        "type": "uint16",
+        "scale": 0.1,
+        "unit": "Hz",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 400
+      },
+      "mains_voltage_l1": {
+        "address": 1030,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l2": {
+        "address": 1031,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l3": {
+        "address": 1032,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l1_l2": {
+        "address": 1033,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l2_l3": {
+        "address": 1034,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
+      },
+      "mains_voltage_l3_l1": {
+        "address": 1035,
+        "count": 1,
+        "type": "uint16",
+        "scale": 1,
+        "unit": "V",
+        "readFunctions": [
+          3
+        ],
+        "validMin": 0,
+        "validMax": 65534
       }
     }
   },
   "rapid": {
-    "template": "controllers/production/comap/intelilite4-amf9/DrvModbus_RC_IL4_AMF9.xml",
+    "template": "controllers/production/comap/intelilite4-amf9/DrvModbus_RC_IL4_AMF9_Mains.xml",
     "driver": "DrvModbus",
     "channels": [
       {
@@ -686,6 +784,48 @@
         "tagCode": "breaker_state_raw",
         "scale": 1,
         "unit": ""
+      },
+      {
+        "key": "mains_frequency",
+        "tagCode": "mains_frequency_raw",
+        "scale": 0.1,
+        "unit": "Hz"
+      },
+      {
+        "key": "mains_voltage_l1",
+        "tagCode": "mains_voltage_l1",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l2",
+        "tagCode": "mains_voltage_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l3",
+        "tagCode": "mains_voltage_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l1_l2",
+        "tagCode": "mains_voltage_l1_l2",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l2_l3",
+        "tagCode": "mains_voltage_l2_l3",
+        "scale": 1,
+        "unit": "V"
+      },
+      {
+        "key": "mains_voltage_l3_l1",
+        "tagCode": "mains_voltage_l3_l1",
+        "scale": 1,
+        "unit": "V"
       }
     ],
     "lineOptions": {
@@ -695,14 +835,15 @@
   },
   "validation": {
     "documentation": [
-      "mapa.txt"
+      "mapa.txt",
+      "MAINS_READ_EVIDENCE_2026-12-15.md"
     ],
     "exportSha256": "0171599e40579bea23606898c93c5d185519a15539cbb8e9ebd5ef881439b595",
     "cfgSha256": "c1d8164ebb04a4446e08c1da837cf048e22df6d0a26d869cee12bb6b274815ea",
     "field": false,
     "lab": false,
-    "fieldReference": "G-246, 15/12/2026, motor parado. Leitura direta FC02 e FC03. Medições com carga pendentes.",
+    "fieldReference": "G-246, 15/12/2026, motor parado. Leitura direta FC02 e FC03. Medições com carga pendentes. Às 17h43 (Brasília), G-246 respondeu FC03 1029–1036: 600,126,125,126,217,218,217,142. Rede física confirmada pelo proprietário; comparação com visor e teste contínuo via Rapid pendentes.",
     "commandSafety": "Apenas leitura. Nenhum comando."
   },
-  "notes": "Mapa específico da configuração G-246, sem concessionária. Diesel em litros. Alarmes individuais, sem contagem inferida."
+  "notes": "Mapa específico da configuração G-246, com rede da rua confirmada pelo proprietário em 15/12/2026. Diesel em litros. Alarmes individuais, sem contagem inferida. Sete canais de rede do export AMF09 de laboratório corroborados por leitura FC03 direta no G-246; comparar com visor e confirmar aquisição contínua antes de declarar validação integral. Nenhum comando."
 }
