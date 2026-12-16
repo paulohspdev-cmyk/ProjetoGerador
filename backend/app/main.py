@@ -40,9 +40,6 @@ from .config import (
     CORS_ORIGINS,
     LOGIN_LOCK_SECONDS,
     LOGIN_MAX_FAILURES,
-    RAPID_BINDINGS_FILE,
-    RAPID_COMM_CONFIG,
-    RAPID_READER_DLL,
 )
 from .command_outcome import command_dispatch_failure, finalize_command
 from .control import COMMAND_ACTIONS, send_homologated_command

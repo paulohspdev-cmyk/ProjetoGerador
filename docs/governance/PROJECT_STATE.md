@@ -88,6 +88,10 @@ Branch `fix/rtu-recovery-read-function`. Domínio bridge RTU. Base GitHub ce5626
 - Autorizado pelo diretor com a comparação no visor pendente. Não é homologação de campo.
 - Modo, estado do motor, disjuntor, combustível, óleo e temperatura ficam N/D. Rollback: deprovisionar o gerador e reverter o PR.
 
+## Importações de diagnóstico e API (16/12/2026)
+
+maintenance/imports-20261216 remove seis importações sem referências nos módulos. As consultas de backup e dos arquivos Rapid permanecem nos módulos que as utilizam. Smoke e inventário passaram em cópia isolada. Revisar o CI completo antes de implantar.
+
 ## Frontend: controles administrativos de geradores (13/11/2026; PR encadeado)
 
 - A caixa "Cadastro ativo" da tela Editar gerador agora é interativa apenas para administradores. O perfil "cadastro", que pode editar nome, unidade e dados cadastrais, vê o estado como leitura e não solicita reconfiguração industrial.

@@ -13,9 +13,6 @@ from .backup_manager import offsite_storage_status
 from .config import (
     API_DOCS_ENABLED,
     APP_VERSION,
-    BACKUP_OFFSITE_DIR,
-    BACKUP_OFFSITE_KEY_FILE,
-    BACKUP_OFFSITE_REQUIRED,
     BRIDGE_STATUS_FILE,
     CONTROL_SOCKET,
     DATA_DIR,
