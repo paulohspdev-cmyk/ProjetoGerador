@@ -57,6 +57,10 @@ Perfil de telemetria somente leitura em `controllers/production/comap/intelilite
 
 O driver da VM carregou o XML. Leituras com motor parado confirmaram 12,3 V, 407,7 h e 248 partidas. Os registros 1038 e 1039 usam décimos. Diesel em litros, sem conversão para porcentagem. Sinais de rede e avisos permanecem disponíveis como canais individuais. Teste com `python3 backend/tests/g246_amf9.py`. Sem comandos. Próximo passo de campo é comparar medições sob carga com o painel. Para reverter, desprovisionar apenas o G-246 pelo fluxo de ciclo de vida antes de remover o perfil. Manter cadastro e histórico.
 
+## Dependências de desenvolvimento (16/12/2026)
+
+maintenance/deps-20261216 atualiza Vite 8.1.7 e semver 6.3.2. A auditoria npm deixou de apontar as duas ocorrências da base a134b5a0. Instalação limpa e build validados em cópia isolada. Conferir o CI antes do deploy.
+
 ## Navegação do repositório (15/12/2026)
 
 O [índice](../README.md) reúne os guias de sistema, operação e desenvolvimento extraídos da página inicial. Conferir links e integridade dos três guias ao revisar o PR. Para voltar ao formato anterior, reverta o commit de documentação. Os caminhos de execução e a VM permanecem intactos.
