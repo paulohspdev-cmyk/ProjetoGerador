@@ -113,7 +113,13 @@
     "engine_state_raw",
     "breaker_state_raw",
     "gcb_closed",
-    "mcb_closed"
+    "mcb_closed",
+    "power_factor_l1",
+    "power_factor_l2",
+    "power_factor_l3",
+    "maintenance_hours",
+    "maintenance_2_hours",
+    "maintenance_3_hours"
   ],
   "metricUnits": {
     "rpm": "rpm",
@@ -143,7 +149,10 @@
     "fuel_level": "L",
     "genset_kwh": "kWh",
     "run_hours": "h",
-    "total_fuel_consumption": "L"
+    "total_fuel_consumption": "L",
+    "maintenance_hours": "h",
+    "maintenance_2_hours": "h",
+    "maintenance_3_hours": "h"
   },
   "metricLimits": {
     "oil_pressure": {
@@ -590,11 +599,92 @@
         "scale": 1.0,
         "sourceName": "MCB Feedback",
         "object": 8235
+      },
+      "power_factor_l1": {
+        "address": 1016,
+        "count": 1,
+        "readFunctions": [
+          3,
+          4
+        ],
+        "scale": 0.01,
+        "sourceName": "Generator Power Factor L1",
+        "object": 8533,
+        "validMin": -1,
+        "validMax": 1
+      },
+      "power_factor_l2": {
+        "address": 1017,
+        "count": 1,
+        "readFunctions": [
+          3,
+          4
+        ],
+        "scale": 0.01,
+        "sourceName": "Generator Power Factor L2",
+        "object": 8534,
+        "validMin": -1,
+        "validMax": 1
+      },
+      "power_factor_l3": {
+        "address": 1018,
+        "count": 1,
+        "readFunctions": [
+          3,
+          4
+        ],
+        "scale": 0.01,
+        "sourceName": "Generator Power Factor L3",
+        "object": 8535,
+        "validMin": -1,
+        "validMax": 1
+      },
+      "maintenance_hours": {
+        "address": 1294,
+        "count": 1,
+        "readFunctions": [
+          3,
+          4
+        ],
+        "scale": 1,
+        "sourceName": "Maintenance Timer 1 RunHours",
+        "object": 11616,
+        "validMin": -10000,
+        "validMax": 10000,
+        "unit": "h"
+      },
+      "maintenance_2_hours": {
+        "address": 1295,
+        "count": 1,
+        "readFunctions": [
+          3,
+          4
+        ],
+        "scale": 1,
+        "sourceName": "Maintenance Timer 2 RunHours",
+        "object": 11617,
+        "validMin": -10000,
+        "validMax": 10000,
+        "unit": "h"
+      },
+      "maintenance_3_hours": {
+        "address": 1296,
+        "count": 1,
+        "readFunctions": [
+          3,
+          4
+        ],
+        "scale": 1,
+        "sourceName": "Maintenance Timer 3 RunHours",
+        "object": 11618,
+        "validMin": -10000,
+        "validMax": 10000,
+        "unit": "h"
       }
     }
   },
   "rapid": {
-    "template": "rapid/templates/DrvModbus_RC_IG4_200.xml",
+    "template": "controllers/production/comap/ig4-200/DrvModbus_RC_IG4_200_Extended.xml",
     "driver": "DrvModbus",
     "channels": [
       {
@@ -777,6 +867,39 @@
         "key": "breaker_state_raw",
         "tagCode": "breaker_state_raw",
         "scale": 1.0
+      },
+      {
+        "key": "power_factor_l1",
+        "tagCode": "power_factor_l1_raw",
+        "scale": 0.01
+      },
+      {
+        "key": "power_factor_l2",
+        "tagCode": "power_factor_l2_raw",
+        "scale": 0.01
+      },
+      {
+        "key": "power_factor_l3",
+        "tagCode": "power_factor_l3_raw",
+        "scale": 0.01
+      },
+      {
+        "key": "maintenance_hours",
+        "tagCode": "maintenance_hours",
+        "scale": 1,
+        "unit": "h"
+      },
+      {
+        "key": "maintenance_2_hours",
+        "tagCode": "maintenance_2_hours",
+        "scale": 1,
+        "unit": "h"
+      },
+      {
+        "key": "maintenance_3_hours",
+        "tagCode": "maintenance_3_hours",
+        "scale": 1,
+        "unit": "h"
       }
     ]
   },
@@ -789,7 +912,7 @@
     "fieldReference": "GEN152 / Unit 15 / FW 2.0.3.1, IG4-U3 / Unit 3 / FW 2.1.4.1 e IG4-U4 / Unit 4 / FW 2.1.0.15; Nominal Power HR1280 validado em leitura FC03; GEN152 Unit 15 confirmou Fuel Level HR1055=591 L por FC03 em 2026-09-23; reverse TCP; leituras sem escrita de comando.",
     "commandSafety": "Perfil de produção somente leitura. START/STOP/AUTO/MANUAL/TEST/MCB/GCB/paralelismo permanecem bloqueados. O mapa fornecido não contém setpoints de comando utilizáveis."
   },
-  "notes": "Telemetria read-only promovida após validação de campo. Óleo e temperatura permanecem documentados, mas não entram em validatedTelemetry enquanto retornarem sentinela/valor inválido. Diesel instantâneo (registro 1055, unidade L) foi validado em campo nos GEN203/GEN204 e confirmado no GEN152 Unit 15 com leitura FC03 de 591 L em 2026-09-23; é materializado como fuel_level. O máximo 682 presente no export Modbus de origem não é tratado como capacidade universal de tanque; percentual de combustível só pode ser derivado quando houver capacidade explícita do equipamento. Estados GCB/MCB da interface são derivados de Breaker State até validação dedicada dos binaries FC01/02.",
+  "notes": "Telemetria read-only promovida após validação de campo. Óleo e temperatura permanecem documentados, mas não entram em validatedTelemetry enquanto retornarem sentinela/valor inválido. Diesel instantâneo (registro 1055, unidade L) foi validado em campo nos GEN203/GEN204 e confirmado no GEN152 Unit 15 com leitura FC03 de 591 L em 2026-09-23; é materializado como fuel_level. O máximo 682 presente no export Modbus de origem não é tratado como capacidade universal de tanque; percentual de combustível só pode ser derivado quando houver capacidade explícita do equipamento. Estados GCB/MCB da interface são derivados de Breaker State até validação dedicada dos binaries FC01/02. Expansão documental de 15/12/2026: PF por fase (1016–1018) e temporizadores de manutenção 1–3 (1294–1296) são canais somente leitura do export identificado; maintenance_hours representa exclusivamente Timer 1. Valores assinados, negativos de manutenção preservados. Não adicionados a validatedTelemetry: conferir export/firmware e leituras no visor antes de reconciliar instalações existentes; não implica homologação física.",
   "commands": {},
   "homologationCandidates": {
     "start": {
