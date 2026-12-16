@@ -92,6 +92,24 @@ if POSIX:
     assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
 print("arquivo existente preserva modo; demais chamadores inalterados: OK")
 
+# O diretório do Rapid pode ser root:root. O leitor usa o grupo dos bindings.
+if POSIX:
+    source = root / "source.xml"
+    target = root / "template.xml"
+    source.write_bytes(b"<Modbus/>")
+    with patch.dict(os.environ, {"RC_RAPID_BINDINGS": str(run_dir / "bindings.json")}):
+        with patch.object(os, "fchown", wraps=os.fchown) as change_group:
+            assert rapid_apply.copy_if_changed(source, target)
+            assert change_group.call_args.args[1:] == (-1, run_dir.stat().st_gid)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+        assert target.stat().st_gid == run_dir.stat().st_gid
+        assert not rapid_apply.copy_if_changed(source, target)
+        target.chmod(0o644)
+        source.write_bytes(b"<Updated/>")
+        assert rapid_apply.copy_if_changed(source, target)
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    print("template novo legível pelo grupo de backup: OK")
+
 # 3) Janela ilegível: um alerta (antes: silêncio) e None, sem repetir a cada leitura.
 rapid_apply.MUTATION_FILE.write_text(json.dumps({"startedAt": 0, "deadline": 1}), encoding="utf-8")
 out = io.StringIO()

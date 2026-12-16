@@ -86,7 +86,10 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
             return False
     except FileNotFoundError:
         pass
-    _atomic_replace(str(dst), data)
+    # O backup roda com o grupo dos bindings. Config pode pertencer a root:root.
+    bindings = Path(os.environ.get("RC_RAPID_BINDINGS", "/var/lib/rc-geradores/rapid-bindings.json"))
+    gid = bindings.parent.stat().st_gid if not Path(dst).exists() else None
+    _atomic_replace(str(dst), data, new_file_mode=0o640, new_file_gid=gid)
     return True
 
 
