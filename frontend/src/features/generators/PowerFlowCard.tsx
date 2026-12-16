@@ -39,7 +39,7 @@ import { VerticalPowerGauge } from "./vertical-card/VerticalPowerGauge";
 import { RpmGauge } from "./RpmGauge";
 import "./vertical-card/vertical-reference-card.css";
 
-import { formatNumber, formatUnit } from "./vertical-card/cardFormat";
+import { formatNumber } from "./vertical-card/cardFormat";
 
 function controllerVendor(gen: Generator) {
   const text = (
