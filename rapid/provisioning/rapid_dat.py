@@ -160,7 +160,8 @@ def _row_spans(data: bytes, field_count: int) -> list[tuple[int, int]]:
     return spans
 
 
-def _atomic_replace(path: str, data: bytes, *, new_file_mode: int | None = None) -> None:
+def _atomic_replace(path: str, data: bytes, *, new_file_mode: int | None = None,
+                    new_file_gid: int | None = None) -> None:
     """Grava ``data`` em ``path`` de forma atômica, preservando modo e dono de um arquivo existente.
 
     mkstemp cria SEMPRE 0600 com o dono do processo. Para um arquivo NOVO que outro usuário
@@ -189,7 +190,9 @@ def _atomic_replace(path: str, data: bytes, *, new_file_mode: int | None = None)
             elif new_file_mode is not None:
                 os.fchmod(fh.fileno(), new_file_mode)
                 fchown = getattr(os, "fchown", None)  # ausente no Windows (só desenvolvimento)
-                if fchown is not None:
+                if fchown is not None and new_file_gid is not None:
+                    fchown(fh.fileno(), -1, new_file_gid)
+                elif fchown is not None:
                     try:
                         fchown(fh.fileno(), -1, target.parent.stat().st_gid)
                     except PermissionError:

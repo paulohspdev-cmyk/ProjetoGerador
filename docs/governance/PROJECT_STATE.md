@@ -1,5 +1,9 @@
 # Estado oficial do projeto
 
+## Leitura dos novos templates pelo backup (16/12/2026)
+
+A branch maintenance/rapid-backup-20261216 grava novos templates com modo 0640 e grupo do diretório de bindings. Arquivos existentes mantêm seus metadados. O teste rapid_mutation_window_mode reproduziu a falha na base a134b5a0 e passou com a alteração. Dois XMLs da VM receberam ajuste de grupo de leitura e o backup completo foi extraído e conferido em isolamento. Falta publicar o código e verificar o próximo agendamento.
+
 ## Semântica de leituras persistentes nos cards (15/12/2026)
 
 Domínio semântica: helper dedicado exclusivamente a combustível, manutenção e horímetro, exige valor numérico com evidência de última leitura; mantém cores neutras e autonomia indisponível quando combustível antigo. Guardas de métricas atuais e comando intactos. Teste fe-offline-nd-regression aprovado e check funcional local aprovado. Rollback por revert; sem mudança de layout ou schema.
