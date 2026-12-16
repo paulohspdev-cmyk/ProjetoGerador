@@ -74,7 +74,12 @@
     "maintenance_hours",
     "engine_state_raw",
     "breaker_state_raw",
-    "controller_mode_raw"
+    "controller_mode_raw",
+    "power_factor_l1",
+    "power_factor_l2",
+    "power_factor_l3",
+    "maintenance_2_hours",
+    "maintenance_3_hours"
   ],
   "metricUnits": {
     "rpm": "rpm",
@@ -112,7 +117,9 @@
     "nominal_current": "A",
     "genset_kwh": "kWh",
     "run_hours": "h",
-    "maintenance_hours": "h"
+    "maintenance_hours": "h",
+    "maintenance_2_hours": "h",
+    "maintenance_3_hours": "h"
   },
   "metricLimits": {
     "oil_pressure": {
@@ -478,6 +485,46 @@
         "scale": 1,
         "type": "ushort",
         "unit": null
+      },
+      "power_factor_l1": {
+        "address": 1032,
+        "scale": 0.01,
+        "type": "short",
+        "unit": null,
+        "validMin": -1,
+        "validMax": 1
+      },
+      "power_factor_l2": {
+        "address": 1033,
+        "scale": 0.01,
+        "type": "short",
+        "unit": null,
+        "validMin": -1,
+        "validMax": 1
+      },
+      "power_factor_l3": {
+        "address": 1034,
+        "scale": 0.01,
+        "type": "short",
+        "unit": null,
+        "validMin": -1,
+        "validMax": 1
+      },
+      "maintenance_2_hours": {
+        "address": 1242,
+        "scale": 1,
+        "type": "short",
+        "unit": "h",
+        "validMin": -10000,
+        "validMax": 10000
+      },
+      "maintenance_3_hours": {
+        "address": 1243,
+        "scale": 1,
+        "type": "short",
+        "unit": "h",
+        "validMin": -10000,
+        "validMax": 10000
       }
     },
     "notes": "Export in200.txt correlacionado no GEN005 por FC03. Setpoints 3000+ não são escritos por este pack.",
@@ -485,7 +532,7 @@
     "sourceSha256": "744986892a12b60b99566aaf32ce076cd216ea6cf48ded190741d4367fc5bfb6"
   },
   "rapid": {
-    "template": "rapid/templates/DrvModbus_RC_IG200.xml",
+    "template": "controllers/production/comap/inteligen-200/DrvModbus_RC_IG200_Extended.xml",
     "driver": "DrvModbus",
     "channels": [
       {
@@ -728,6 +775,33 @@
         "key": "controller_mode_raw",
         "tagCode": "controller_mode_raw",
         "scale": 1
+      },
+      {
+        "key": "power_factor_l1",
+        "tagCode": "power_factor_l1_raw",
+        "scale": 0.01
+      },
+      {
+        "key": "power_factor_l2",
+        "tagCode": "power_factor_l2_raw",
+        "scale": 0.01
+      },
+      {
+        "key": "power_factor_l3",
+        "tagCode": "power_factor_l3_raw",
+        "scale": 0.01
+      },
+      {
+        "key": "maintenance_2_hours",
+        "tagCode": "maintenance_2_hours",
+        "scale": 1,
+        "unit": "h"
+      },
+      {
+        "key": "maintenance_3_hours",
+        "tagCode": "maintenance_3_hours",
+        "scale": 1,
+        "unit": "h"
       }
     ]
   },
@@ -797,7 +871,7 @@
     "fieldReference": "GEN005 / Unit 16 / reverse TCP",
     "commandSafety": "START/STOP seguem como únicos comandos homologados; AUTO/MANUAL/TEST/MCB/GCB/paralelismo continuam bloqueados."
   },
-  "notes": "Mapa do archive validado no GEN005. 0x8000/0x80000000 são N/D. Potência/correntes foram verificadas sem carga (Breaker State=BrksOff); zero é leitura física válida.",
+  "notes": "Mapa do archive validado no GEN005. 0x8000/0x80000000 são N/D. Potência/correntes foram verificadas sem carga (Breaker State=BrksOff); zero é leitura física válida. Expansão documental 15/12/2026: PF por fase (1032–1034), manutenção 2/3 (1242–1243 já lidos no XML original). Não são field-validated; confirmar export específico/firmware e visor antes de reconciliar. Nenhuma alteração de comandos. Pré-requisito: correção Rapid de validação de PF por fase e limites de modbusMapping.",
   "commands": {
     "start": {
       "executor": "ig200_privileged",
