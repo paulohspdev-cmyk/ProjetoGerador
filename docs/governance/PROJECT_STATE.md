@@ -12,6 +12,10 @@ Domínio API: permitir somente combustível, manutenção e horímetro marcados 
 
 Base e9f23559 conferida na VM. Inventário com 21/23 snapshots; valores ausentes não serão inventados. Domínio Rapid: reter combustível, manutenção e horímetro no cold start e nas leituras parciais IB-COM, sempre com carimbo original e fora de definedMetrics. Regressões rapid_overlay_resilience e rapid_overlay_scale; nenhuma mudança em canais, schema, comandos ou transporte. Rollback por revert e deploy da versão anterior. Validar CI antes de publicar; VM ainda sem esta revisão.
 
+## Limpeza do card vertical (16/12/2026)
+
+maintenance/vertical-20261216 remove a importação não usada de formatUnit. O TypeScript com verificação de símbolos não utilizados passou em cópia isolada. Não houve mudança de layout ou semântica. Aguardando integração.
+
 ## Card vertical no portal do cliente (15/12/2026)
 
 Base da VM conferida em 39aa8f3. O portal exibia uma lista simplificada. A API fornece medições atuais filtradas pelo vínculo e o portal reutiliza o card Vertical sem os controles, a navegação interna ou consultas à frota. O prazo ocupa a linha de comandos. Validar com backend/tests/customer_access.py, tests/fe-panel-vertical-regression.mjs e tests/e2e/customer-card.spec.ts. A tela móvel foi conferida com telemetria de teste. Após publicar a série, conferir /cliente, login e saúde da API. Reversão pelo deploy da revisão anterior, sem alteração de schema.
