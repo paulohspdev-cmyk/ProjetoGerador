@@ -1,4 +1,5 @@
 00000 Value 8235 Entradas Binárias 1 Feedback do GCB I/O do Controlador
+00001 Value 8235 Entradas Binárias 2 Feedback do MCB I/O do Controlador
 00026 Value 9143 Saídas Binárias Log 1 11 Alarme Log Saídas Binárias
 00062 Value 9145 Saídas Binárias Log 3 15 Alarme Comum Nível 1 Ativo Log Saídas Binárias
 00063 Value 9145 Saídas Binárias Log 3 16 Alarme Comum Nível 2 Ativo Log Saídas Binárias
@@ -30,3 +31,10 @@
 01285 9591 Status do Descarte de Carga List#8 1 0 0 5 Info
 01286 9244 Estado do Motor List#9 1 0 0 20 Info
 01287 9245 Estado do Disjuntor List#10 1 0 0 12 Info
+01029 8211 Frequência da Rede Hz Unsigned 2 1 0 4000 Rede
+01030 8195 Tensão L1-N da Rede V Unsigned 2 0 0 65534 Rede
+01031 8196 Tensão L2-N da Rede V Unsigned 2 0 0 65534 Rede
+01032 8197 Tensão L3-N da Rede V Unsigned 2 0 0 65534 Rede
+01033 9631 Tensão L1-L2 da Rede V Unsigned 2 0 0 65534 Rede
+01034 9632 Tensão L2-L3 da Rede V Unsigned 2 0 0 65534 Rede
+01035 9633 Tensão L3-L1 da Rede V Unsigned 2 0 0 65534 Rede

@@ -11,6 +11,9 @@
     <ElemGroup active="true" dataBlock="DiscreteInputs" address="0" name="gcb_closed">
       <Elem type="bool" readOnly="true" isBitMask="false" tagCode="gcb_closed" name="gcb_closed" />
     </ElemGroup>
+    <ElemGroup active="true" dataBlock="DiscreteInputs" address="1" name="mcb_closed">
+      <Elem type="bool" readOnly="true" isBitMask="false" tagCode="mcb_closed" name="mcb_closed" />
+    </ElemGroup>
     <ElemGroup active="true" dataBlock="DiscreteInputs" address="26" name="alarm_output">
       <Elem type="bool" readOnly="true" isBitMask="false" tagCode="alarm_output" name="alarm_output" />
     </ElemGroup>
@@ -42,6 +45,15 @@
       <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="current_l1" name="current_l1" />
       <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="current_l2" name="current_l2" />
       <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="current_l3" name="current_l3" />
+    </ElemGroup>
+    <ElemGroup active="true" dataBlock="HoldingRegisters" address="1029" name="mains_frequency">
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_frequency_raw" name="mains_frequency" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_voltage_l1" name="mains_voltage_l1" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_voltage_l2" name="mains_voltage_l2" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_voltage_l3" name="mains_voltage_l3" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_voltage_l1_l2" name="mains_voltage_l1_l2" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_voltage_l2_l3" name="mains_voltage_l2_l3" />
+      <Elem type="ushort" readOnly="true" isBitMask="false" tagCode="mains_voltage_l3_l1" name="mains_voltage_l3_l1" />
     </ElemGroup>
     <ElemGroup active="true" dataBlock="HoldingRegisters" address="1036" name="battery_voltage">
       <Elem type="short" readOnly="true" isBitMask="false" tagCode="battery_voltage_raw" name="battery_voltage" />
